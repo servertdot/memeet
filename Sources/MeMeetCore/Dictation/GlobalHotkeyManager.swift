@@ -2,12 +2,160 @@ import Foundation
 import AppKit
 import Carbon
 
+/// Temporary head-of-stream `CGEventTap` used while recording a new shortcut in Settings.
+/// Runs BEFORE Raycast, Spotlight, and Carbon HotKeys so combinations like `Right ⌘ + Space`
+/// can be captured cleanly without triggering Raycast/Spotlight.
+public final class HotkeyCaptureTap: @unchecked Sendable {
+    public var onCaptured: ((HotkeyBinding) -> Void)?
+    public var onCancelled: (() -> Void)?
+
+    private let allowEscapeAsBinding: Bool
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var pendingModifierCode: UInt16?
+    private var modifierSawOtherKey = false
+
+    public init(allowEscapeAsBinding: Bool) {
+        self.allowEscapeAsBinding = allowEscapeAsBinding
+    }
+
+    deinit {
+        stop()
+    }
+
+    /// Starts the head-insert event tap. Returns `false` if Accessibility permission is not yet granted.
+    @discardableResult
+    public func start() -> Bool {
+        stop()
+        let mask: CGEventMask =
+            (1 << CGEventType.keyDown.rawValue) |
+            (1 << CGEventType.flagsChanged.rawValue)
+
+        let callback: CGEventTapCallBack = { _, type, event, userInfo in
+            guard let userInfo else { return Unmanaged.passUnretained(event) }
+            let capture = Unmanaged<HotkeyCaptureTap>.fromOpaque(userInfo).takeUnretainedValue()
+            return capture.handle(type: type, event: event)
+        }
+
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else {
+            return false
+        }
+
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        self.eventTap = tap
+        self.runLoopSource = source
+        return true
+    }
+
+    public func stop() {
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let source = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            runLoopSource = nil
+        }
+        if let tap = eventTap {
+            CFMachPortInvalidate(tap)
+            eventTap = nil
+        }
+        pendingModifierCode = nil
+        modifierSawOtherKey = false
+    }
+
+    private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = eventTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        let code = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        let cgFlags = event.flags
+        let mods = GlobalHotkeyManager.relevantModifierMask(from: cgFlags)
+        let devBits = cgFlags.rawValue & HotkeyBinding.allDeviceModifierMask
+
+        if type == .keyDown {
+            // Plain Esc either binds Esc (for cancel shortcut) or cancels recording
+            if code == 53 && mods == 0 {
+                modifierSawOtherKey = true
+                if allowEscapeAsBinding {
+                    let binding = HotkeyBinding(keyCode: 53, modifierFlagsRaw: 0, isModifierOnly: false)
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onCaptured?(binding)
+                    }
+                } else {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onCancelled?()
+                    }
+                }
+                return nil
+            }
+
+            let isFunctionKey = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111].contains(Int(code))
+            if mods != 0 || isFunctionKey {
+                modifierSawOtherKey = true
+                // Preserve exact left/right modifier specificity when any right-side modifier is used
+                // (e.g. Right ⌘ + Space stays completely separate from Raycast's Left ⌘ + Space).
+                let requiredDevice: UInt64? = (devBits & HotkeyBinding.rightSideModifierMask) != 0 ? devBits : nil
+                let binding = HotkeyBinding(
+                    keyCode: code,
+                    modifierFlagsRaw: mods,
+                    isModifierOnly: false,
+                    requiredDeviceModifierMask: requiredDevice
+                )
+                DispatchQueue.main.async { [weak self] in
+                    self?.onCaptured?(binding)
+                }
+                return nil // Swallow so Raycast / Spotlight never open!
+            }
+            return nil
+        }
+
+        if type == .flagsChanged {
+            let isKnownModifier = [54, 55, 56, 58, 59, 60, 61, 62, 63].contains(Int(code))
+            guard isKnownModifier else { return Unmanaged.passUnretained(event) }
+
+            let isPressed = GlobalHotkeyManager.isModifierKeyPressed(keyCode: code, cgFlags: cgFlags)
+            if isPressed {
+                pendingModifierCode = code
+                modifierSawOtherKey = false
+            } else if pendingModifierCode == code {
+                if !modifierSawOtherKey {
+                    let binding = HotkeyBinding(keyCode: code, modifierFlagsRaw: 0, isModifierOnly: true)
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onCaptured?(binding)
+                    }
+                }
+                pendingModifierCode = nil
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        return Unmanaged.passUnretained(event)
+    }
+}
+
 /// Supports TWO simultaneous customizable global shortcuts + Granola-style ergonomics:
 /// 1. `pushToTalkBinding`: Hold to dictate, release to finish & paste.
 /// 2. `toggleBinding`: Press once to start hands-free dictation; press again OR tap the shortcut's
 ///    modifier key / Push-to-Talk key cleanly once to finish & paste!
-/// 3. Dynamic `Esc` cancel hotkey registered ONLY while dictation is active (so Escape is cleanly
-///    swallowed during dictation without closing dialogs in other apps, and untouched when idle).
+/// 3. Optional dynamic cancel hotkey (e.g. `Esc`) active ONLY while dictating.
+///
+/// Primary path uses a head-of-stream `CGEventTap` (`.cgSessionEventTap` + `.headInsertEventTap`),
+/// which distinguishes Left vs Right modifiers (`Right ⌘ + Space` vs Raycast's `Left ⌘ + Space`)
+/// and intercepts before Raycast/Spotlight. Falls back to Carbon `RegisterEventHotKey` + `NSEvent`
+/// monitors automatically if Accessibility permission has not been granted yet.
 public final class GlobalHotkeyManager: @unchecked Sendable {
     public var pushToTalkBinding: HotkeyBinding? {
         didSet { reconfigure() }
@@ -49,11 +197,16 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     public var onHandsFreeQuickFinish: (() -> Void)?
     public var onCancel: (() -> Void)?
 
+    // Head-of-stream CGEventTap (active when Accessibility is granted)
+    private var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    private var swallowedKeyUpCodes: Set<UInt16> = []
+
+    // Carbon fallback (used only when CGEventTap cannot be created due to missing Accessibility)
     private var pttHotKeyRef: EventHotKeyRef?
     private var toggleHotKeyRef: EventHotKeyRef?
     private var cancelHotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
-
     private var globalFlagsMonitor: Any?
     private var localFlagsMonitor: Any?
     private var globalKeyDownMonitor: Any?
@@ -72,6 +225,8 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     private static let toggleHotKeyID: UInt32 = 2
     private static let escHotKeyID: UInt32 = 3
 
+    public var isUsingEventTap: Bool { eventTap != nil }
+
     public init() {
         Self.activeInstance = self
     }
@@ -87,7 +242,27 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         reconfigure()
     }
 
+    /// Call when Accessibility permission becomes granted to upgrade from Carbon fallback to CGEventTap.
+    public func refreshTapIfNeeded() {
+        if eventTap == nil {
+            reconfigure()
+        }
+    }
+
     public func tearDown() {
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let source = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            runLoopSource = nil
+        }
+        if let tap = eventTap {
+            CFMachPortInvalidate(tap)
+            eventTap = nil
+        }
+        swallowedKeyUpCodes.removeAll()
+
         if let ref = pttHotKeyRef { UnregisterEventHotKey(ref); pttHotKeyRef = nil }
         if let ref = toggleHotKeyRef { UnregisterEventHotKey(ref); toggleHotKeyRef = nil }
         if let ref = cancelHotKeyRef { UnregisterEventHotKey(ref); cancelHotKeyRef = nil }
@@ -96,6 +271,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         if let m = localFlagsMonitor { NSEvent.removeMonitor(m); localFlagsMonitor = nil }
         if let m = globalKeyDownMonitor { NSEvent.removeMonitor(m); globalKeyDownMonitor = nil }
         if let m = localKeyDownMonitor { NSEvent.removeMonitor(m); localKeyDownMonitor = nil }
+
         isPTTComboHeld = false
         isPTTModifierHeld = false
         isToggleModifierHeld = false
@@ -107,23 +283,151 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         tearDown()
         Self.activeInstance = self
 
+        if installEventTap() {
+            return
+        }
+
+        // Fallback when Accessibility permission is not yet granted
         installCarbonHandler()
-        if let ptt = pushToTalkBinding, !ptt.isModifierOnly {
+        if let ptt = pushToTalkBinding, !ptt.isModifierOnly, ptt.requiredDeviceModifierMask == nil {
             let id = EventHotKeyID(signature: Self.signature, id: Self.pttHotKeyID)
             RegisterEventHotKey(UInt32(ptt.keyCode), ptt.carbonModifiers, id, GetApplicationEventTarget(), 0, &pttHotKeyRef)
         }
-        if let tog = toggleBinding, !tog.isModifierOnly, tog != pushToTalkBinding {
+        if let tog = toggleBinding, !tog.isModifierOnly, tog != pushToTalkBinding, tog.requiredDeviceModifierMask == nil {
             let id = EventHotKeyID(signature: Self.signature, id: Self.toggleHotKeyID)
             RegisterEventHotKey(UInt32(tog.keyCode), tog.carbonModifiers, id, GetApplicationEventTarget(), 0, &toggleHotKeyRef)
         }
         updateCancelHotKey()
-
-        // Always install modifier monitors so both modifier-only shortcuts AND Granola-style single-modifier
-        // finish in Hands-Free mode work seamlessly.
         installModifierMonitors()
     }
 
+    // MARK: - Head-of-Stream CGEventTap
+
+    private func installEventTap() -> Bool {
+        let mask: CGEventMask =
+            (1 << CGEventType.keyDown.rawValue) |
+            (1 << CGEventType.keyUp.rawValue) |
+            (1 << CGEventType.flagsChanged.rawValue)
+
+        let callback: CGEventTapCallBack = { _, type, event, userInfo in
+            guard let userInfo else { return Unmanaged.passUnretained(event) }
+            let mgr = Unmanaged<GlobalHotkeyManager>.fromOpaque(userInfo).takeUnretainedValue()
+            return mgr.handleTapEvent(type: type, event: event)
+        }
+
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: callback,
+            userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else {
+            return false
+        }
+
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        self.eventTap = tap
+        self.runLoopSource = source
+        return true
+    }
+
+    private func handleTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = eventTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard !isSuspended else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let code = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
+        let cgFlags = event.flags
+        let mods = Self.relevantModifierMask(from: cgFlags)
+        let devBits = cgFlags.rawValue & HotkeyBinding.allDeviceModifierMask
+
+        switch type {
+        case .keyDown:
+            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+
+            // 1. Active cancel hotkey (e.g. Esc) — only while dictating
+            if isDictationActive, let cancel = cancelBinding,
+               cancel.matchesCombo(keyCode: code, modifierFlagsRaw: mods, deviceFlagsRaw: devBits) {
+                swallowedKeyUpCodes.insert(code)
+                if !isRepeat {
+                    DispatchQueue.main.async { [weak self] in self?.onCancel?() }
+                }
+                return nil
+            }
+
+            // 2. Toggle shortcut (e.g. Right ⌘ + Space or ⌥ + Space)
+            if let tog = toggleBinding,
+               tog.matchesCombo(keyCode: code, modifierFlagsRaw: mods, deviceFlagsRaw: devBits) {
+                swallowedKeyUpCodes.insert(code)
+                modifierInterruptedByOtherKey = true
+                pendingHandsFreeQuickStopKeyCode = nil
+                if !isRepeat {
+                    DispatchQueue.main.async { [weak self] in self?.onToggle?() }
+                }
+                return nil // Swallow BEFORE Raycast / Spotlight!
+            }
+
+            // 3. Push-to-Talk combo shortcut
+            if let ptt = pushToTalkBinding,
+               ptt.matchesCombo(keyCode: code, modifierFlagsRaw: mods, deviceFlagsRaw: devBits) {
+                swallowedKeyUpCodes.insert(code)
+                modifierInterruptedByOtherKey = true
+                if !isRepeat {
+                    handlePTTComboDown()
+                }
+                return nil
+            }
+
+            // 4. Granola-style: holding Push-to-Talk modifier (e.g. Right ⌥ or Right ⌘) + pressing Space locks Hands-Free!
+            if isPTTModifierHeld && code == 49 {
+                swallowedKeyUpCodes.insert(code)
+                modifierInterruptedByOtherKey = true
+                if !isRepeat {
+                    DispatchQueue.main.async { [weak self] in self?.onToggle?() }
+                }
+                return nil
+            }
+
+            // Any other regular key cancels pending single-modifier tap detection
+            if isToggleModifierHeld || pendingHandsFreeQuickStopKeyCode != nil {
+                modifierInterruptedByOtherKey = true
+                pendingHandsFreeQuickStopKeyCode = nil
+            }
+            return Unmanaged.passUnretained(event)
+
+        case .keyUp:
+            if isPTTComboHeld, let ptt = pushToTalkBinding, !ptt.isModifierOnly, ptt.keyCode == code {
+                handlePTTComboUp()
+            }
+            if swallowedKeyUpCodes.remove(code) != nil {
+                return nil
+            }
+            return Unmanaged.passUnretained(event)
+
+        case .flagsChanged:
+            let isPressed = Self.isModifierKeyPressed(keyCode: code, cgFlags: cgFlags)
+            handleModifierKeyEvent(code: code, isPressed: isPressed)
+            return Unmanaged.passUnretained(event)
+
+        default:
+            return Unmanaged.passUnretained(event)
+        }
+    }
+
+    // MARK: - Carbon Fallback (when Accessibility not granted)
+
     private func updateCancelHotKey() {
+        guard eventTap == nil else { return }
         if let ref = cancelHotKeyRef {
             UnregisterEventHotKey(ref)
             cancelHotKeyRef = nil
@@ -185,7 +489,9 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     private func installModifierMonitors() {
         let flagsHandler: (NSEvent) -> Void = { [weak self] event in
             guard let self, !self.isSuspended else { return }
-            self.handleFlagsChanged(event)
+            let code = event.keyCode
+            let isPressed = Self.isModifierKeyPressed(keyCode: code, flags: event.modifierFlags)
+            self.handleModifierKeyEvent(code: code, isPressed: isPressed)
         }
         globalFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: flagsHandler)
         localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
@@ -193,7 +499,6 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
             return event
         }
 
-        // Track if another regular key was pressed while holding a modifier (so ⌘+C / ⌥+A never falsely triggers stop)
         let keyDownHandler: (NSEvent) -> Void = { [weak self] _ in
             guard let self else { return }
             if self.isToggleModifierHeld || self.pendingHandsFreeQuickStopKeyCode != nil {
@@ -207,6 +512,8 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
             return event
         }
     }
+
+    // MARK: - Shared State Machine
 
     private func handlePTTComboDown() {
         DispatchQueue.main.async { [weak self] in
@@ -224,10 +531,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         }
     }
 
-    private func handleFlagsChanged(_ event: NSEvent) {
-        let code = event.keyCode
-        let isPressed = Self.isModifierKeyPressed(keyCode: code, flags: event.modifierFlags)
-
+    private func handleModifierKeyEvent(code: UInt16, isPressed: Bool) {
         // Optional modifier-only cancel shortcut while dictating
         if isDictationActive, let cancel = cancelBinding, cancel.isModifierOnly, cancel.keyCode == code, isPressed {
             DispatchQueue.main.async { [weak self] in
@@ -237,11 +541,10 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         }
 
         // 0. Granola-style quick single-modifier tap to finish Hands-Free dictation!
-        //    e.g., started Hands-Free with ⌘+Space or ⌥+Space -> later tap ⌘ or ⌥ (or PTT modifier) once to finish.
+        //    e.g., started Hands-Free with Right ⌘+Space -> later tap Right ⌘ once to finish.
         if isHandsFreeActive && isHandsFreeQuickStopModifier(keyCode: code) {
             let now = ProcessInfo.processInfo.systemUptime
             if isPressed {
-                // Only arm on a fresh press at least 0.35s after Hands-Free began (ignoring release of start chord)
                 if now - handsFreeStartedUptime >= 0.35 {
                     pendingHandsFreeQuickStopKeyCode = code
                     modifierInterruptedByOtherKey = false
@@ -292,7 +595,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     }
 
     /// Returns true if `keyCode` is either the Push-to-Talk modifier OR a modifier used in `toggleBinding`
-    /// (for example, tapping `⌘` finishes a `⌘ Space` hands-free session, tapping `⌥` finishes `⌥ Space`).
+    /// (honoring side specificity: e.g., `Right ⌘ Space` finishes on `Right ⌘`, leaving `Left ⌘` alone).
     private func isHandsFreeQuickStopModifier(keyCode: UInt16) -> Bool {
         if let ptt = pushToTalkBinding, ptt.isModifierOnly, ptt.keyCode == keyCode {
             return true
@@ -300,6 +603,19 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         guard let tog = toggleBinding else { return false }
         if tog.isModifierOnly && tog.keyCode == keyCode {
             return true
+        }
+        if let dev = tog.requiredDeviceModifierMask, dev != 0 {
+            switch keyCode {
+            case 54: return (dev & HotkeyBinding.rightCommandMask) != 0
+            case 55: return (dev & HotkeyBinding.leftCommandMask) != 0
+            case 61: return (dev & HotkeyBinding.rightOptionMask) != 0
+            case 58: return (dev & HotkeyBinding.leftOptionMask) != 0
+            case 62: return (dev & HotkeyBinding.rightControlMask) != 0
+            case 59: return (dev & HotkeyBinding.leftControlMask) != 0
+            case 60: return (dev & HotkeyBinding.rightShiftMask) != 0
+            case 56: return (dev & HotkeyBinding.leftShiftMask) != 0
+            default: return false
+            }
         }
         let mods = tog.modifierFlagsRaw
         switch keyCode {
@@ -322,7 +638,33 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         }
     }
 
+    public static func isModifierKeyPressed(keyCode: UInt16, cgFlags: CGEventFlags) -> Bool {
+        let raw = cgFlags.rawValue
+        let hasDeviceSideBits = (raw & HotkeyBinding.allDeviceModifierMask) != 0
+        switch keyCode {
+        case 54: return hasDeviceSideBits ? (raw & HotkeyBinding.rightCommandMask) != 0 : cgFlags.contains(.maskCommand)
+        case 55: return hasDeviceSideBits ? (raw & HotkeyBinding.leftCommandMask) != 0 : cgFlags.contains(.maskCommand)
+        case 61: return hasDeviceSideBits ? (raw & HotkeyBinding.rightOptionMask) != 0 : cgFlags.contains(.maskAlternate)
+        case 58: return hasDeviceSideBits ? (raw & HotkeyBinding.leftOptionMask) != 0 : cgFlags.contains(.maskAlternate)
+        case 62: return hasDeviceSideBits ? (raw & HotkeyBinding.rightControlMask) != 0 : cgFlags.contains(.maskControl)
+        case 59: return hasDeviceSideBits ? (raw & HotkeyBinding.leftControlMask) != 0 : cgFlags.contains(.maskControl)
+        case 60: return hasDeviceSideBits ? (raw & HotkeyBinding.rightShiftMask) != 0 : cgFlags.contains(.maskShift)
+        case 56: return hasDeviceSideBits ? (raw & HotkeyBinding.leftShiftMask) != 0 : cgFlags.contains(.maskShift)
+        case 63: return cgFlags.contains(.maskSecondaryFn)
+        default: return false
+        }
+    }
+
     public static func relevantModifierMask(from flags: NSEvent.ModifierFlags) -> UInt {
         flags.intersection([.command, .option, .control, .shift]).rawValue
+    }
+
+    public static func relevantModifierMask(from cgFlags: CGEventFlags) -> UInt {
+        var mask: UInt = 0
+        if cgFlags.contains(.maskShift)     { mask |= 1 << 17 }
+        if cgFlags.contains(.maskControl)   { mask |= 1 << 18 }
+        if cgFlags.contains(.maskAlternate) { mask |= 1 << 19 }
+        if cgFlags.contains(.maskCommand)   { mask |= 1 << 20 }
+        return mask
     }
 }

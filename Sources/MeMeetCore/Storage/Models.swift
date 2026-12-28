@@ -25,32 +25,74 @@ public enum LanguageMode: String, CaseIterable, Codable, Identifiable, Sendable 
 }
 
 public struct HotkeyBinding: Codable, Equatable, Hashable, Sendable {
+    // Device-dependent macOS IOKit modifier bits (from CGEventFlags.rawValue)
+    public static let leftControlMask: UInt64  = 0x0000_0001
+    public static let leftShiftMask: UInt64    = 0x0000_0002
+    public static let rightShiftMask: UInt64   = 0x0000_0004
+    public static let leftCommandMask: UInt64  = 0x0000_0008
+    public static let rightCommandMask: UInt64 = 0x0000_0010
+    public static let leftOptionMask: UInt64   = 0x0000_0020
+    public static let rightOptionMask: UInt64  = 0x0000_0040
+    public static let rightControlMask: UInt64 = 0x0000_2000
+    public static let rightSideModifierMask: UInt64 = rightCommandMask | rightOptionMask | rightShiftMask | rightControlMask
+    public static let allDeviceModifierMask: UInt64 = leftControlMask | rightControlMask | leftShiftMask | rightShiftMask | leftCommandMask | rightCommandMask | leftOptionMask | rightOptionMask
+
     /// Virtual key code (Carbon kVK_*).
     public var keyCode: UInt16
     /// Carbon/NSEvent modifier bitmask (only cmd/opt/ctrl/shift).
     public var modifierFlagsRaw: UInt
     /// True when the shortcut is a standalone modifier key (e.g. Right Option, Right Command).
     public var isModifierOnly: Bool
+    /// Optional device-specific modifier bitmask (e.g. `rightCommandMask` for `Right ⌘ Space`
+    /// so it never collides with Raycast/Spotlight on `Left ⌘ Space`).
+    public var requiredDeviceModifierMask: UInt64?
 
-    public init(keyCode: UInt16, modifierFlagsRaw: UInt = 0, isModifierOnly: Bool = false) {
+    public init(
+        keyCode: UInt16,
+        modifierFlagsRaw: UInt = 0,
+        isModifierOnly: Bool = false,
+        requiredDeviceModifierMask: UInt64? = nil
+    ) {
         self.keyCode = keyCode
         self.modifierFlagsRaw = modifierFlagsRaw
         self.isModifierOnly = isModifierOnly
+        self.requiredDeviceModifierMask = requiredDeviceModifierMask
     }
 
     public static let defaultPushToTalk = HotkeyBinding(keyCode: 61, modifierFlagsRaw: 0, isModifierOnly: true) // Right ⌥
     public static let defaultToggle = HotkeyBinding(keyCode: 49, modifierFlagsRaw: 1 << 19, isModifierOnly: false) // ⌥ Space
     public static let defaultCancel = HotkeyBinding(keyCode: 53, modifierFlagsRaw: 0, isModifierOnly: false) // Esc
 
+    /// Checks whether a CGEvent (`keyCode`, `flags`) matches this non-modifier combo,
+    /// honoring left/right modifier specificity when `requiredDeviceModifierMask` is set.
+    public func matchesCombo(keyCode: UInt16, modifierFlagsRaw: UInt, deviceFlagsRaw: UInt64) -> Bool {
+        guard !isModifierOnly, self.keyCode == keyCode, self.modifierFlagsRaw == modifierFlagsRaw else {
+            return false
+        }
+        if let required = requiredDeviceModifierMask, required != 0 {
+            return (deviceFlagsRaw & required) == required
+        }
+        return true
+    }
+
     public var displayString: String {
         if isModifierOnly {
             return Self.modifierOnlyLabel(for: keyCode)
         }
+        let dev = requiredDeviceModifierMask ?? 0
         var parts: [String] = []
-        if (modifierFlagsRaw & (1 << 18)) != 0 { parts.append("⌃") } // control
-        if (modifierFlagsRaw & (1 << 19)) != 0 { parts.append("⌥") } // option
-        if (modifierFlagsRaw & (1 << 17)) != 0 { parts.append("⇧") } // shift
-        if (modifierFlagsRaw & (1 << 20)) != 0 { parts.append("⌘") } // command
+        if (modifierFlagsRaw & (1 << 18)) != 0 {
+            parts.append((dev & Self.rightControlMask) != 0 ? "Right ⌃" : ((dev & Self.leftControlMask) != 0 ? "Left ⌃" : "⌃"))
+        }
+        if (modifierFlagsRaw & (1 << 19)) != 0 {
+            parts.append((dev & Self.rightOptionMask) != 0 ? "Right ⌥" : ((dev & Self.leftOptionMask) != 0 ? "Left ⌥" : "⌥"))
+        }
+        if (modifierFlagsRaw & (1 << 17)) != 0 {
+            parts.append((dev & Self.rightShiftMask) != 0 ? "Right ⇧" : ((dev & Self.leftShiftMask) != 0 ? "Left ⇧" : "⇧"))
+        }
+        if (modifierFlagsRaw & (1 << 20)) != 0 {
+            parts.append((dev & Self.rightCommandMask) != 0 ? "Right ⌘" : ((dev & Self.leftCommandMask) != 0 ? "Left ⌘" : "⌘"))
+        }
         parts.append(Self.keyLabel(for: keyCode))
         return parts.joined(separator: " ")
     }

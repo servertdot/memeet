@@ -707,7 +707,11 @@ final class AppState: ObservableObject {
 
     func refreshPermissions() {
         hasMicPermission = MicCapture.authorizationStatus() == .authorized
-        hasAccessibilityPermission = SmartContextReader.isAccessibilityTrusted(prompt: false)
+        let trusted = SmartContextReader.isAccessibilityTrusted(prompt: false)
+        hasAccessibilityPermission = trusted
+        if trusted {
+            hotkeyManager.refreshTapIfNeeded()
+        }
     }
 
     func requestMicPermission() {

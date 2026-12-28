@@ -381,6 +381,31 @@ final class MeMeetCoreTests: XCTestCase {
         XCTAssertEqual(msgs[1].role, .assistant)
     }
 
+    func testRightCommandSpaceMatchesOnlyRightCommandNotLeftCommand() throws {
+        let rightCmdSpace = HotkeyBinding(
+            keyCode: 49,
+            modifierFlagsRaw: 1 << 20,
+            isModifierOnly: false,
+            requiredDeviceModifierMask: HotkeyBinding.rightCommandMask
+        )
+        XCTAssertEqual(rightCmdSpace.displayString, "Right ⌘ Space")
+
+        XCTAssertTrue(rightCmdSpace.matchesCombo(
+            keyCode: 49,
+            modifierFlagsRaw: 1 << 20,
+            deviceFlagsRaw: HotkeyBinding.rightCommandMask
+        ))
+        XCTAssertFalse(rightCmdSpace.matchesCombo(
+            keyCode: 49,
+            modifierFlagsRaw: 1 << 20,
+            deviceFlagsRaw: HotkeyBinding.leftCommandMask
+        ))
+
+        let encoded = try JSONEncoder().encode(rightCmdSpace)
+        let decoded = try JSONDecoder().decode(HotkeyBinding.self, from: encoded)
+        XCTAssertEqual(decoded, rightCmdSpace)
+    }
+
     func testLocalizationDefaultAndLanguageSwitching() {
         let prevLang = L10n.language
         let hadStored = UserDefaults.standard.object(forKey: L10n.userDefaultsKey)

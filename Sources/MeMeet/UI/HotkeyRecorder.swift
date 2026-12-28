@@ -37,6 +37,7 @@ struct HotkeyRecorderButton: View {
     var onRecordingStateChange: ((Bool) -> Void)?
 
     @State private var isRecording = false
+    @State private var captureTap: HotkeyCaptureTap?
     @State private var keyDownMonitor: Any?
     @State private var flagsMonitor: Any?
     @State private var pendingModifierCode: UInt16?
@@ -106,6 +107,22 @@ struct HotkeyRecorderButton: View {
         modifierSawOtherKey = false
         onRecordingStateChange?(true)
 
+        // Primary: head-of-stream CGEventTap intercepts BEFORE Raycast/Spotlight so
+        // Right ⌘ + Space can be bound cleanly without opening Raycast.
+        let tap = HotkeyCaptureTap(allowEscapeAsBinding: allowEscapeAsBinding)
+        tap.onCaptured = { captured in
+            binding = captured
+            stopRecording()
+        }
+        tap.onCancelled = {
+            stopRecording()
+        }
+        if tap.start() {
+            captureTap = tap
+            return
+        }
+
+        // Fallback if Accessibility permission has not been granted yet
         keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             let code = event.keyCode
             let mods = GlobalHotkeyManager.relevantModifierMask(from: event.modifierFlags)
@@ -152,6 +169,7 @@ struct HotkeyRecorderButton: View {
     }
 
     private func stopRecording() {
+        if let tap = captureTap { tap.stop(); captureTap = nil }
         if let m = keyDownMonitor { NSEvent.removeMonitor(m); keyDownMonitor = nil }
         if let m = flagsMonitor { NSEvent.removeMonitor(m); flagsMonitor = nil }
         if isRecording {
