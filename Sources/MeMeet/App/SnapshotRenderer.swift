@@ -27,15 +27,16 @@ enum SnapshotRenderer {
             to: outDir.appendingPathComponent("memeet-main.png")
         )
 
-        // 2. Meetings workspace (dual-channel transcript + summary)
+        // 2. Meetings workspace (Transcript timeline view)
         state.selectedSection = .meetings
+        state.meetings[0].summaryMarkdown = ""
         let meetingsView = MainWindowView(appState: state)
             .preferredColorScheme(.dark)
             .frame(width: 1120, height: 700)
         renderToPNG(
             view: meetingsView,
             size: NSSize(width: 1120, height: 700),
-            to: outDir.appendingPathComponent("memeet-meetings.png")
+            to: outDir.appendingPathComponent("memeet-transcript.png")
         )
 
         // 3. Settings view (dual hotkey binders + Offline/Hybrid AI)
