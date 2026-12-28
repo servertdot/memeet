@@ -31,7 +31,10 @@ if [ -d "$ROOT_DIR/models/diarization" ]; then
   cp -R "$ROOT_DIR/models/diarization" "$RESOURCES_DIR/models/"
 fi
 
-cat > "$CONTENTS/Info.plist" << 'EOF'
+APP_VERSION="${MEMEET_VERSION:-0.1.0}"
+APP_BUILD="${MEMEET_BUILD_NUMBER:-1}"
+
+cat > "$CONTENTS/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -51,9 +54,9 @@ cat > "$CONTENTS/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${APP_BUILD}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
