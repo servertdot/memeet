@@ -210,6 +210,7 @@ struct MeetingDetailView: View {
     @State private var selectedTab: DetailTab = .transcript
     @State private var editableTitle: String = ""
     @State private var editableSummary: String = ""
+    @State private var isEditingSummary: Bool = false
     @State private var editingSegmentId: Int64?
     @State private var segmentDraftText: String = ""
     @State private var remoteRenameInput: String = ""
@@ -270,6 +271,7 @@ struct MeetingDetailView: View {
     private func syncDrafts(from meeting: MeetingRecord) {
         editableTitle = meeting.title
         editableSummary = meeting.summaryMarkdown
+        isEditingSummary = false
         editingSegmentId = nil
         if appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id {
             selectedTab = .transcript
@@ -682,12 +684,38 @@ struct MeetingDetailView: View {
 
                 Spacer()
 
-                if editableSummary != meeting.summaryMarkdown {
-                    Button("Save Notes") {
-                        appState.updateMeetingMeta(id: meeting.id, summaryMarkdown: editableSummary)
+                if !editableSummary.isEmpty {
+                    if isEditingSummary {
+                        Button("Готово") {
+                            if editableSummary != meeting.summaryMarkdown {
+                                appState.updateMeetingMeta(id: meeting.id, summaryMarkdown: editableSummary)
+                            }
+                            isEditingSummary = false
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    } else {
+                        Button {
+                            isEditingSummary = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "pencil")
+                                    .font(.system(size: 11))
+                                Text("Править")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundStyle(MeMeetTheme.textSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule()
+                                    .fill(Color.white.opacity(0.05))
+                                    .overlay(Capsule().stroke(MeMeetTheme.border))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Редактировать Markdown вручную")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
                 }
             }
 
@@ -723,7 +751,7 @@ struct MeetingDetailView: View {
                     Text("Конспект ещё не создан")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(MeMeetTheme.textSecondary)
-                    Text("Нажмите «Сгенерировать конспект», чтобы получить Краткое резюме, Решения и Action Items через локальную Ollama/MLX или облачный API.")
+                    Text("Нажмите «Сгенерировать конспект», чтобы получить выжимку, решения и Action Items через локальную Ollama/MLX или облачный API.")
                         .font(.system(size: 12))
                         .foregroundStyle(MeMeetTheme.textMuted)
                         .multilineTextAlignment(.center)
@@ -736,18 +764,21 @@ struct MeetingDetailView: View {
                         .fill(MeMeetTheme.cardBg.opacity(0.6))
                         .overlay(RoundedRectangle(cornerRadius: 12).stroke(MeMeetTheme.border))
                 )
-            } else {
+            } else if isEditingSummary {
                 TextEditor(text: $editableSummary)
-                    .font(.system(size: 13.5))
+                    .font(.system(size: 13, design: .monospaced))
                     .foregroundStyle(MeMeetTheme.textPrimary)
                     .scrollContentBackground(.hidden)
                     .padding(14)
-                    .frame(minHeight: 320)
+                    .frame(minHeight: 340)
                     .background(
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
                             .fill(MeMeetTheme.cardBg)
-                            .overlay(RoundedRectangle(cornerRadius: 11).stroke(MeMeetTheme.border))
+                            .overlay(RoundedRectangle(cornerRadius: 11).stroke(MeMeetTheme.accentBlue.opacity(0.45)))
                     )
+            } else {
+                MarkdownSummaryView(markdown: editableSummary)
+                    .padding(.top, 4)
             }
         }
     }
@@ -1201,6 +1232,262 @@ private func formatMeetingDateTime(_ date: Date) -> String {
     let df = DateFormatter()
     df.dateFormat = "MMM d, yyyy 'at' HH:mm"
     return df.string(from: date)
+}
+
+// MARK: - Rich Markdown Renderer for Meeting Summary
+
+private struct MarkdownSummaryView: View {
+    let markdown: String
+
+    private enum Block: Identifiable {
+        case heading(id: Int, level: Int, text: String)
+        case paragraph(id: Int, text: String, isLead: Bool)
+        case bullet(id: Int, indent: Int, text: String)
+        case checkbox(id: Int, checked: Bool, text: String)
+        case numbered(id: Int, number: String, text: String)
+        case quote(id: Int, text: String)
+        case divider(id: Int)
+
+        var id: Int {
+            switch self {
+            case .heading(let id, _, _),
+                 .paragraph(let id, _, _),
+                 .bullet(let id, _, _),
+                 .checkbox(let id, _, _),
+                 .numbered(let id, _, _),
+                 .quote(let id, _),
+                 .divider(let id):
+                return id
+            }
+        }
+    }
+
+    var body: some View {
+        let blocks = parseBlocks(markdown)
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(blocks) { block in
+                switch block {
+                case .heading(_, let level, let text):
+                    headingView(level: level, text: text)
+                case .paragraph(_, let text, let isLead):
+                    inlineMarkdownText(text)
+                        .font(.system(size: isLead ? 13.5 : 13))
+                        .lineSpacing(4)
+                        .foregroundStyle(isLead ? MeMeetTheme.textPrimary : MeMeetTheme.textPrimary.opacity(0.9))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                case .bullet(_, let indent, let text):
+                    HStack(alignment: .top, spacing: 9) {
+                        Circle()
+                            .fill(indent == 0 ? MeMeetTheme.accentBlue.opacity(0.75) : MeMeetTheme.textMuted)
+                            .frame(width: indent == 0 ? 5 : 4, height: indent == 0 ? 5 : 4)
+                            .padding(.top, 7)
+                        inlineMarkdownText(text)
+                            .font(.system(size: 13))
+                            .lineSpacing(3.5)
+                            .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.92))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.leading, CGFloat(indent) * 16 + 2)
+                case .checkbox(_, let checked, let text):
+                    HStack(alignment: .top, spacing: 9) {
+                        Image(systemName: checked ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 13))
+                            .foregroundStyle(checked ? MeMeetTheme.recordGreen : MeMeetTheme.accentBlue.opacity(0.85))
+                            .padding(.top, 2)
+                        inlineMarkdownText(text)
+                            .font(.system(size: 13))
+                            .lineSpacing(3.5)
+                            .foregroundStyle(checked ? MeMeetTheme.textSecondary : MeMeetTheme.textPrimary.opacity(0.92))
+                            .strikethrough(checked, color: MeMeetTheme.textMuted)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.leading, 2)
+                case .numbered(_, let number, let text):
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("\(number).")
+                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(MeMeetTheme.textSecondary)
+                            .frame(minWidth: 18, alignment: .trailing)
+                            .padding(.top, 0.5)
+                        inlineMarkdownText(text)
+                            .font(.system(size: 13))
+                            .lineSpacing(3.5)
+                            .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.92))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                case .quote(_, let text):
+                    HStack(alignment: .top, spacing: 10) {
+                        Capsule()
+                            .fill(MeMeetTheme.accentBlue.opacity(0.55))
+                            .frame(width: 2.5)
+                        inlineMarkdownText(text)
+                            .font(.system(size: 12.5))
+                            .lineSpacing(3)
+                            .foregroundStyle(MeMeetTheme.textSecondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.vertical, 2)
+                case .divider:
+                    Rectangle()
+                        .fill(MeMeetTheme.border)
+                        .frame(height: 1)
+                        .padding(.vertical, 6)
+                }
+            }
+        }
+        .textSelection(.enabled)
+        .frame(maxWidth: 720, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func headingView(level: Int, text: String) -> some View {
+        let icon = sectionIcon(for: text)
+        HStack(spacing: 7) {
+            if let icon {
+                Image(systemName: icon.name)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(icon.color)
+            }
+            Text(text)
+                .font(.system(size: level <= 2 ? 14.5 : 13.5, weight: .semibold))
+                .foregroundStyle(MeMeetTheme.textPrimary)
+        }
+        .padding(.top, 10)
+        .padding(.bottom, 1)
+    }
+
+    private func sectionIcon(for title: String) -> (name: String, color: Color)? {
+        let low = title.lowercased()
+        if low.contains("action") || low.contains("задач") || low.contains("шаг") {
+            return ("checklist", MeMeetTheme.recordGreen)
+        }
+        if low.contains("решен") || low.contains("decision") || low.contains("итог") {
+            return ("checkmark.seal.fill", MeMeetTheme.accentBlue)
+        }
+        if low.contains("вопрос") || low.contains("question") || low.contains("риск") {
+            return ("questionmark.circle", MeMeetTheme.warningAmber)
+        }
+        if low.contains("детал") || low.contains("контекст") || low.contains("detail") || low.contains("note") {
+            return ("text.alignleft", MeMeetTheme.textSecondary)
+        }
+        return nil
+    }
+
+    private func inlineMarkdownText(_ raw: String) -> Text {
+        if let attr = try? AttributedString(
+            markdown: raw,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attr)
+        }
+        return Text(raw)
+    }
+
+    private func parseBlocks(_ text: String) -> [Block] {
+        var result: [Block] = []
+        var nextId = 0
+        var seenHeading = false
+        var paragraphLines: [String] = []
+
+        func flushParagraph() {
+            guard !paragraphLines.isEmpty else { return }
+            let joined = paragraphLines.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                result.append(.paragraph(id: nextId, text: joined, isLead: !seenHeading))
+                nextId += 1
+            }
+            paragraphLines.removeAll()
+        }
+
+        for rawLine in text.components(separatedBy: .newlines) {
+            let leadingSpaces = rawLine.prefix { $0 == " " || $0 == "\t" }.count
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+
+            if trimmed.isEmpty {
+                flushParagraph()
+                continue
+            }
+
+            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+                flushParagraph()
+                result.append(.divider(id: nextId))
+                nextId += 1
+                continue
+            }
+
+            // Headings (#, ##, ###)
+            if trimmed.hasPrefix("#") {
+                let hashes = trimmed.prefix { $0 == "#" }.count
+                let after = trimmed.dropFirst(hashes)
+                if hashes >= 1 && hashes <= 4 && after.first == " " {
+                    flushParagraph()
+                    let title = after.trimmingCharacters(in: .whitespaces)
+                    // Drop redundant leading "Краткое резюме" / "Summary" heading
+                    let low = title.lowercased()
+                    let isRedundantLead = result.isEmpty && (
+                        low == "краткое резюме" || low == "резюме" || low == "summary" || low == "brief summary" || low == "overview"
+                    )
+                    if !isRedundantLead {
+                        seenHeading = true
+                        result.append(.heading(id: nextId, level: hashes, text: title))
+                        nextId += 1
+                    }
+                    continue
+                }
+            }
+
+            // Checkboxes: - [ ] or - [x]
+            if trimmed.hasPrefix("- [ ] ") || trimmed.hasPrefix("* [ ] ") {
+                flushParagraph()
+                result.append(.checkbox(id: nextId, checked: false, text: String(trimmed.dropFirst(6))))
+                nextId += 1
+                continue
+            }
+            if trimmed.hasPrefix("- [x] ") || trimmed.hasPrefix("- [X] ") || trimmed.hasPrefix("* [x] ") || trimmed.hasPrefix("* [X] ") {
+                flushParagraph()
+                result.append(.checkbox(id: nextId, checked: true, text: String(trimmed.dropFirst(6))))
+                nextId += 1
+                continue
+            }
+
+            // Bullets: - , * , •
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                flushParagraph()
+                let indent = min(2, leadingSpaces / 2)
+                result.append(.bullet(id: nextId, indent: indent, text: String(trimmed.dropFirst(2))))
+                nextId += 1
+                continue
+            }
+
+            // Numbered list: 1. ...
+            if let dotIdx = trimmed.firstIndex(of: "."),
+               dotIdx > trimmed.startIndex,
+               trimmed[..<dotIdx].allSatisfy(\.isNumber) {
+                let afterDot = trimmed.index(after: dotIdx)
+                if afterDot < trimmed.endIndex && trimmed[afterDot] == " " {
+                    flushParagraph()
+                    let num = String(trimmed[..<dotIdx])
+                    let body = String(trimmed[trimmed.index(after: afterDot)...])
+                    result.append(.numbered(id: nextId, number: num, text: body))
+                    nextId += 1
+                    continue
+                }
+            }
+
+            // Blockquote: > ...
+            if trimmed.hasPrefix("> ") {
+                flushParagraph()
+                result.append(.quote(id: nextId, text: String(trimmed.dropFirst(2))))
+                nextId += 1
+                continue
+            }
+
+            paragraphLines.append(trimmed)
+        }
+        flushParagraph()
+        return result
+    }
 }
 
 private func formatMeetingDuration(_ ms: Int) -> String {

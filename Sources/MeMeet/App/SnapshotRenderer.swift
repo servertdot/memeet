@@ -27,8 +27,32 @@ enum SnapshotRenderer {
             to: outDir.appendingPathComponent("memeet-main.png")
         )
 
-        // 2. Meetings workspace (Transcript timeline view)
+        // 2. Meetings workspace (Formatted Summary + Transcript timeline views)
         state.selectedSection = .meetings
+        state.meetings[0].summaryMarkdown = """
+        ## Краткое резюме
+        Протестировали двухканальную запись созвона через Core Audio Process Tap и локальную диаризацию спикеров на CoreML WeSpeaker. Все реплики корректно разделились между «Я», Сашей и вторым собеседником.
+
+        ## Ключевые решения
+        - Использовать **Core Audio Process Tap** без установки BlackHole.
+        - Сохранять голосовые профили в локальную SQLite-базу для автоматического узнавания на следующих созвонах.
+
+        ## Action Items
+        - [ ] **Я:** переименовать «Собеседник 2» в «Дима» и нажать «Запомнить голос».
+        - [ ] **Саша:** проверить качество распознавания в шумной комнате с AirPods.
+
+        ## Детали и контекст
+        - Средняя задержка `tinyasr` INT4 на Apple Silicon — меньше `40 мс`.
+        """
+        let summaryView = MainWindowView(appState: state)
+            .preferredColorScheme(.dark)
+            .frame(width: 1120, height: 700)
+        renderToPNG(
+            view: summaryView,
+            size: NSSize(width: 1120, height: 700),
+            to: outDir.appendingPathComponent("memeet-summary.png")
+        )
+
         state.meetings[0].summaryMarkdown = ""
         let meetingsView = MainWindowView(appState: state)
             .preferredColorScheme(.dark)
