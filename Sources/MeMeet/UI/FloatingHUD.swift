@@ -1,5 +1,30 @@
 import SwiftUI
 import AppKit
+import os
+
+/// Thread-safe, zero-SwiftUI-invalidation signal buffer feeding the VSync 120 FPS waveform Canvas.
+final class WaveformSignalBuffer: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: Array(repeating: Float(0.04), count: 9))
+    private let immediateFlag = OSAllocatedUnfairLock(initialState: false)
+
+    func update(_ bars: [Float]) {
+        guard bars.count == 9 else { return }
+        lock.withLock { $0 = bars }
+        immediateFlag.withLock { $0 = false }
+    }
+
+    func setImmediate(_ bars: [Float]) {
+        guard bars.count == 9 else { return }
+        lock.withLock { $0 = bars }
+        immediateFlag.withLock { $0 = true }
+    }
+
+    func snapshot() -> (bars: [Float], immediate: Bool) {
+        let b = lock.withLock { $0 }
+        let imm = immediateFlag.withLock { $0 }
+        return (b, imm)
+    }
+}
 
 /// Manages the ultra-compact bottom-center floating dictation pill HUD (non-activating NSPanel).
 @MainActor
@@ -93,7 +118,6 @@ struct FloatingHUDView: View {
         .padding(.bottom, 4)
         .frame(width: 380, height: 104, alignment: .bottom)
         .animation(.spring(response: 0.22, dampingFraction: 0.86), value: appState.dictationPhase)
-        .animation(.easeOut(duration: 0.14), value: appState.liveDisplayText)
         .animation(.easeOut(duration: 0.16), value: appState.hudToast)
     }
 
@@ -190,20 +214,12 @@ struct FloatingHUDView: View {
         let showControls = appState.activeDictationTrigger == .handsFree
 
         return HStack(spacing: 0) {
-            // 9 dynamic FFT-driven lime-green vertical waveform bars (~47 FPS + spectral flux)
-            HStack(spacing: 3) {
-                ForEach(0..<appState.waveformBars.count, id: \.self) { idx in
-                    let level = CGFloat(appState.waveformBars[idx])
-                    let barHeight: CGFloat = appState.dictationPhase == .finalizing
-                        ? 4
-                        : max(2.5, min(18, 2.5 + level * 15.5))
-                    Capsule()
-                        .fill(MeMeetTheme.waveformGreen)
-                        .frame(width: 2, height: barHeight)
-                        .animation(.easeOut(duration: 0.045), value: appState.waveformBars[idx])
-                }
-            }
-            .frame(height: 18)
+            // Native VSync (60/120Hz ProMotion) Canvas waveform with critically damped smoothing
+            SmoothWaveformCanvas(
+                buffer: appState.waveformBuffer,
+                isFinalizing: appState.dictationPhase == .finalizing
+            )
+            .frame(width: 42, height: 18)
             .padding(.leading, 11)
             .padding(.trailing, showControls ? 10 : 11)
 
@@ -252,5 +268,76 @@ struct FloatingHUDView: View {
         .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
         .compositingGroup()
         .shadow(color: .black.opacity(0.5), radius: 14, y: 5)
+    }
+}
+
+/// Display-VSync (60/120 Hz ProMotion) GPU Canvas waveform.
+/// Runs with dt-normalized asymmetric attack/decay smoothing and zero SwiftUI view-tree diffing.
+private struct SmoothWaveformCanvas: View {
+    let buffer: WaveformSignalBuffer
+    let isFinalizing: Bool
+
+    private final class SmoothingState {
+        var displayed: [Double] = Array(repeating: 0.04, count: 9)
+        var lastTimestamp: TimeInterval = 0
+    }
+
+    @State private var smoothing = SmoothingState()
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: nil, paused: false)) { timeline in
+            Canvas { context, size in
+                let now = timeline.date.timeIntervalSinceReferenceDate
+                let dt: Double
+                if smoothing.lastTimestamp == 0 {
+                    dt = 1.0 / 120.0
+                } else {
+                    dt = min(0.05, max(0.001, now - smoothing.lastTimestamp))
+                }
+                smoothing.lastTimestamp = now
+
+                let snap = buffer.snapshot()
+                let attackAlpha = 1.0 - exp(-dt * 38.0) // crisp, instant rise on voice onset
+                let decayAlpha  = 1.0 - exp(-dt * 14.0) // silky, liquid falloff with zero stepping
+
+                let barCount = 9
+                let barWidth: CGFloat = 2.0
+                let spacing: CGFloat = 3.0
+                let totalWidth = CGFloat(barCount) * barWidth + CGFloat(barCount - 1) * spacing
+                let startX = (size.width - totalWidth) * 0.5
+                let midY = size.height * 0.5
+                let color = MeMeetTheme.waveformGreen
+
+                for i in 0..<barCount {
+                    let target: Double
+                    if isFinalizing {
+                        let wave = 0.14 + 0.10 * sin(now * 6.5 - Double(i) * 0.55)
+                        target = max(0.06, wave)
+                    } else if snap.immediate {
+                        target = Double(snap.bars[i])
+                    } else {
+                        let raw = Double(snap.bars[i])
+                        // Tiny continuous organic shimmer proportional to live energy so motion feels fluid at 120Hz
+                        let shimmer = raw > 0.08 ? sin(now * 9.5 + Double(i) * 0.85) * 0.035 * raw : 0.0
+                        target = min(1.0, max(0.0, raw + shimmer))
+                    }
+
+                    if snap.immediate && !isFinalizing {
+                        smoothing.displayed[i] = target
+                    } else {
+                        let current = smoothing.displayed[i]
+                        let alpha = target > current ? attackAlpha : decayAlpha
+                        smoothing.displayed[i] = current + (target - current) * alpha
+                    }
+
+                    let level = CGFloat(smoothing.displayed[i])
+                    let height = max(2.5, min(size.height, 2.5 + level * (size.height - 2.5)))
+                    let x = startX + CGFloat(i) * (barWidth + spacing)
+                    let rect = CGRect(x: x, y: midY - height * 0.5, width: barWidth, height: height)
+                    let path = Path(roundedRect: rect, cornerRadius: barWidth * 0.5)
+                    context.fill(path, with: .color(color))
+                }
+            }
+        }
     }
 }

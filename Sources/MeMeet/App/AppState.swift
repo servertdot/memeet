@@ -308,7 +308,12 @@ final class AppState: ObservableObject {
             hotkeyManager.isHandsFreeActive = (dictationPhase == .recording && activeDictationTrigger == .handsFree)
         }
     }
-    @Published var waveformBars: [Float] = Array(repeating: 0.04, count: 9)
+    /// Lock-free / non-Published target waveform buffer read at display VSync (up to 120 FPS)
+    /// by `SmoothWaveformCanvas` without triggering SwiftUI `objectWillChange` on `AppState`.
+    let waveformBuffer = WaveformSignalBuffer()
+    var waveformBars: [Float] = Array(repeating: 0.04, count: 9) {
+        didSet { waveformBuffer.setImmediate(waveformBars) }
+    }
     @Published var liveCommittedText: String = ""
     @Published var livePartialText: String = ""
     @Published var hudToast: HUDToastContent?
@@ -796,10 +801,7 @@ final class AppState: ObservableObject {
         )
 
         micCapture.onWaveformBars = { [weak self] bars in
-            DispatchQueue.main.async {
-                guard let self, self.dictationPhase == .recording else { return }
-                self.waveformBars = bars
-            }
+            self?.waveformBuffer.update(bars)
         }
 
         let worker = asrWorker

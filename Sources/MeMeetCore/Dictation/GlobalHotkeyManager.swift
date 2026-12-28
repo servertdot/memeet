@@ -185,6 +185,8 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
                 handsFreeStartedUptime = ProcessInfo.processInfo.systemUptime
                 pendingHandsFreeQuickStopKeyCode = nil
                 modifierInterruptedByOtherKey = false
+                isPTTModifierHeld = false
+                isPTTComboHeld = false
             } else if !isHandsFreeActive {
                 pendingHandsFreeQuickStopKeyCode = nil
             }
@@ -389,9 +391,15 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
             }
 
             // 4. Granola-style: holding Push-to-Talk modifier (e.g. Right ⌥ or Right ⌘) + pressing Space locks Hands-Free!
-            if isPTTModifierHeld && code == 49 {
+            //    Always verify the modifier is STILL physically held in the live CGEvent flags so plain Space can NEVER trigger this.
+            if isPTTModifierHeld && code == 49,
+               let ptt = pushToTalkBinding,
+               ptt.isModifierOnly,
+               mods != 0,
+               Self.isModifierKeyPressed(keyCode: ptt.keyCode, cgFlags: cgFlags) {
                 swallowedKeyUpCodes.insert(code)
                 modifierInterruptedByOtherKey = true
+                isPTTModifierHeld = false
                 if !isRepeat {
                     DispatchQueue.main.async { [weak self] in self?.onToggle?() }
                 }
@@ -532,6 +540,18 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     }
 
     private func handleModifierKeyEvent(code: UInt16, isPressed: Bool) {
+        // Always release held-modifier flags when the key goes up so state can NEVER stick across mode transitions
+        if !isPressed {
+            if let ptt = pushToTalkBinding, ptt.isModifierOnly, ptt.keyCode == code, isPTTModifierHeld {
+                isPTTModifierHeld = false
+                if !isHandsFreeActive {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onPushToTalkStop?()
+                    }
+                }
+            }
+        }
+
         // Optional modifier-only cancel shortcut while dictating
         if isDictationActive, let cancel = cancelBinding, cancel.isModifierOnly, cancel.keyCode == code, isPressed {
             DispatchQueue.main.async { [weak self] in
@@ -561,16 +581,12 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
             return
         }
 
-        // 1. Push-to-Talk standalone modifier
+        // 1. Push-to-Talk standalone modifier (press only; release is already handled above)
         if let ptt = pushToTalkBinding, ptt.isModifierOnly, ptt.keyCode == code {
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                if isPressed && !self.isPTTModifierHeld {
-                    self.isPTTModifierHeld = true
-                    self.onPushToTalkStart?()
-                } else if !isPressed && self.isPTTModifierHeld {
-                    self.isPTTModifierHeld = false
-                    self.onPushToTalkStop?()
+            if isPressed && !isPTTModifierHeld {
+                isPTTModifierHeld = true
+                DispatchQueue.main.async { [weak self] in
+                    self?.onPushToTalkStart?()
                 }
             }
             return

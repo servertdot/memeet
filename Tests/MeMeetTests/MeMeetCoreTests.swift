@@ -400,6 +400,11 @@ final class MeMeetCoreTests: XCTestCase {
             modifierFlagsRaw: 1 << 20,
             deviceFlagsRaw: HotkeyBinding.leftCommandMask
         ))
+        XCTAssertFalse(rightCmdSpace.matchesCombo(
+            keyCode: 49,
+            modifierFlagsRaw: 0,
+            deviceFlagsRaw: 0
+        ))
 
         let encoded = try JSONEncoder().encode(rightCmdSpace)
         let decoded = try JSONDecoder().decode(HotkeyBinding.self, from: encoded)
