@@ -503,6 +503,11 @@ private struct SettingsWindowConfigurator: NSViewRepresentable {
 
 struct SettingsView: View {
     @ObservedObject var appState: AppState
+    @State private var showAddMCPSheet = false
+    @State private var newMCPName = ""
+    @State private var newMCPCommand = ""
+    @State private var newMCPArgs = ""
+    @State private var newMCPEnv = ""
 
     var body: some View {
         HStack(spacing: 0) {
@@ -588,6 +593,9 @@ struct SettingsView: View {
             .ignoresSafeArea(.container, edges: .top)
         }
         .background(SettingsWindowConfigurator())
+        .sheet(isPresented: $showAddMCPSheet) {
+            addMCPServerSheet
+        }
     }
 
     // MARK: - General Tab
@@ -759,6 +767,48 @@ struct SettingsView: View {
             }
         }
 
+        settingsSection(appState.tr("Voice Command (Inline AI)", ru: "Голосовые команды (Inline AI)"), icon: "sparkles") {
+            settingsRow(
+                appState.tr("Voice Command shortcut", ru: "Хоткей голосовой команды"),
+                subtitle: appState.tr(
+                    "Rewrite selected text in place, draft replies, or ask about your recorded meetings (supports combo or hold-modifier)",
+                    ru: "Переписывает выделенный текст на месте, пишет ответы и отвечает по вашим созвонам (комбинация или удержание модификатора)"
+                )
+            ) {
+                HotkeyRecorderButton(
+                    binding: $appState.voiceCommandHotkey,
+                    placeholder: appState.tr("Set shortcut…", ru: "Назначить…")
+                ) { recording in
+                    appState.isRecordingShortcut = recording
+                }
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                appState.tr("Smart Single-Hotkey Mode (CoreML ANE)", ru: "Умный единый хоткей (CoreML ANE)"),
+                subtitle: appState.tr(
+                    "Auto-routes your regular dictation hotkey between dictation, rewrites, and actions locally in ~2 ms (with \"Paste as text\" undo)",
+                    ru: "Автоматически отличает диктовку от команд и реврайтов на основном хоткее локально за ~2 мс (с кнопкой «Как текст»)"
+                )
+            ) {
+                HStack(spacing: 8) {
+                    if appState.smartSingleHotkeyEnabled {
+                        Button(appState.tr("Reset", ru: "Сброс")) {
+                            appState.resetSmartRouterOverrides()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help(appState.tr("Clear learned \"Paste as text\" exceptions", ru: "Очистить запомненные исключения «Как текст»"))
+                    }
+                    Toggle("", isOn: $appState.smartSingleHotkeyEnabled)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .fixedSize()
+                }
+            }
+        }
+
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "info.circle")
                 .font(.system(size: 13))
@@ -819,7 +869,74 @@ struct SettingsView: View {
                 .fixedSize()
             }
 
-            if appState.llmConfig.dictationMode == .offlineLocal || appState.llmConfig.meetingSummaryMode == .offlineLocal {
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                appState.tr("Voice Command (Inline AI)", ru: "Голосовые команды (Inline AI)"),
+                subtitle: appState.tr(
+                    "Rewrite selected text in place, compose replies, and query your meetings by voice",
+                    ru: "Переписывает выделенный текст на месте, пишет ответы и ищет по созвонам голосом"
+                )
+            ) {
+                Picker("", selection: $appState.llmConfig.voiceCommandMode) {
+                    ForEach(LLMProcessingMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+
+            if appState.llmConfig.voiceCommandMode != .off {
+                Divider().overlay(MeMeetTheme.border)
+
+                settingsRow(
+                    appState.tr("Use recorded meetings as context", ru: "Использовать созвоны как контекст"),
+                    subtitle: appState.tr(
+                        "Automatically searches local meeting transcripts and summaries when your command references a call or colleague",
+                        ru: "Автоматически ищет по локальным транскриптам и саммари, когда команда ссылается на созвон или коллегу"
+                    )
+                ) {
+                    Toggle("", isOn: $appState.llmConfig.voiceCommandUseMeetings)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .fixedSize()
+                }
+
+                Divider().overlay(MeMeetTheme.border)
+
+                settingsRow(
+                    appState.tr("macOS Actions, Shortcuts & MCP", ru: "Действия macOS, Shortcuts и MCP"),
+                    subtitle: appState.tr(
+                        "Create Apple Notes & Reminders, open apps/links, run Shortcuts, and call MCP tools by voice",
+                        ru: "Создание заметок и напоминаний, открытие приложений/ссылок, запуск Shortcuts и MCP-инструментов голосом"
+                    )
+                ) {
+                    Toggle("", isOn: $appState.llmConfig.voiceCommandEnableActions)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .fixedSize()
+                }
+
+                if appState.llmConfig.voiceCommandEnableActions {
+                    Divider().overlay(MeMeetTheme.border)
+
+                    settingsRow(
+                        appState.tr("Confirm before running actions", ru: "Подтверждать перед выполнением"),
+                        subtitle: appState.tr(
+                            "Shows a quick Run / Cancel card in the HUD for Notes, Reminders, Shortcuts, and MCP tools",
+                            ru: "Показывает карточку «Выполнить / Отмена» в HUD для заметок, напоминаний, Shortcuts и MCP"
+                        )
+                    ) {
+                        Toggle("", isOn: $appState.llmConfig.voiceCommandConfirmActions)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .fixedSize()
+                    }
+                }
+            }
+
+            if appState.llmConfig.dictationMode == .offlineLocal || appState.llmConfig.meetingSummaryMode == .offlineLocal || appState.llmConfig.voiceCommandMode == .offlineLocal {
                 Divider().overlay(MeMeetTheme.border)
 
                 settingsRow(
@@ -869,7 +986,7 @@ struct SettingsView: View {
                 .padding(.bottom, 10)
             }
 
-            if appState.llmConfig.dictationMode == .cloudHybrid || appState.llmConfig.meetingSummaryMode == .cloudHybrid {
+            if appState.llmConfig.dictationMode == .cloudHybrid || appState.llmConfig.meetingSummaryMode == .cloudHybrid || appState.llmConfig.voiceCommandMode == .cloudHybrid {
                 Divider().overlay(MeMeetTheme.border)
 
                 settingsRow(appState.tr("Cloud provider", ru: "Cloud провайдер")) {
@@ -962,6 +1079,132 @@ struct SettingsView: View {
             }
         }
 
+        if appState.llmConfig.voiceCommandMode != .off && appState.llmConfig.voiceCommandEnableActions {
+            settingsSection(appState.tr("Voice Actions, Shortcuts & MCP", ru: "Голосовые действия, Shortcuts и MCP"), icon: "bolt.fill") {
+                settingsRow(
+                    appState.tr("Apple Shortcuts", ru: "Быстрые команды (Apple Shortcuts)"),
+                    subtitle: appState.availableShortcuts.isEmpty
+                        ? appState.tr("No shortcuts discovered yet", ru: "Шорткаты пока не найдены")
+                        : appState.tr(
+                            "\(appState.availableShortcuts.count) shortcuts available: \(appState.availableShortcuts.prefix(4).joined(separator: ", "))",
+                            ru: "Доступно \(appState.availableShortcuts.count): \(appState.availableShortcuts.prefix(4).joined(separator: ", "))"
+                        )
+                ) {
+                    Button {
+                        appState.refreshInstalledShortcuts()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if appState.isRefreshingShortcuts {
+                                ProgressView().controlSize(.mini)
+                            }
+                            Text(appState.tr("Refresh", ru: "Обновить"))
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(appState.isRefreshingShortcuts)
+                }
+
+                Divider().overlay(MeMeetTheme.border)
+
+                settingsRow(
+                    appState.tr("MCP Servers (stdio)", ru: "MCP-серверы (stdio)"),
+                    subtitle: appState.tr(
+                        "Connect local MCP servers (Linear, Kaiten, Notion, GitHub, Filesystem) to invoke their tools by voice",
+                        ru: "Подключите локальные MCP-серверы (Kaiten, Linear, Notion, GitHub), чтобы вызывать их инструменты голосом"
+                    )
+                ) {
+                    Button {
+                        newMCPName = ""
+                        newMCPCommand = ""
+                        newMCPArgs = ""
+                        newMCPEnv = ""
+                        showAddMCPSheet = true
+                    } label: {
+                        Label(appState.tr("Add Server", ru: "Добавить"), systemImage: "plus")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                if !appState.mcpServers.isEmpty {
+                    VStack(spacing: 6) {
+                        ForEach(appState.mcpServers) { server in
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(server.name)
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .foregroundStyle(MeMeetTheme.textPrimary)
+                                        let count = appState.toolsCount(forMCPServer: server.id)
+                                        if count > 0 {
+                                            Text("\(count) tools")
+                                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                                .foregroundStyle(MeMeetTheme.accentBlue)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(Capsule().fill(MeMeetTheme.accentBlue.opacity(0.14)))
+                                        }
+                                    }
+                                    Text(([server.command] + server.arguments).joined(separator: " "))
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(MeMeetTheme.textMuted)
+                                        .lineLimit(1)
+                                    if let st = appState.mcpServerStatus[server.id], !st.isEmpty {
+                                        Text(st)
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(MeMeetTheme.textSecondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+
+                                Button {
+                                    appState.refreshMCPServerTools(server)
+                                } label: {
+                                    if appState.isRefreshingMCPServerId == server.id {
+                                        ProgressView().controlSize(.mini)
+                                    } else {
+                                        Image(systemName: "arrow.clockwise")
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(MeMeetTheme.textSecondary)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .help(appState.tr("Discover tools", ru: "Обновить список инструментов"))
+
+                                Toggle("", isOn: Binding(
+                                    get: { server.isEnabled },
+                                    set: { _ in appState.toggleMCPServerEnabled(server) }
+                                ))
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .labelsHidden()
+
+                                Button {
+                                    appState.deleteMCPServer(server)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(MeMeetTheme.textMuted)
+                                }
+                                .buttonStyle(.plain)
+                                .help(appState.tr("Remove server", ru: "Удалить сервер"))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(Color.white.opacity(0.035))
+                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(MeMeetTheme.border))
+                            )
+                        }
+                    }
+                    .padding(.bottom, 10)
+                }
+            }
+        }
+
         settingsSection(appState.tr("On-Device Local Models", ru: "Локальные модели на устройстве"), icon: "cpu") {
             settingsRow(appState.tr("Speech recognition (tinyasr INT4)", ru: "Распознавание речи (tinyasr INT4)")) {
                 statusPill(
@@ -978,6 +1221,16 @@ struct SettingsView: View {
                     granted: appState.isDiarizationReady,
                     okText: appState.tr("Active", ru: "Активна"),
                     missingText: appState.tr("Not found", ru: "Не найдена")
+                )
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(appState.tr("Semantic router & search (CoreML E5 ANE)", ru: "Семантический роутер и поиск (CoreML E5 ANE)")) {
+                statusPill(
+                    granted: appState.isSemanticRouterReady,
+                    okText: appState.tr("Active · 384d", ru: "Активен · 384d"),
+                    missingText: appState.tr("Not found", ru: "Не найден")
                 )
             }
         }
@@ -1126,6 +1379,82 @@ struct SettingsView: View {
                     .overlay(Capsule().stroke(MeMeetTheme.border))
             )
             .fixedSize()
+    }
+
+    private var addMCPServerSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(appState.tr("Add MCP Server (stdio)", ru: "Добавить MCP-сервер (stdio)"))
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(MeMeetTheme.textPrimary)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(appState.tr("Server name", ru: "Название"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(MeMeetTheme.textSecondary)
+                TextField("e.g. Kaiten, Linear, Filesystem", text: $newMCPName)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(appState.tr("Command", ru: "Команда"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(MeMeetTheme.textSecondary)
+                TextField("e.g. npx, uvx, node, /path/to/server", text: $newMCPCommand)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(appState.tr("Arguments (optional)", ru: "Аргументы (необязательно)"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(MeMeetTheme.textSecondary)
+                TextField("e.g. -y @modelcontextprotocol/server-filesystem ~/Documents", text: $newMCPArgs)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(appState.tr("Environment variables (optional, KEY=VALUE per line)", ru: "Переменные окружения (необязательно, KEY=VALUE построчно)"))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(MeMeetTheme.textSecondary)
+                TextEditor(text: $newMCPEnv)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .frame(height: 68)
+                    .padding(4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.white.opacity(0.05))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(MeMeetTheme.border))
+                    )
+            }
+
+            HStack {
+                Spacer()
+                Button(appState.tr("Cancel", ru: "Отмена")) {
+                    showAddMCPSheet = false
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Button(appState.tr("Add & Connect", ru: "Добавить и подключить")) {
+                    appState.addMCPServer(
+                        name: newMCPName,
+                        command: newMCPCommand,
+                        argumentsText: newMCPArgs,
+                        environmentText: newMCPEnv
+                    )
+                    showAddMCPSheet = false
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(
+                    newMCPName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                    newMCPCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+        .preferredColorScheme(.dark)
     }
 
     private func statusPill(granted: Bool, okText: String? = nil, missingText: String? = nil) -> some View {

@@ -12,6 +12,8 @@ private final class ASRSessionWorker: @unchecked Sendable {
 
     private var engine: TinyASREngine?
     private var speakerEmbedder: SpeakerEmbedder?
+    private var semanticEmbedder: SemanticEmbedder?
+    private var intentRouter: LocalIntentRouter?
     private var session: TinyASRSession?
     private var autoLangBuffer: [Float] = []
     private var contextPhrases: [String] = []
@@ -34,7 +36,15 @@ private final class ASRSessionWorker: @unchecked Sendable {
         queue.sync { self.speakerEmbedder }
     }
 
-    func loadModels(completion: @escaping @Sendable (Result<(TinyASREngine, String, Bool), Error>) -> Void) {
+    func currentSemanticEmbedder() -> SemanticEmbedder? {
+        queue.sync { self.semanticEmbedder }
+    }
+
+    func currentIntentRouter() -> LocalIntentRouter? {
+        queue.sync { self.intentRouter }
+    }
+
+    func loadModels(completion: @escaping @Sendable (Result<(TinyASREngine, String, Bool, Bool), Error>) -> Void) {
         queue.async {
             guard let paths = ModelManager.locateModels() else {
                 completion(.failure(TinyASRError.modelNotFound(L10n.tr(
@@ -47,8 +57,19 @@ private final class ASRSessionWorker: @unchecked Sendable {
                 let loaded = try TinyASREngine(paths: paths)
                 self.engine = loaded
                 self.speakerEmbedder = SpeakerEmbedder(paths: paths)
+                if let semModel = paths.semanticModelPath,
+                   let semTok = paths.semanticTokenizerPath,
+                   let embedder = try? SemanticEmbedder(modelPath: semModel, tokenizerPath: semTok) {
+                    self.semanticEmbedder = embedder
+                    let router = LocalIntentRouter(embedder: embedder)
+                    router.warmUp()
+                    self.intentRouter = router
+                } else {
+                    self.semanticEmbedder = nil
+                    self.intentRouter = nil
+                }
                 let modelFile = (paths.asrPath as NSString).lastPathComponent
-                completion(.success((loaded, modelFile, self.speakerEmbedder != nil)))
+                completion(.success((loaded, modelFile, self.speakerEmbedder != nil, self.semanticEmbedder != nil)))
             } catch {
                 completion(.failure(error))
             }
@@ -277,6 +298,11 @@ final class AppState: ObservableObject {
         case handsFree
     }
 
+    enum DictationIntent: Equatable {
+        case dictate
+        case voiceCommand
+    }
+
     // Navigation & selection
     @Published var selectedSection: SidebarSection = .meetings
     @Published var selectedSettingsTab: SettingsTab = .general
@@ -300,7 +326,7 @@ final class AppState: ObservableObject {
     @Published var engineStatus: EngineStatus = .loading
     @Published var dictationPhase: DictationPhase = .idle {
         didSet {
-            hotkeyManager.isDictationActive = (dictationPhase == .recording)
+            hotkeyManager.isDictationActive = (dictationPhase == .recording || voiceCommandCard != nil || pendingVoiceAction != nil)
             hotkeyManager.isHandsFreeActive = (dictationPhase == .recording && activeDictationTrigger == .handsFree)
         }
     }
@@ -308,6 +334,62 @@ final class AppState: ObservableObject {
         didSet {
             hotkeyManager.isHandsFreeActive = (dictationPhase == .recording && activeDictationTrigger == .handsFree)
         }
+    }
+    @Published var activeDictationIntent: DictationIntent = .dictate
+    @Published var voiceCommandStatusText: String?
+    @Published var voiceCommandSelectionChars: Int = 0
+    @Published var voiceCommandCard: VoiceCommandResult? {
+        didSet {
+            hotkeyManager.isDictationActive = (dictationPhase == .recording || voiceCommandCard != nil || pendingVoiceAction != nil)
+            if voiceCommandCard != nil || pendingVoiceAction != nil {
+                hudController.showCard()
+            } else if dictationPhase == .idle && hudToast == nil {
+                hudController.hide()
+            } else {
+                hudController.restoreCompactSize()
+            }
+        }
+    }
+    @Published var voiceCommandCardCopied: Bool = false
+
+    // Step 3: Voice Actions, Apple Shortcuts & MCP Stdio Servers
+    @Published var availableShortcuts: [String] = []
+    @Published var isRefreshingShortcuts: Bool = false
+    @Published var mcpServers: [MCPServerConfig] = [] {
+        didSet {
+            if let data = try? JSONEncoder().encode(mcpServers) {
+                UserDefaults.standard.set(data, forKey: "memeet.mcpServers")
+            }
+        }
+    }
+    @Published var discoveredMCPTools: [MCPToolDescriptor] = [] {
+        didSet {
+            if let data = try? JSONEncoder().encode(discoveredMCPTools) {
+                UserDefaults.standard.set(data, forKey: "memeet.mcpTools")
+            }
+        }
+    }
+    @Published var mcpServerStatus: [String: String] = [:]
+    @Published var isRefreshingMCPServerId: String?
+    @Published var pendingVoiceAction: VoiceActionPlan? {
+        didSet {
+            hotkeyManager.isDictationActive = (dictationPhase == .recording || voiceCommandCard != nil || pendingVoiceAction != nil)
+            if pendingVoiceAction != nil || voiceCommandCard != nil {
+                hudController.showCard()
+            } else if dictationPhase == .idle && hudToast == nil {
+                hudController.hide()
+            } else {
+                hudController.restoreCompactSize()
+            }
+        }
+    }
+    @Published var isExecutingVoiceAction: Bool = false
+    @Published var isSemanticRouterReady: Bool = false
+    @Published var lastVoiceActionWasOffline: Bool = false
+    @Published var smartFallbackRawText: String?
+    @Published var smartFallbackBundleId: String?
+    @Published var smartSingleHotkeyEnabled: Bool {
+        didSet { UserDefaults.standard.set(smartSingleHotkeyEnabled, forKey: "memeet.smartSingleHotkey") }
     }
     /// Lock-free / non-Published target waveform buffer read at display VSync (up to 120 FPS)
     /// by `SmoothWaveformCanvas` without triggering SwiftUI `objectWillChange` on `AppState`.
@@ -402,6 +484,12 @@ final class AppState: ObservableObject {
             hotkeyManager.toggleBinding = toggleHotkey
         }
     }
+    @Published var voiceCommandHotkey: HotkeyBinding? {
+        didSet {
+            Self.saveHotkey(voiceCommandHotkey, key: "memeet.hotkey.voiceCommand")
+            hotkeyManager.voiceCommandBinding = voiceCommandHotkey
+        }
+    }
     @Published var cancelHotkey: HotkeyBinding? {
         didSet {
             Self.saveHotkey(cancelHotkey, key: "memeet.hotkey.cancel")
@@ -449,10 +537,12 @@ final class AppState: ObservableObject {
     private let llmService = LLMService()
 
     private var activeContextSnapshot = SmartContextSnapshot()
+    private var activeUIInspectionSnapshot: UIInspectionSnapshot?
     private var activeContextPhrasesCount: Int = 0
     private var recordingStartedAt: Date?
     private var meetingStartedAt: Date?
     private var meetingTimer: Timer?
+    private var selectionPollTimer: Timer?
     private var activeSessionGeneration: UInt64 = 0
 
     let hudController = FloatingHUDController()
@@ -471,10 +561,12 @@ final class AppState: ObservableObject {
         self.languageMode = LanguageMode(rawValue: ud.string(forKey: "memeet.languageMode") ?? "") ?? .auto
         self.pushToTalkHotkey = Self.loadHotkey(key: "memeet.hotkey.pushToTalk", fallback: .defaultPushToTalk)
         self.toggleHotkey = Self.loadHotkey(key: "memeet.hotkey.toggle", fallback: .defaultToggle)
+        self.voiceCommandHotkey = Self.loadHotkey(key: "memeet.hotkey.voiceCommand", fallback: .defaultVoiceCommand)
         self.cancelHotkey = Self.loadHotkey(key: "memeet.hotkey.cancel", fallback: .defaultCancel)
         self.smartContextEnabled = ud.object(forKey: "memeet.smartContext") as? Bool ?? true
         self.autoLearnEnabled = ud.object(forKey: "memeet.autoLearn") as? Bool ?? true
         self.autoPasteEnabled = ud.object(forKey: "memeet.autoPaste") as? Bool ?? true
+        self.smartSingleHotkeyEnabled = ud.object(forKey: "memeet.smartSingleHotkey") as? Bool ?? false
         self.showLiveCaptionAboveHUD = ud.object(forKey: "memeet.showLiveCaption") as? Bool ?? true
         self.dictationDuckVolumePercent = ud.object(forKey: "memeet.duckVolumePercent") as? Double ?? 5.0
         self.showMeetingOverlay = ud.object(forKey: "memeet.showMeetingOverlay") as? Bool ?? true
@@ -642,10 +734,20 @@ final class AppState: ObservableObject {
         self.cloudAPIKey = KeychainStore.loadAPIKey(for: loadedLLM.cloudProvider)
         self.database = try? MeMeetDatabase()
 
+        if let data = ud.data(forKey: "memeet.mcpServers"),
+           let decoded = try? JSONDecoder().decode([MCPServerConfig].self, from: data) {
+            self.mcpServers = decoded
+        }
+        if let data = ud.data(forKey: "memeet.mcpTools"),
+           let decoded = try? JSONDecoder().decode([MCPToolDescriptor].self, from: data) {
+            self.discoveredMCPTools = decoded
+        }
+
         refreshPermissions()
         reloadData()
         configureCallbacks()
         loadEngineAsync()
+        refreshInstalledShortcuts()
 
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -771,6 +873,10 @@ final class AppState: ObservableObject {
         return tr("Not set", ru: "не назначен")
     }
 
+    var voiceCommandHotkeySummary: String {
+        voiceCommandHotkey?.displayString ?? tr("Not set", ru: "не назначен")
+    }
+
     private func configureCallbacks() {
         hudController.attach(appState: self)
         meetingOverlayController.attach(appState: self)
@@ -779,13 +885,25 @@ final class AppState: ObservableObject {
             Task { @MainActor in self?.handleToggleShortcut() }
         }
         hotkeyManager.onPushToTalkStart = { [weak self] in
-            Task { @MainActor in self?.startDictation(trigger: .pushToTalk) }
+            Task { @MainActor in self?.startDictation(trigger: .pushToTalk, intent: .dictate) }
         }
         hotkeyManager.onPushToTalkStop = { [weak self] in
             Task { @MainActor in
-                guard let self, self.activeDictationTrigger == .pushToTalk else { return }
+                guard let self, self.activeDictationIntent == .dictate, self.activeDictationTrigger == .pushToTalk else { return }
                 self.finishDictation()
             }
+        }
+        hotkeyManager.onVoiceCommandStart = { [weak self] in
+            Task { @MainActor in self?.startDictation(trigger: .pushToTalk, intent: .voiceCommand) }
+        }
+        hotkeyManager.onVoiceCommandStop = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.activeDictationIntent == .voiceCommand, self.activeDictationTrigger == .pushToTalk else { return }
+                self.finishDictation()
+            }
+        }
+        hotkeyManager.onVoiceCommandToggle = { [weak self] in
+            Task { @MainActor in self?.handleVoiceCommandToggleShortcut() }
         }
         hotkeyManager.onHandsFreeQuickFinish = { [weak self] in
             Task { @MainActor in
@@ -794,11 +912,12 @@ final class AppState: ObservableObject {
             }
         }
         hotkeyManager.onCancel = { [weak self] in
-            Task { @MainActor in self?.cancelDictation() }
+            Task { @MainActor in self?.handleCancelShortcut() }
         }
         hotkeyManager.configure(
             pushToTalk: pushToTalkHotkey,
             toggle: toggleHotkey,
+            voiceCommand: voiceCommandHotkey,
             cancel: cancelHotkey
         )
 
@@ -868,13 +987,17 @@ final class AppState: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 switch result {
-                case .success(let (loaded, modelFile, hasDiarization)):
+                case .success(let (loaded, modelFile, hasDiarization, hasSemantic)):
                     self.isDiarizationReady = hasDiarization
+                    self.isSemanticRouterReady = hasSemantic
                     self.engineStatus = .ready(
                         modelName: modelFile,
                         threads: loaded.gcdThreads,
                         languages: loaded.languages
                     )
+                    if hasSemantic {
+                        self.indexRecentMeetingsInBackground()
+                    }
                 case .failure(let error):
                     if case TinyASRError.modelNotFound(let msg) = error {
                         self.engineStatus = .missingModels(msg)
@@ -1085,7 +1208,7 @@ final class AppState: ObservableObject {
     func handleToggleShortcut() {
         switch dictationPhase {
         case .idle:
-            startDictation(trigger: .handsFree)
+            startDictation(trigger: .handsFree, intent: .dictate)
         case .recording:
             if activeDictationTrigger == .pushToTalk {
                 // Holding Push-to-Talk and pressing Toggle (e.g. Right ⌥ + Space) smoothly locks into Hands-Free!
@@ -1098,10 +1221,35 @@ final class AppState: ObservableObject {
         }
     }
 
+    func handleVoiceCommandToggleShortcut() {
+        switch dictationPhase {
+        case .idle:
+            startDictation(trigger: .handsFree, intent: .voiceCommand)
+        case .recording:
+            if activeDictationIntent == .voiceCommand && activeDictationTrigger == .pushToTalk {
+                activeDictationTrigger = .handsFree
+            } else {
+                finishDictation()
+            }
+        case .finalizing:
+            break
+        }
+    }
+
+    func handleCancelShortcut() {
+        if dictationPhase != .idle {
+            cancelDictation()
+        } else if pendingVoiceAction != nil {
+            cancelPendingVoiceAction()
+        } else if voiceCommandCard != nil {
+            dismissVoiceCommandCard()
+        }
+    }
+
     func toggleDictation() {
         switch dictationPhase {
         case .idle:
-            startDictation(trigger: .handsFree)
+            startDictation(trigger: .handsFree, intent: .dictate)
         case .recording:
             finishDictation()
         case .finalizing:
@@ -1109,7 +1257,18 @@ final class AppState: ObservableObject {
         }
     }
 
-    func startDictation(trigger: DictationTrigger = .handsFree) {
+    func toggleVoiceCommand() {
+        switch dictationPhase {
+        case .idle:
+            startDictation(trigger: .handsFree, intent: .voiceCommand)
+        case .recording:
+            finishDictation()
+        case .finalizing:
+            break
+        }
+    }
+
+    func startDictation(trigger: DictationTrigger = .handsFree, intent: DictationIntent = .dictate) {
         guard dictationPhase == .idle else { return }
         if isMeetingRecording {
             showHUDToast(tr("Stop meeting recording first", ru: "Сначала остановите запись созвона"))
@@ -1119,7 +1278,18 @@ final class AppState: ObservableObject {
             showHUDToast(tr("tinyasr model is still loading…", ru: "Модель tinyasr ещё загружается…"))
             return
         }
+        if intent == .voiceCommand && llmConfig.voiceCommandMode == .off {
+            showHUDToast(
+                tr("Enable Voice Command LLM in Settings → AI & Models", ru: "Включите LLM для голосовых команд в Settings → AI и модели"),
+                icon: "sparkles"
+            )
+            return
+        }
 
+        voiceCommandCard = nil
+        pendingVoiceAction = nil
+        voiceCommandStatusText = nil
+        activeDictationIntent = intent
         activeDictationTrigger = trigger
         editWatcher.stop()
 
@@ -1129,8 +1299,9 @@ final class AppState: ObservableObject {
                 await MainActor.run {
                     self.hasMicPermission = granted
                     if granted {
-                        self.startDictationInternal()
+                        self.startDictationInternal(intent: intent)
                     } else {
+                        self.activeDictationIntent = .dictate
                         self.showHUDToast(self.tr("Microphone access required", ru: "Нужен доступ к микрофону"))
                     }
                 }
@@ -1138,23 +1309,42 @@ final class AppState: ObservableObject {
             return
         }
 
-        startDictationInternal()
+        startDictationInternal(intent: intent)
     }
 
-    private func startDictationInternal() {
-        let snapshot = SmartContextReader.capture(includeScreenText: smartContextEnabled)
+    private func startDictationInternal(intent: DictationIntent) {
+        let isCommand = (intent == .voiceCommand)
+        let trackSelection = isCommand || (smartSingleHotkeyEnabled && isSemanticRouterReady)
+        let snapshot = SmartContextReader.capture(
+            includeScreenText: smartContextEnabled || trackSelection,
+            includeSelection: trackSelection
+        )
         let bundleId = snapshot.appBundleId.isEmpty ? nil : snapshot.appBundleId
         let terms = (try? database?.fetchTerms(forAppBundleId: bundleId, limit: 200)) ?? []
-        let phrases = DiffLearningEngine.buildContextPhrases(
+        var phrases = DiffLearningEngine.buildContextPhrases(
             terms: terms,
-            smartContext: smartContextEnabled ? snapshot : nil,
-            maxPhrases: 200
+            smartContext: (smartContextEnabled || trackSelection) ? snapshot : nil,
+            maxPhrases: 185
         )
+        if trackSelection {
+            var existing = Set(phrases.map { $0.lowercased() })
+            for name in speakerProfiles.map(\.name) where !name.isEmpty && existing.insert(name.lowercased()).inserted {
+                phrases.append(name)
+            }
+            for shortcut in availableShortcuts.prefix(20) where !shortcut.isEmpty && shortcut.count <= 32 && existing.insert(shortcut.lowercased()).inserted {
+                phrases.append(shortcut)
+            }
+        }
 
         activeSessionGeneration &+= 1
         let gen = activeSessionGeneration
         activeContextSnapshot = snapshot
+        activeUIInspectionSnapshot = nil
         activeContextPhrasesCount = phrases.count
+        voiceCommandSelectionChars = trackSelection ? snapshot.selectedText.count : 0
+        smartFallbackRawText = nil
+        smartFallbackBundleId = nil
+        lastVoiceActionWasOffline = false
         recordingStartedAt = Date()
         liveCommittedText = ""
         livePartialText = ""
@@ -1174,20 +1364,63 @@ final class AppState: ObservableObject {
             if dictationDuckVolumePercent < 99.5 {
                 volumeDucker.duck(to: Float(dictationDuckVolumePercent / 100.0))
             }
+            if trackSelection {
+                startVoiceCommandSelectionPolling()
+            }
         } catch {
+            stopVoiceCommandSelectionPolling()
             volumeDucker.restore()
             dictationPhase = .idle
+            activeDictationIntent = .dictate
+            voiceCommandSelectionChars = 0
             hudController.hide()
             showHUDToast(error.localizedDescription)
         }
     }
 
+    private func startVoiceCommandSelectionPolling() {
+        stopVoiceCommandSelectionPolling()
+        selectionPollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.dictationPhase == .recording,
+                      (self.activeDictationIntent == .voiceCommand || self.smartSingleHotkeyEnabled) else {
+                    self?.stopVoiceCommandSelectionPolling()
+                    return
+                }
+                let liveSelection = SmartContextReader.readSelectedText(allowClipboardFallback: false)
+                if !liveSelection.isEmpty && liveSelection != self.activeContextSnapshot.selectedText {
+                    let frontApp = NSWorkspace.shared.frontmostApplication
+                    let editable = SmartContextReader.hasEditableFocusedInput()
+                    self.activeContextSnapshot = SmartContextSnapshot(
+                        appName: frontApp?.localizedName ?? self.activeContextSnapshot.appName,
+                        appBundleId: frontApp?.bundleIdentifier ?? self.activeContextSnapshot.appBundleId,
+                        windowTitle: self.activeContextSnapshot.windowTitle,
+                        nearbyText: self.activeContextSnapshot.nearbyText,
+                        selectedText: liveSelection,
+                        hasEditableInput: editable
+                    )
+                    self.voiceCommandSelectionChars = liveSelection.count
+                }
+            }
+        }
+    }
+
+    private func stopVoiceCommandSelectionPolling() {
+        selectionPollTimer?.invalidate()
+        selectionPollTimer = nil
+    }
+
     func cancelDictation() {
         guard dictationPhase != .idle else { return }
+        stopVoiceCommandSelectionPolling()
         activeSessionGeneration &+= 1
         micCapture.stop()
         volumeDucker.restore()
         dictationPhase = .idle
+        activeDictationIntent = .dictate
+        voiceCommandStatusText = nil
+        voiceCommandSelectionChars = 0
         liveCommittedText = ""
         livePartialText = ""
         waveformBars = Array(repeating: 0.14, count: 9)
@@ -1197,28 +1430,529 @@ final class AppState: ObservableObject {
 
     func finishDictation() {
         guard dictationPhase == .recording else { return }
+        stopVoiceCommandSelectionPolling()
         dictationPhase = .finalizing
+        if activeDictationIntent == .voiceCommand {
+            voiceCommandStatusText = tr("Thinking…", ru: "Думаю…")
+        }
         micCapture.stop()
         volumeDucker.restore()
 
         let gen = activeSessionGeneration
+        let intent = activeDictationIntent
         let startedAt = recordingStartedAt ?? Date()
         let durationMs = max(100, Int(Date().timeIntervalSince(startedAt) * 1000))
-        let snapshot = activeContextSnapshot
+        var snapshot = activeContextSnapshot
         let phrasesCount = activeContextPhrasesCount
+
+        // Re-capture selection & focus at finish time so selecting text AFTER starting
+        // Voice Command (or Smart Single-Hotkey) works seamlessly!
+        if intent == .voiceCommand || (smartSingleHotkeyEnabled && isSemanticRouterReady) {
+            let fresh = SmartContextReader.capture(includeScreenText: true, includeSelection: true)
+            let isFreshSelf = fresh.appBundleId == Bundle.main.bundleIdentifier
+            if !isFreshSelf {
+                let mergedSelection = fresh.selectedText.isEmpty ? snapshot.selectedText : fresh.selectedText
+                let mergedEditable = fresh.hasEditableInput || (!fresh.selectedText.isEmpty ? false : snapshot.hasEditableInput)
+                snapshot = SmartContextSnapshot(
+                    appName: fresh.appName.isEmpty ? snapshot.appName : fresh.appName,
+                    appBundleId: fresh.appBundleId.isEmpty ? snapshot.appBundleId : fresh.appBundleId,
+                    windowTitle: fresh.windowTitle.isEmpty ? snapshot.windowTitle : fresh.windowTitle,
+                    nearbyText: fresh.nearbyText.isEmpty ? snapshot.nearbyText : fresh.nearbyText,
+                    selectedText: mergedSelection,
+                    hasEditableInput: mergedEditable
+                )
+                activeContextSnapshot = snapshot
+                voiceCommandSelectionChars = mergedSelection.count
+            }
+        }
+
+        let finalSnapshot = snapshot
 
         asrWorker.finishSession(expectedGeneration: gen) { [weak self] finishedGen, rawText, usedLang in
             DispatchQueue.main.async {
                 guard let self, self.activeSessionGeneration == finishedGen else { return }
-                self.completeDictation(
-                    rawText: rawText,
-                    language: usedLang,
-                    durationMs: durationMs,
-                    snapshot: snapshot,
-                    contextPhrasesCount: phrasesCount
+                if intent == .voiceCommand {
+                    self.executeVoiceCommand(
+                        generation: finishedGen,
+                        rawCommand: rawText,
+                        snapshot: finalSnapshot
+                    )
+                } else {
+                    self.completeDictation(
+                        rawText: rawText,
+                        language: usedLang,
+                        durationMs: durationMs,
+                        snapshot: finalSnapshot,
+                        contextPhrasesCount: phrasesCount
+                    )
+                }
+            }
+        }
+    }
+
+    private func executeVoiceCommand(
+        generation: UInt64,
+        rawCommand: String,
+        snapshot: SmartContextSnapshot
+    ) {
+        let bundleId = snapshot.appBundleId.isEmpty ? nil : snapshot.appBundleId
+        let pairs = (try? database?.fetchCorrections(forAppBundleId: bundleId, onlyAutoApply: true)) ?? []
+        let correctedCommand = DiffLearningEngine.applyCorrections(to: rawCommand, pairs: pairs).text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !correctedCommand.isEmpty else {
+            dictationPhase = .idle
+            activeDictationIntent = .dictate
+            voiceCommandStatusText = nil
+            voiceCommandSelectionChars = 0
+            liveCommittedText = ""
+            livePartialText = ""
+            hudController.hide()
+            return
+        }
+
+        let cfg = llmConfig
+        let apiKey = cloudAPIKey
+        let terms = dictionaryTerms.map(\.phrase)
+        let service = llmService
+        let db = database
+        let knownSpeakers = speakerProfiles.map(\.name)
+        let recentTitles = meetings.prefix(15).map(\.title)
+        let semanticEmbedder = asrWorker.currentSemanticEmbedder()
+
+        // Fast offline System-1 path (~2 ms on Apple Neural Engine):
+        // Handles unambiguous Apple Shortcuts, open_app, and toggle_mute without any cloud round-trip!
+        if cfg.voiceCommandEnableActions,
+           let router = asrWorker.currentIntentRouter(),
+           let fastMatch = router.matchFastLocalAction(command: correctedCommand, shortcuts: availableShortcuts) {
+            lastVoiceActionWasOffline = true
+            let fastResult = VoiceCommandResult(
+                commandText: correctedCommand,
+                outputText: fastMatch.plan.summary,
+                mode: .action,
+                referencedMeetings: [],
+                usedMeetingsContext: false,
+                actionPlan: fastMatch.plan
+            )
+            deliverVoiceCommandResult(fastResult, snapshot: snapshot)
+            return
+        }
+
+        // Capture visible Chrome/macOS UI buttons, links, tabs & Menu Bar when command targets UI or no text field is focused
+        var uiSnapshot: UIInspectionSnapshot? = nil
+        if cfg.voiceCommandEnableActions && (UIInspectorEngine.looksLikeUICommand(correctedCommand) || !snapshot.hasEditableInput) {
+            let captured = UIInspectorEngine.captureFrontmostWindow()
+            if !captured.isEmpty {
+                uiSnapshot = captured
+                activeUIInspectionSnapshot = captured
+
+                // Try instant offline CoreML E5 UI element matcher (~5-15 ms, zero cloud!)
+                if let router = asrWorker.currentIntentRouter(),
+                   let fastUI = router.matchFastUIElement(command: correctedCommand, uiSnapshot: captured) {
+                    lastVoiceActionWasOffline = true
+                    let fastResult = VoiceCommandResult(
+                        commandText: correctedCommand,
+                        outputText: fastUI.plan.summary,
+                        mode: .action,
+                        referencedMeetings: [],
+                        usedMeetingsContext: false,
+                        actionPlan: fastUI.plan
+                    )
+                    deliverVoiceCommandResult(fastResult, snapshot: snapshot)
+                    return
+                }
+            }
+        }
+
+        lastVoiceActionWasOffline = false
+
+        // Preload matching local meetings in <5 ms if the voice command references calls/speakers/dates
+        var preloadedMeetings: [RetrievedMeetingContext] = []
+        var meetingCatalog: [MeetingCatalogItem] = []
+        if cfg.voiceCommandUseMeetings, let db {
+            meetingCatalog = MeetingContextRetriever.recentCatalog(database: db, limit: 8)
+            if MeetingContextRetriever.shouldPreloadMeetings(
+                command: correctedCommand,
+                selectedText: snapshot.selectedText,
+                knownSpeakers: knownSpeakers,
+                recentMeetingTitles: recentTitles
+            ) {
+                voiceCommandStatusText = tr("Checking meetings…", ru: "Ищу по созвонам…")
+                preloadedMeetings = MeetingContextRetriever.retrieve(
+                    query: correctedCommand,
+                    selectedText: snapshot.selectedText,
+                    database: db,
+                    embedder: semanticEmbedder
+                )
+            } else {
+                voiceCommandStatusText = tr("Thinking…", ru: "Думаю…")
+            }
+        } else {
+            voiceCommandStatusText = tr("Thinking…", ru: "Думаю…")
+        }
+
+        let fetchById: (@Sendable (Int64) -> RetrievedMeetingContext?)?
+        if cfg.voiceCommandUseMeetings, let db {
+            fetchById = { meetingId in
+                MeetingContextRetriever.fetchMeetingDetail(meetingId: meetingId, database: db)
+            }
+        } else {
+            fetchById = nil
+        }
+
+        let shortcutsSnapshot = cfg.voiceCommandEnableActions ? availableShortcuts : []
+        let enabledMCPIds = Set(mcpServers.filter(\.isEnabled).map(\.id))
+        let mcpToolsSnapshot = cfg.voiceCommandEnableActions
+            ? discoveredMCPTools.filter { enabledMCPIds.contains($0.serverId) }
+            : []
+
+        let finalUISnapshot = uiSnapshot
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await service.runVoiceCommand(
+                    command: correctedCommand,
+                    context: snapshot,
+                    meetingContexts: preloadedMeetings,
+                    meetingCatalog: meetingCatalog,
+                    dictionaryTerms: terms,
+                    config: cfg,
+                    apiKey: apiKey,
+                    availableShortcuts: shortcutsSnapshot,
+                    availableMCPTools: mcpToolsSnapshot,
+                    uiSnapshot: finalUISnapshot,
+                    fetchMeetingById: fetchById,
+                    onStatusUpdate: { [weak self] status in
+                        DispatchQueue.main.async {
+                            guard let self, self.activeSessionGeneration == generation else { return }
+                            self.voiceCommandStatusText = status
+                        }
+                    }
+                )
+                guard self.activeSessionGeneration == generation else { return }
+                self.deliverVoiceCommandResult(result, snapshot: snapshot)
+            } catch {
+                guard self.activeSessionGeneration == generation else { return }
+                self.dictationPhase = .idle
+                self.activeDictationIntent = .dictate
+                self.voiceCommandStatusText = nil
+                self.voiceCommandSelectionChars = 0
+                self.liveCommittedText = ""
+                self.livePartialText = ""
+                self.hudController.hide()
+                self.showHUDToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            }
+        }
+    }
+
+    private func deliverVoiceCommandResult(_ result: VoiceCommandResult, snapshot: SmartContextSnapshot) {
+        dictationPhase = .idle
+        activeDictationIntent = .dictate
+        voiceCommandStatusText = nil
+        voiceCommandSelectionChars = 0
+        liveCommittedText = ""
+        livePartialText = ""
+        waveformBars = Array(repeating: 0.14, count: 9)
+
+        // Step 3: Structured macOS Action / Shortcut / MCP Tool
+        if result.mode == .action, let plan = result.actionPlan {
+            if plan.risk == .low || !llmConfig.voiceCommandConfirmActions {
+                hudController.hide()
+                runVoiceAction(plan)
+            } else {
+                pendingVoiceAction = plan
+            }
+            return
+        }
+
+        let isSelfFrontmost = snapshot.appBundleId == Bundle.main.bundleIdentifier
+        let wantsInlinePaste = (result.mode == .replaceSelection || result.mode == .insertAtCursor)
+        let canPaste = autoPasteEnabled && !isSelfFrontmost && wantsInlinePaste && SmartContextReader.hasEditableFocusedInput()
+
+        if canPaste {
+            hudController.hide()
+            let outcome = TextInjector.inject(result.outputText, restoreClipboard: true)
+            if outcome == .pasted {
+                if let firstMeeting = result.referencedMeetings.first {
+                    let actionLabel = result.mode == .replaceSelection
+                        ? tr("Replaced", ru: "Заменено")
+                        : tr("Inserted", ru: "Вставлено")
+                    showHUDToast("\(actionLabel) · \(firstMeeting)", icon: "sparkles")
+                } else {
+                    let actionLabel = result.mode == .replaceSelection
+                        ? tr("Rewritten", ru: "Переписано")
+                        : tr("Inserted", ru: "Вставлено")
+                    showHUDToast(actionLabel, icon: "sparkles")
+                }
+                return
+            }
+        }
+
+        // Answer card flow (read-only selection, desktop question, or paste unavailable):
+        // Copy result to clipboard immediately and display a clean floating Result Card in the HUD.
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(result.outputText, forType: .string)
+        voiceCommandCardCopied = true
+        voiceCommandCard = result
+    }
+
+    func confirmPendingVoiceAction() {
+        guard let plan = pendingVoiceAction, !isExecutingVoiceAction else { return }
+        runVoiceAction(plan)
+    }
+
+    func cancelPendingVoiceAction() {
+        guard !isExecutingVoiceAction else { return }
+        pendingVoiceAction = nil
+        activeUIInspectionSnapshot = nil
+        smartFallbackRawText = nil
+        smartFallbackBundleId = nil
+        lastVoiceActionWasOffline = false
+    }
+
+    /// UX Safety Rollback for Smart Single-Hotkey:
+    /// Pastes the original transcribed speech as normal dictation AND records a local negative
+    /// example in SQLite so the semantic router favors dictation for similar phrases next time.
+    func pasteSmartCommandAsText() {
+        guard let rawText = smartFallbackRawText, !rawText.isEmpty else { return }
+        let bundleId = smartFallbackBundleId
+
+        pendingVoiceAction = nil
+        voiceCommandCard = nil
+        voiceCommandCardCopied = false
+        smartFallbackRawText = nil
+        smartFallbackBundleId = nil
+        lastVoiceActionWasOffline = false
+
+        // Learn negative example on background queue
+        if let db = database, let embedder = asrWorker.currentSemanticEmbedder() {
+            DispatchQueue.global(qos: .utility).async {
+                if let vec = embedder.embedQuery(rawText) {
+                    try? db.insertRouterNegativeExample(text: rawText, appBundleId: bundleId, embedding: vec)
+                }
+            }
+        }
+
+        if autoPasteEnabled && SmartContextReader.hasEditableFocusedInput() {
+            let outcome = TextInjector.inject(rawText, restoreClipboard: true)
+            if outcome == .pasted {
+                showHUDToast(tr("Pasted as text · Learned", ru: "Вставлено как текст · Запомнил"), icon: "text.cursor")
+                return
+            }
+        }
+
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(rawText, forType: .string)
+        showHUDToast(tr("Copied as text · Learned", ru: "Скопировано как текст · Запомнил"), icon: "doc.on.clipboard.fill")
+    }
+
+    func resetSmartRouterOverrides() {
+        try? database?.clearRouterNegativeExamples()
+        showHUDToast(tr("Smart router overrides cleared", ru: "Исключения роутера очищены"), icon: "arrow.counterclockwise")
+    }
+
+    private func indexMeetingEmbeddingAsync(meetingId: Int64) {
+        guard let db = database, let embedder = asrWorker.currentSemanticEmbedder() else { return }
+        DispatchQueue.global(qos: .utility).async {
+            guard let meeting = (try? db.fetchMeetings(limit: 200))?.first(where: { $0.id == meetingId }) else { return }
+            let segs = (try? db.fetchMeetingSegments(meetingId: meetingId)) ?? []
+            _ = MeetingContextRetriever.indexMeetingIfNeeded(
+                meeting: meeting,
+                segments: segs,
+                database: db,
+                embedder: embedder
+            )
+        }
+    }
+
+    private func indexRecentMeetingsInBackground() {
+        guard let db = database, let embedder = asrWorker.currentSemanticEmbedder() else { return }
+        DispatchQueue.global(qos: .background).async {
+            guard let recent = try? db.fetchMeetings(limit: 30) else { return }
+            for meeting in recent {
+                let segs = (try? db.fetchMeetingSegments(meetingId: meeting.id)) ?? []
+                _ = MeetingContextRetriever.indexMeetingIfNeeded(
+                    meeting: meeting,
+                    segments: segs,
+                    database: db,
+                    embedder: embedder
                 )
             }
         }
+    }
+
+    private func runVoiceAction(_ plan: VoiceActionPlan) {
+        isExecutingVoiceAction = true
+        let serversSnapshot = mcpServers
+        let uiSnap = activeUIInspectionSnapshot
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let outcome = try await VoiceActionEngine.execute(
+                    plan: plan,
+                    mcpServers: serversSnapshot,
+                    uiSnapshot: uiSnap
+                )
+                self.isExecutingVoiceAction = false
+                self.pendingVoiceAction = nil
+                self.activeUIInspectionSnapshot = nil
+                if let cardOutput = outcome.cardOutput, !cardOutput.isEmpty {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(cardOutput, forType: .string)
+                    self.voiceCommandCardCopied = true
+                    self.voiceCommandCard = VoiceCommandResult(
+                        commandText: plan.summary,
+                        outputText: cardOutput,
+                        mode: .answerCard,
+                        referencedMeetings: plan.referencedMeetings,
+                        usedMeetingsContext: !plan.referencedMeetings.isEmpty
+                    )
+                } else {
+                    self.showHUDToast(
+                        self.lastVoiceActionWasOffline ? "⚡ \(outcome.toastMessage)" : outcome.toastMessage,
+                        icon: plan.iconName
+                    )
+                    self.lastVoiceActionWasOffline = false
+                    self.smartFallbackRawText = nil
+                    self.smartFallbackBundleId = nil
+                }
+            } catch {
+                self.isExecutingVoiceAction = false
+                self.pendingVoiceAction = nil
+                self.activeUIInspectionSnapshot = nil
+                self.showHUDToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            }
+        }
+    }
+
+    // MARK: - Step 3: Shortcuts & MCP Server Management
+
+    func refreshInstalledShortcuts() {
+        guard !isRefreshingShortcuts else { return }
+        isRefreshingShortcuts = true
+        Task { @MainActor [weak self] in
+            let names = await VoiceActionEngine.discoverInstalledShortcuts()
+            guard let self else { return }
+            self.availableShortcuts = names
+            self.isRefreshingShortcuts = false
+        }
+    }
+
+    func addMCPServer(name: String, command: String, argumentsText: String, environmentText: String) {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty, !cleanCmd.isEmpty else { return }
+
+        let args = Self.parseCommandArguments(argumentsText)
+        var env: [String: String] = [:]
+        for line in environmentText.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let eq = trimmed.firstIndex(of: "=") else { continue }
+            let key = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+            let val = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty { env[key] = val }
+        }
+
+        let slug = cleanName.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: "-")
+        let baseId = slug.isEmpty ? "mcp" : String(slug.prefix(20))
+        let uniqueId = mcpServers.contains(where: { $0.id == baseId })
+            ? "\(baseId)-\(UUID().uuidString.prefix(4).lowercased())"
+            : baseId
+
+        let server = MCPServerConfig(
+            id: uniqueId,
+            name: cleanName,
+            command: cleanCmd,
+            arguments: args,
+            environment: env,
+            isEnabled: true
+        )
+        mcpServers.append(server)
+        refreshMCPServerTools(server)
+    }
+
+    func toggleMCPServerEnabled(_ server: MCPServerConfig) {
+        guard let idx = mcpServers.firstIndex(where: { $0.id == server.id }) else { return }
+        mcpServers[idx].isEnabled.toggle()
+    }
+
+    func deleteMCPServer(_ server: MCPServerConfig) {
+        mcpServers.removeAll { $0.id == server.id }
+        discoveredMCPTools.removeAll { $0.serverId == server.id }
+        mcpServerStatus.removeValue(forKey: server.id)
+    }
+
+    func refreshMCPServerTools(_ server: MCPServerConfig) {
+        isRefreshingMCPServerId = server.id
+        mcpServerStatus[server.id] = tr("Connecting…", ru: "Подключение…")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let tools = try await MCPClient.discoverTools(server: server)
+                self.discoveredMCPTools.removeAll { $0.serverId == server.id }
+                self.discoveredMCPTools.append(contentsOf: tools)
+                self.mcpServerStatus[server.id] = self.tr(
+                    "\(tools.count) tools ready",
+                    ru: "Инструментов: \(tools.count)"
+                )
+            } catch {
+                self.mcpServerStatus[server.id] = error.localizedDescription
+            }
+            if self.isRefreshingMCPServerId == server.id {
+                self.isRefreshingMCPServerId = nil
+            }
+        }
+    }
+
+    func toolsCount(forMCPServer serverId: String) -> Int {
+        discoveredMCPTools.filter { $0.serverId == serverId }.count
+    }
+
+    private static func parseCommandArguments(_ text: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        var quote: Character?
+        for ch in text {
+            if let q = quote {
+                if ch == q {
+                    quote = nil
+                } else {
+                    current.append(ch)
+                }
+            } else if ch == "\"" || ch == "'" {
+                quote = ch
+            } else if ch.isWhitespace {
+                if !current.isEmpty {
+                    result.append(current)
+                    current = ""
+                }
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty {
+            result.append(current)
+        }
+        return result
+    }
+
+    func copyVoiceCommandCard() {
+        guard let card = voiceCommandCard else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(card.outputText, forType: .string)
+        voiceCommandCardCopied = true
+    }
+
+    func dismissVoiceCommandCard() {
+        voiceCommandCard = nil
+        voiceCommandCardCopied = false
+        smartFallbackRawText = nil
+        smartFallbackBundleId = nil
+        lastVoiceActionWasOffline = false
     }
 
     private func completeDictation(
@@ -1228,19 +1962,76 @@ final class AppState: ObservableObject {
         snapshot: SmartContextSnapshot,
         contextPhrasesCount: Int
     ) {
-        dictationPhase = .idle
-        liveCommittedText = ""
-        livePartialText = ""
-        waveformBars = Array(repeating: 0.14, count: 9)
+        let bundleId = snapshot.appBundleId.isEmpty ? nil : snapshot.appBundleId
+        let trimmedRaw = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard !rawText.isEmpty else {
+        guard !trimmedRaw.isEmpty else {
+            dictationPhase = .idle
+            liveCommittedText = ""
+            livePartialText = ""
+            waveformBars = Array(repeating: 0.14, count: 9)
             hudController.hide()
             return
         }
 
-        let bundleId = snapshot.appBundleId.isEmpty ? nil : snapshot.appBundleId
         let pairs = (try? database?.fetchCorrections(forAppBundleId: bundleId, onlyAutoApply: true)) ?? []
-        let corrected = DiffLearningEngine.applyCorrections(to: rawText, pairs: pairs)
+        let corrected = DiffLearningEngine.applyCorrections(to: trimmedRaw, pairs: pairs)
+
+        // Smart Single-Hotkey Mode: classify locally in ~2 ms via CoreML ANE before deciding Dictate vs Action vs Command
+        if smartSingleHotkeyEnabled,
+           let router = asrWorker.currentIntentRouter() {
+            let negExamples = (try? database?.fetchRouterNegativeExamples(forAppBundleId: bundleId, limit: 100)) ?? []
+            let decision = router.classifySingleHotkey(
+                text: corrected.text,
+                context: snapshot,
+                shortcuts: availableShortcuts,
+                negativeExamples: negExamples
+            )
+
+            switch decision {
+            case .dictate:
+                break // fall through to normal instant dictation!
+
+            case .fastLocalAction(let plan, _):
+                if llmConfig.voiceCommandEnableActions {
+                    smartFallbackRawText = corrected.text
+                    smartFallbackBundleId = bundleId
+                    lastVoiceActionWasOffline = true
+                    let fastResult = VoiceCommandResult(
+                        commandText: corrected.text,
+                        outputText: plan.summary,
+                        mode: .action,
+                        referencedMeetings: [],
+                        usedMeetingsContext: false,
+                        actionPlan: plan
+                    )
+                    deliverVoiceCommandResult(fastResult, snapshot: snapshot)
+                    return
+                }
+
+            case .voiceCommand:
+                if llmConfig.voiceCommandMode != .off {
+                    let wake = LocalIntentRouter.stripWakePrefix(from: corrected.text)
+                    let commandToRun = wake.matched && !wake.remainder.isEmpty ? wake.remainder : corrected.text
+                    smartFallbackRawText = corrected.text
+                    smartFallbackBundleId = bundleId
+                    activeDictationIntent = .voiceCommand
+                    dictationPhase = .finalizing
+                    voiceCommandStatusText = tr("Thinking…", ru: "Думаю…")
+                    executeVoiceCommand(
+                        generation: activeSessionGeneration,
+                        rawCommand: commandToRun,
+                        snapshot: snapshot
+                    )
+                    return
+                }
+            }
+        }
+
+        dictationPhase = .idle
+        liveCommittedText = ""
+        livePartialText = ""
+        waveformBars = Array(repeating: 0.14, count: 9)
 
         let cfg = llmConfig
         if cfg.dictationMode != .off {
@@ -1509,6 +2300,9 @@ final class AppState: ObservableObject {
                 guard let self else { return }
                 self.activeRecordingMeetingId = nil
                 self.reloadData()
+                if let meetingId {
+                    self.indexMeetingEmbeddingAsync(meetingId: meetingId)
+                }
             }
         }
     }
@@ -1699,6 +2493,7 @@ final class AppState: ObservableObject {
                 try? self.database?.updateMeetingMeta(id: meeting.id, summaryMarkdown: md)
                 self.isGeneratingSummary = false
                 self.reloadData()
+                self.indexMeetingEmbeddingAsync(meetingId: meeting.id)
             } catch {
                 self.isGeneratingSummary = false
                 self.summaryError = error.localizedDescription

@@ -30,6 +30,9 @@ cp "$ROOT_DIR/models/"*.{tzf,onnx,tpar,bin} "$RESOURCES_DIR/models/" 2>/dev/null
 if [ -d "$ROOT_DIR/models/diarization" ]; then
   cp -R "$ROOT_DIR/models/diarization" "$RESOURCES_DIR/models/"
 fi
+if [ -d "$ROOT_DIR/models/semantic" ]; then
+  cp -R "$ROOT_DIR/models/semantic" "$RESOURCES_DIR/models/"
+fi
 
 APP_VERSION="${MEMEET_VERSION:-0.1.0}"
 APP_BUILD="${MEMEET_BUILD_NUMBER:-1}"

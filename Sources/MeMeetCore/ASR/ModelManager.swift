@@ -8,6 +8,8 @@ public struct ModelPaths: Sendable, Equatable {
     public let lidPath: String?
     public let fbankModelPath: String?
     public let embeddingModelPath: String?
+    public let semanticModelPath: String?
+    public let semanticTokenizerPath: String?
 
     public init(directory: String, asrFile: String = "en-ru-uk.tzf") {
         self.directory = directory
@@ -25,6 +27,12 @@ public struct ModelPaths: Sendable, Equatable {
         let fm = FileManager.default
         self.fbankModelPath = fm.fileExists(atPath: fbank) ? fbank : nil
         self.embeddingModelPath = fm.fileExists(atPath: emb) ? emb : nil
+
+        let semanticDir = base.appendingPathComponent("semantic")
+        let semanticModel = semanticDir.appendingPathComponent("MultilingualE5Small.mlmodelc").path
+        let semanticTokenizer = semanticDir.appendingPathComponent("tokenizer.json").path
+        self.semanticModelPath = fm.fileExists(atPath: semanticModel) ? semanticModel : nil
+        self.semanticTokenizerPath = fm.fileExists(atPath: semanticTokenizer) ? semanticTokenizer : nil
     }
 
     public var isReady: Bool {
@@ -34,6 +42,10 @@ public struct ModelPaths: Sendable, Equatable {
 
     public var hasDiarizationModels: Bool {
         fbankModelPath != nil && embeddingModelPath != nil
+    }
+
+    public var hasSemanticModels: Bool {
+        semanticModelPath != nil && semanticTokenizerPath != nil
     }
 }
 

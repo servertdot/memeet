@@ -155,6 +155,22 @@ public final class MeMeetDatabase: @unchecked Sendable {
             created_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_chat_messages_thread ON meeting_chat_messages(thread_id, id ASC);
+
+        CREATE TABLE IF NOT EXISTS meeting_embeddings (
+            meeting_id INTEGER PRIMARY KEY REFERENCES meetings(id) ON DELETE CASCADE,
+            content_hash TEXT NOT NULL,
+            embedding_blob BLOB NOT NULL,
+            updated_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS router_negative_examples (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            text TEXT NOT NULL,
+            app_bundle_id TEXT,
+            embedding_blob BLOB NOT NULL,
+            created_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_router_neg_app ON router_negative_examples(app_bundle_id, created_at DESC);
         """)
 
         // Idempotent column migrations for existing Stage 2 databases
@@ -1312,6 +1328,136 @@ public final class MeMeetDatabase: @unchecked Sendable {
             }
             return out
         }
+    }
+
+    // MARK: - Semantic Embeddings & Router Negative Examples
+
+    public func upsertMeetingEmbedding(meetingId: Int64, contentHash: String, embedding: [Float]) throws {
+        guard !embedding.isEmpty else { return }
+        let blob = SpeakerProfile.encodeEmbedding(embedding)
+        let now = Date().timeIntervalSince1970
+
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql = """
+            INSERT INTO meeting_embeddings (meeting_id, content_hash, embedding_blob, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(meeting_id) DO UPDATE SET
+                content_hash = excluded.content_hash,
+                embedding_blob = excluded.embedding_blob,
+                updated_at = excluded.updated_at;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, meetingId)
+            sqlite3_bind_text(stmt, 2, contentHash, -1, SQLITE_TRANSIENT)
+            bindOptionalBlob(stmt, 3, blob)
+            sqlite3_bind_double(stmt, 4, now)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+            }
+        }
+    }
+
+    public func fetchMeetingEmbeddings() throws -> [Int64: (contentHash: String, embedding: [Float])] {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql = "SELECT meeting_id, content_hash, embedding_blob FROM meeting_embeddings;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            var out: [Int64: (contentHash: String, embedding: [Float])] = [:]
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let meetingId = sqlite3_column_int64(stmt, 0)
+                let contentHash = columnString(stmt, 1)
+                if let embedding = SpeakerProfile.decodeEmbedding(columnOptionalBlob(stmt, 2)), !embedding.isEmpty {
+                    out[meetingId] = (contentHash: contentHash, embedding: embedding)
+                }
+            }
+            return out
+        }
+    }
+
+    public func insertRouterNegativeExample(text: String, appBundleId: String?, embedding: [Float]) throws {
+        guard !embedding.isEmpty else { return }
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedBundle = appBundleId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bundle = (normalizedBundle?.isEmpty == false) ? normalizedBundle : nil
+        let blob = SpeakerProfile.encodeEmbedding(embedding)
+        let now = Date().timeIntervalSince1970
+
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql = """
+            INSERT INTO router_negative_examples (text, app_bundle_id, embedding_blob, created_at)
+            VALUES (?, ?, ?, ?);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, trimmedText, -1, SQLITE_TRANSIENT)
+            bindOptionalText(stmt, 2, bundle)
+            bindOptionalBlob(stmt, 3, blob)
+            sqlite3_bind_double(stmt, 4, now)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+            }
+        }
+    }
+
+    public func fetchRouterNegativeExamples(forAppBundleId bundleId: String? = nil, limit: Int = 100) throws -> [[Float]] {
+        let normalizedBundle = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filterBundle = (normalizedBundle?.isEmpty == false) ? normalizedBundle : nil
+
+        return try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql: String
+            if filterBundle != nil {
+                sql = """
+                SELECT embedding_blob
+                FROM router_negative_examples
+                WHERE app_bundle_id = ? OR app_bundle_id IS NULL
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?;
+                """
+            } else {
+                sql = """
+                SELECT embedding_blob
+                FROM router_negative_examples
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?;
+                """
+            }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            if let filterBundle {
+                sqlite3_bind_text(stmt, 1, filterBundle, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int(stmt, 2, Int32(limit))
+            } else {
+                sqlite3_bind_int(stmt, 1, Int32(limit))
+            }
+            var out: [[Float]] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let embedding = SpeakerProfile.decodeEmbedding(columnOptionalBlob(stmt, 0)), !embedding.isEmpty {
+                    out.append(embedding)
+                }
+            }
+            return out
+        }
+    }
+
+    public func clearRouterNegativeExamples() throws {
+        try exec("DELETE FROM router_negative_examples;")
     }
 
     // MARK: - Helpers

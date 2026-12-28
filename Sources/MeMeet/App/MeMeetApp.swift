@@ -53,13 +53,21 @@ struct MenuBarContentView: View {
 
     var body: some View {
         Button(
-            appState.dictationPhase == .recording
+            appState.dictationPhase == .recording && appState.activeDictationIntent == .dictate
                 ? appState.tr("Stop Dictation", ru: "Остановить диктовку")
                 : appState.tr("Start Dictation (\(appState.primaryHotkeySummary))", ru: "Начать диктовку (\(appState.primaryHotkeySummary))")
         ) {
             appState.toggleDictation()
         }
         .keyboardShortcut("d", modifiers: [.command, .shift])
+
+        Button(
+            appState.dictationPhase == .recording && appState.activeDictationIntent == .voiceCommand
+                ? appState.tr("Run Voice Command", ru: "Выполнить команду")
+                : appState.tr("Voice Command (\(appState.voiceCommandHotkeySummary))", ru: "Голосовая команда (\(appState.voiceCommandHotkeySummary))")
+        ) {
+            appState.toggleVoiceCommand()
+        }
 
         Button(
             appState.isMeetingRecording

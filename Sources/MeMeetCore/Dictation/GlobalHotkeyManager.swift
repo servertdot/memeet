@@ -163,6 +163,9 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     public var toggleBinding: HotkeyBinding? {
         didSet { reconfigure() }
     }
+    public var voiceCommandBinding: HotkeyBinding? {
+        didSet { reconfigure() }
+    }
     public var cancelBinding: HotkeyBinding? {
         didSet { updateCancelHotKey() }
     }
@@ -187,6 +190,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
                 modifierInterruptedByOtherKey = false
                 isPTTModifierHeld = false
                 isPTTComboHeld = false
+                isVoiceCommandModifierHeld = false
             } else if !isHandsFreeActive {
                 pendingHandsFreeQuickStopKeyCode = nil
             }
@@ -196,6 +200,9 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     public var onPushToTalkStart: (() -> Void)?
     public var onPushToTalkStop: (() -> Void)?
     public var onToggle: (() -> Void)?
+    public var onVoiceCommandStart: (() -> Void)?
+    public var onVoiceCommandStop: (() -> Void)?
+    public var onVoiceCommandToggle: (() -> Void)?
     public var onHandsFreeQuickFinish: (() -> Void)?
     public var onCancel: (() -> Void)?
 
@@ -207,6 +214,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     // Carbon fallback (used only when CGEventTap cannot be created due to missing Accessibility)
     private var pttHotKeyRef: EventHotKeyRef?
     private var toggleHotKeyRef: EventHotKeyRef?
+    private var voiceCommandHotKeyRef: EventHotKeyRef?
     private var cancelHotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
     private var globalFlagsMonitor: Any?
@@ -216,6 +224,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
 
     private var isPTTComboHeld = false
     private var isPTTModifierHeld = false
+    private var isVoiceCommandModifierHeld = false
     private var isToggleModifierHeld = false
     private var modifierInterruptedByOtherKey = false
     private var handsFreeStartedUptime: TimeInterval = 0
@@ -226,6 +235,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     private static let pttHotKeyID: UInt32 = 1
     private static let toggleHotKeyID: UInt32 = 2
     private static let escHotKeyID: UInt32 = 3
+    private static let voiceCommandHotKeyID: UInt32 = 4
 
     public var isUsingEventTap: Bool { eventTap != nil }
 
@@ -237,9 +247,15 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         tearDown()
     }
 
-    public func configure(pushToTalk: HotkeyBinding?, toggle: HotkeyBinding?, cancel: HotkeyBinding?) {
+    public func configure(
+        pushToTalk: HotkeyBinding?,
+        toggle: HotkeyBinding?,
+        voiceCommand: HotkeyBinding? = nil,
+        cancel: HotkeyBinding?
+    ) {
         self.pushToTalkBinding = pushToTalk
         self.toggleBinding = toggle
+        self.voiceCommandBinding = voiceCommand
         self.cancelBinding = cancel
         reconfigure()
     }
@@ -267,6 +283,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
 
         if let ref = pttHotKeyRef { UnregisterEventHotKey(ref); pttHotKeyRef = nil }
         if let ref = toggleHotKeyRef { UnregisterEventHotKey(ref); toggleHotKeyRef = nil }
+        if let ref = voiceCommandHotKeyRef { UnregisterEventHotKey(ref); voiceCommandHotKeyRef = nil }
         if let ref = cancelHotKeyRef { UnregisterEventHotKey(ref); cancelHotKeyRef = nil }
         if let handler = eventHandlerRef { RemoveEventHandler(handler); eventHandlerRef = nil }
         if let m = globalFlagsMonitor { NSEvent.removeMonitor(m); globalFlagsMonitor = nil }
@@ -276,6 +293,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
 
         isPTTComboHeld = false
         isPTTModifierHeld = false
+        isVoiceCommandModifierHeld = false
         isToggleModifierHeld = false
         modifierInterruptedByOtherKey = false
         pendingHandsFreeQuickStopKeyCode = nil
@@ -298,6 +316,10 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         if let tog = toggleBinding, !tog.isModifierOnly, tog != pushToTalkBinding, tog.requiredDeviceModifierMask == nil {
             let id = EventHotKeyID(signature: Self.signature, id: Self.toggleHotKeyID)
             RegisterEventHotKey(UInt32(tog.keyCode), tog.carbonModifiers, id, GetApplicationEventTarget(), 0, &toggleHotKeyRef)
+        }
+        if let cmd = voiceCommandBinding, !cmd.isModifierOnly, cmd != pushToTalkBinding, cmd != toggleBinding, cmd.requiredDeviceModifierMask == nil {
+            let id = EventHotKeyID(signature: Self.signature, id: Self.voiceCommandHotKeyID)
+            RegisterEventHotKey(UInt32(cmd.keyCode), cmd.carbonModifiers, id, GetApplicationEventTarget(), 0, &voiceCommandHotKeyRef)
         }
         updateCancelHotKey()
         installModifierMonitors()
@@ -367,7 +389,19 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
                 return nil
             }
 
-            // 2. Toggle shortcut (e.g. Right ⌘ + Space or ⌥ + Space)
+            // 2. Voice Command combo shortcut (e.g. ⌥ ⇧ Space)
+            if let cmd = voiceCommandBinding,
+               cmd.matchesCombo(keyCode: code, modifierFlagsRaw: mods, deviceFlagsRaw: devBits) {
+                swallowedKeyUpCodes.insert(code)
+                modifierInterruptedByOtherKey = true
+                pendingHandsFreeQuickStopKeyCode = nil
+                if !isRepeat {
+                    DispatchQueue.main.async { [weak self] in self?.onVoiceCommandToggle?() }
+                }
+                return nil
+            }
+
+            // 3. Toggle shortcut (e.g. Right ⌘ + Space or ⌥ + Space)
             if let tog = toggleBinding,
                tog.matchesCombo(keyCode: code, modifierFlagsRaw: mods, deviceFlagsRaw: devBits) {
                 swallowedKeyUpCodes.insert(code)
@@ -379,7 +413,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
                 return nil // Swallow BEFORE Raycast / Spotlight!
             }
 
-            // 3. Push-to-Talk combo shortcut
+            // 4. Push-to-Talk combo shortcut
             if let ptt = pushToTalkBinding,
                ptt.matchesCombo(keyCode: code, modifierFlagsRaw: mods, deviceFlagsRaw: devBits) {
                 swallowedKeyUpCodes.insert(code)
@@ -390,7 +424,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
                 return nil
             }
 
-            // 4. Granola-style: holding Push-to-Talk modifier (e.g. Right ⌥ or Right ⌘) + pressing Space locks Hands-Free!
+            // 5. Granola-style: holding Push-to-Talk or Voice Command modifier + pressing Space locks Hands-Free!
             //    Always verify the modifier is STILL physically held in the live CGEvent flags so plain Space can NEVER trigger this.
             if isPTTModifierHeld && code == 49,
                let ptt = pushToTalkBinding,
@@ -402,6 +436,20 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
                 isPTTModifierHeld = false
                 if !isRepeat {
                     DispatchQueue.main.async { [weak self] in self?.onToggle?() }
+                }
+                return nil
+            }
+
+            if isVoiceCommandModifierHeld && code == 49,
+               let cmd = voiceCommandBinding,
+               cmd.isModifierOnly,
+               mods != 0,
+               Self.isModifierKeyPressed(keyCode: cmd.keyCode, cgFlags: cgFlags) {
+                swallowedKeyUpCodes.insert(code)
+                modifierInterruptedByOtherKey = true
+                isVoiceCommandModifierHeld = false
+                if !isRepeat {
+                    DispatchQueue.main.async { [weak self] in self?.onVoiceCommandToggle?() }
                 }
                 return nil
             }
@@ -480,6 +528,10 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
                     if kind == UInt32(kEventHotKeyPressed) {
                         DispatchQueue.main.async { mgr.onToggle?() }
                     }
+                } else if hkID.id == GlobalHotkeyManager.voiceCommandHotKeyID {
+                    if kind == UInt32(kEventHotKeyPressed) {
+                        DispatchQueue.main.async { mgr.onVoiceCommandToggle?() }
+                    }
                 } else if hkID.id == GlobalHotkeyManager.escHotKeyID {
                     if kind == UInt32(kEventHotKeyPressed) {
                         DispatchQueue.main.async { mgr.onCancel?() }
@@ -550,6 +602,14 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
                     }
                 }
             }
+            if let cmd = voiceCommandBinding, cmd.isModifierOnly, cmd.keyCode == code, isVoiceCommandModifierHeld {
+                isVoiceCommandModifierHeld = false
+                if !isHandsFreeActive {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onVoiceCommandStop?()
+                    }
+                }
+            }
         }
 
         // Optional modifier-only cancel shortcut while dictating
@@ -592,6 +652,17 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
             return
         }
 
+        // 1b. Voice Command standalone modifier (hold-to-command, release to execute)
+        if let cmd = voiceCommandBinding, cmd.isModifierOnly, cmd.keyCode == code {
+            if isPressed && !isVoiceCommandModifierHeld {
+                isVoiceCommandModifierHeld = true
+                DispatchQueue.main.async { [weak self] in
+                    self?.onVoiceCommandStart?()
+                }
+            }
+            return
+        }
+
         // 2. Toggle standalone modifier (triggers on clean release with no other key pressed)
         if let tog = toggleBinding, tog.isModifierOnly, tog.keyCode == code {
             DispatchQueue.main.async { [weak self] in
@@ -616,11 +687,20 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         if let ptt = pushToTalkBinding, ptt.isModifierOnly, ptt.keyCode == keyCode {
             return true
         }
-        guard let tog = toggleBinding else { return false }
-        if tog.isModifierOnly && tog.keyCode == keyCode {
+        if let cmd = voiceCommandBinding, matchesModifierOf(binding: cmd, keyCode: keyCode) {
             return true
         }
-        if let dev = tog.requiredDeviceModifierMask, dev != 0 {
+        if let tog = toggleBinding, matchesModifierOf(binding: tog, keyCode: keyCode) {
+            return true
+        }
+        return false
+    }
+
+    private func matchesModifierOf(binding: HotkeyBinding, keyCode: UInt16) -> Bool {
+        if binding.isModifierOnly && binding.keyCode == keyCode {
+            return true
+        }
+        if let dev = binding.requiredDeviceModifierMask, dev != 0 {
             switch keyCode {
             case 54: return (dev & HotkeyBinding.rightCommandMask) != 0
             case 55: return (dev & HotkeyBinding.leftCommandMask) != 0
@@ -633,7 +713,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
             default: return false
             }
         }
-        let mods = tog.modifierFlagsRaw
+        let mods = binding.modifierFlagsRaw
         switch keyCode {
         case 54, 55: return (mods & (1 << 20)) != 0 // Command
         case 58, 61: return (mods & (1 << 19)) != 0 // Option

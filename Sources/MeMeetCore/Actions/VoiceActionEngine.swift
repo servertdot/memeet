@@ -1,0 +1,639 @@
+import Foundation
+import AppKit
+
+public enum VoiceActionError: LocalizedError {
+    case invalidArguments(String)
+    case unsafeURL(String)
+    case executionFailed(String)
+    case unknownTool(String)
+    case mcpServerNotFound(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidArguments(let msg):
+            return L10n.tr("Invalid action parameters: \(msg)", ru: "Некорректные параметры действия: \(msg)")
+        case .unsafeURL(let u):
+            return L10n.tr("Blocked unsafe URL: \(u)", ru: "Заблокирован небезопасный URL: \(u)")
+        case .executionFailed(let msg):
+            return msg
+        case .unknownTool(let name):
+            return L10n.tr("Unknown action tool: \(name)", ru: "Неизвестный инструмент: \(name)")
+        case .mcpServerNotFound(let id):
+            return L10n.tr("MCP server not found or disabled: \(id)", ru: "MCP-сервер не найден или отключён: \(id)")
+        }
+    }
+}
+
+public struct VoiceActionExecutionOutcome: Equatable, Sendable {
+    public let toastMessage: String
+    public let cardOutput: String?
+
+    public init(toastMessage: String, cardOutput: String? = nil) {
+        self.toastMessage = toastMessage
+        self.cardOutput = cardOutput
+    }
+}
+
+/// Deterministic, zero-Screen-Recording macOS Action & Tool Routing engine for Voice Commands.
+/// Supports built-in macOS actions (Apps, URLs, Apple Notes, Apple Reminders, Volume),
+/// user-installed Apple Shortcuts, and custom local MCP stdio servers.
+public enum VoiceActionEngine {
+    public static let builtInTools: Set<String> = [
+        "open_app",
+        "open_url",
+        "create_note",
+        "create_reminder",
+        "set_volume",
+        "toggle_mute",
+        "run_shortcut",
+        "click_ui_element",
+        "trigger_menu_item"
+    ]
+
+    public static let lowRiskTools: Set<String> = [
+        "open_app",
+        "open_url",
+        "set_volume",
+        "toggle_mute"
+    ]
+
+    // MARK: - Prompt Section & Directive Parsing
+
+    public static func buildToolsPromptSection(
+        shortcuts: [String],
+        mcpTools: [MCPToolDescriptor],
+        uiSnapshot: UIInspectionSnapshot? = nil,
+        referenceDate: Date = Date()
+    ) -> String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "EEEE, yyyy-MM-dd HH:mm"
+        let nowStr = df.string(from: referenceDate)
+
+        var lines: [String] = [
+            "=== MACOS ACTIONS & TOOLS (use ONLY if the user explicitly asks to perform an action, NOT for text rewriting/translation/Q&A) ===",
+            "Current local date & time: \(nowStr)",
+            "If the user explicitly asks to perform an action below, output ONLY a single action block and nothing else:",
+            "[[ACTION]]",
+            "{\"tool\": \"<tool_name>\", \"args\": { ... }, \"summary\": \"<short human-readable summary in the user's language>\"}",
+            "[[/ACTION]]",
+            "",
+            "Built-in macOS tools:",
+            "- open_app: {\"name\": \"App Name\"} — open or focus a macOS app (e.g. Safari, Telegram, Slack, Notes, Zoom, Terminal).",
+            "- open_url: {\"url\": \"https://...\"} — open a web URL (http/https/mailto) or web search in default browser.",
+            "- create_note: {\"title\": \"Note Title\", \"body\": \"Plain text or bullet lines\"} — create a new note in Apple Notes.",
+            "- create_reminder: {\"title\": \"Reminder title\", \"due_iso\": \"YYYY-MM-DDTHH:MM\" (optional), \"notes\": \"...\" (optional)} — create a reminder in Apple Reminders.",
+            "- set_volume: {\"percent\": 0..100} — set macOS output volume.",
+            "- toggle_mute: {} — mute or unmute macOS output audio."
+        ]
+
+        if let uiSnapshot, !uiSnapshot.isEmpty {
+            lines.append("- click_ui_element: {\"id\": <number>, \"label\": \"<element label>\"} — click a visible button, link, tab, or checkbox from ACTIVE WINDOW UI ELEMENTS below.")
+            lines.append("- trigger_menu_item: {\"id\": <number>, \"path\": \"<Menu → Item>\"} — execute an app menu command from ACTIVE WINDOW UI ELEMENTS below.")
+        }
+
+        if !shortcuts.isEmpty {
+            let listed = shortcuts.prefix(25).joined(separator: ", ")
+            lines.append("- run_shortcut: {\"name\": \"Exact Shortcut Name\", \"input\": \"optional text\"} — run one of the user's installed Apple Shortcuts: [\(listed)].")
+        }
+
+        if !mcpTools.isEmpty {
+            lines.append("")
+            lines.append("Connected MCP tools:")
+            for tool in mcpTools.prefix(30) {
+                let schema = tool.inputSchemaSummary.isEmpty ? "" : " args(\(tool.inputSchemaSummary))"
+                let desc = tool.description.isEmpty ? "" : " — \(tool.description)"
+                lines.append("- \(tool.qualifiedName):\(schema)\(desc)")
+            }
+        }
+
+        if let uiSnapshot, !uiSnapshot.isEmpty {
+            let uiBlock = UIInspectorEngine.formatForPrompt(uiSnapshot)
+            if !uiBlock.isEmpty {
+                lines.append("")
+                lines.append(uiBlock)
+            }
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
+    /// Parses an `[[ACTION]] { ... } [[/ACTION]]` block returned by the LLM into a structured `VoiceActionPlan`.
+    public static func parseActionDirective(
+        from response: String,
+        commandText: String,
+        referencedMeetings: [String] = [],
+        uiSnapshot: UIInspectionSnapshot? = nil
+    ) -> VoiceActionPlan? {
+        let trimmed = response.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let regex = try? NSRegularExpression(pattern: #"(?s)\[\[ACTION\]\]\s*(.*?)\s*\[\[/ACTION\]\]"#) else {
+            return nil
+        }
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        guard let match = regex.firstMatch(in: trimmed, range: range),
+              match.numberOfRanges >= 2,
+              let innerRange = Range(match.range(at: 1), in: trimmed) else {
+            return nil
+        }
+
+        var jsonStr = String(trimmed[innerRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Tolerate accidental ```json ... ``` wrapper inside [[ACTION]]
+        if jsonStr.hasPrefix("```") {
+            let lines = jsonStr.components(separatedBy: .newlines)
+            if lines.count >= 3 {
+                jsonStr = lines.dropFirst().dropLast().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        guard let data = jsonStr.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tool = (obj["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !tool.isEmpty else {
+            return nil
+        }
+
+        guard builtInTools.contains(tool) || tool.hasPrefix("mcp::") else {
+            return nil
+        }
+
+        let argsDict = (obj["args"] as? [String: Any]) ?? [:]
+        let rawArgsData = (try? JSONSerialization.data(withJSONObject: argsDict)) ?? Data("{}".utf8)
+        let summary = ((obj["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+            $0.isEmpty ? nil : $0
+        } ?? commandText
+
+        let previews = buildArgPreviews(argsDict)
+        let risk: VoiceActionRisk
+        if tool == "click_ui_element" || tool == "trigger_menu_item" {
+            let elId: Int? = (argsDict["id"] as? Int) ?? (argsDict["id"] as? String).flatMap(Int.init)
+            let labelStr = (argsDict["label"] as? String) ?? (argsDict["path"] as? String) ?? summary
+            let matchedEl = elId.flatMap { uiSnapshot?.element(withId: $0) }
+            let sensitive = (matchedEl?.isSensitive ?? false) || UIInspectorEngine.isSensitiveLabel(labelStr)
+            risk = sensitive ? .medium : .low
+        } else {
+            risk = lowRiskTools.contains(tool) ? .low : .medium
+        }
+
+        return VoiceActionPlan(
+            tool: tool,
+            rawArgumentsData: rawArgsData,
+            argumentPreviews: previews,
+            summary: summary,
+            commandText: commandText,
+            risk: risk,
+            referencedMeetings: referencedMeetings
+        )
+    }
+
+    /// Validates that a URL is safe to open (only http, https, or mailto).
+    public static func validatedWebURL(from raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let candidate = trimmed.contains("://") || trimmed.lowercased().hasPrefix("mailto:")
+            ? trimmed
+            : "https://\(trimmed)"
+        guard let url = URL(string: candidate),
+              let scheme = url.scheme?.lowercased(),
+              ["http", "https", "mailto"].contains(scheme) else {
+            return nil
+        }
+        return url
+    }
+
+    // MARK: - Apple Shortcuts Discovery
+
+    public static func discoverInstalledShortcuts() async -> [String] {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let result = runProcessSync(
+                    executable: "/usr/bin/shortcuts",
+                    arguments: ["list"],
+                    timeoutSeconds: 6
+                )
+                guard result.exitCode == 0 else {
+                    continuation.resume(returning: [])
+                    return
+                }
+                let names = result.stdout
+                    .components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                continuation.resume(returning: names)
+            }
+        }
+    }
+
+    // MARK: - Execution
+
+    public static func execute(
+        plan: VoiceActionPlan,
+        mcpServers: [MCPServerConfig],
+        uiSnapshot: UIInspectionSnapshot? = nil
+    ) async throws -> VoiceActionExecutionOutcome {
+        let args = (try? JSONSerialization.jsonObject(with: plan.rawArgumentsData) as? [String: Any]) ?? [:]
+
+        switch plan.tool {
+        case "open_app":
+            guard let name = (args["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
+                throw VoiceActionError.invalidArguments("name")
+            }
+            let res = await runProcessAsync(executable: "/usr/bin/open", arguments: ["-a", name], timeoutSeconds: 8)
+            guard res.exitCode == 0 else {
+                throw VoiceActionError.executionFailed(res.stderr.isEmpty ? "Could not open \(name)" : res.stderr)
+            }
+            return VoiceActionExecutionOutcome(
+                toastMessage: L10n.tr("Opened \(name)", ru: "Открыто: \(name)")
+            )
+
+        case "open_url":
+            guard let raw = args["url"] as? String else {
+                throw VoiceActionError.invalidArguments("url")
+            }
+            guard let url = validatedWebURL(from: raw) else {
+                throw VoiceActionError.unsafeURL(raw)
+            }
+            let opened = await MainActor.run { NSWorkspace.shared.open(url) }
+            guard opened else {
+                throw VoiceActionError.executionFailed(L10n.tr("Failed to open URL", ru: "Не удалось открыть ссылку"))
+            }
+            let host = url.host ?? url.absoluteString
+            return VoiceActionExecutionOutcome(
+                toastMessage: L10n.tr("Opened \(host)", ru: "Открыто: \(host)")
+            )
+
+        case "set_volume":
+            let pct: Int
+            if let i = args["percent"] as? Int {
+                pct = i
+            } else if let d = args["percent"] as? Double {
+                pct = Int(d.rounded())
+            } else if let s = args["percent"] as? String, let i = Int(s) {
+                pct = i
+            } else {
+                throw VoiceActionError.invalidArguments("percent")
+            }
+            let clamped = max(0, min(100, pct))
+            let script = """
+            on run argv
+                set v to (item 1 of argv as integer)
+                set volume output volume v
+            end run
+            """
+            let res = await runProcessAsync(
+                executable: "/usr/bin/osascript",
+                arguments: ["-e", script, "--", "\(clamped)"],
+                timeoutSeconds: 6
+            )
+            guard res.exitCode == 0 else {
+                throw VoiceActionError.executionFailed(res.stderr.isEmpty ? "Could not set volume" : res.stderr)
+            }
+            return VoiceActionExecutionOutcome(
+                toastMessage: L10n.tr("Volume \(clamped)%", ru: "Громкость \(clamped)%")
+            )
+
+        case "toggle_mute":
+            let script = """
+            set curMuted to output muted of (get volume settings)
+            set volume output muted (not curMuted)
+            if not curMuted then
+                return "muted"
+            else
+                return "unmuted"
+            end if
+            """
+            let res = await runProcessAsync(
+                executable: "/usr/bin/osascript",
+                arguments: ["-e", script],
+                timeoutSeconds: 6
+            )
+            guard res.exitCode == 0 else {
+                throw VoiceActionError.executionFailed(res.stderr.isEmpty ? "Could not toggle mute" : res.stderr)
+            }
+            let isMuted = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "muted"
+            return VoiceActionExecutionOutcome(
+                toastMessage: isMuted
+                    ? L10n.tr("Audio muted", ru: "Звук выключен")
+                    : L10n.tr("Audio unmuted", ru: "Звук включён")
+            )
+
+        case "create_note":
+            let title = ((args["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = ((args["body"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty || !body.isEmpty else {
+                throw VoiceActionError.invalidArguments("title/body")
+            }
+            let html = buildAppleNotesHTML(title: title, body: body)
+            let script = """
+            on run argv
+                set noteHTML to item 1 of argv
+                tell application "Notes"
+                    set targetFolder to default folder of default account
+                    make new note at targetFolder with properties {body:noteHTML}
+                end tell
+            end run
+            """
+            let res = await runProcessAsync(
+                executable: "/usr/bin/osascript",
+                arguments: ["-e", script, "--", html],
+                timeoutSeconds: 10
+            )
+            guard res.exitCode == 0 else {
+                throw VoiceActionError.executionFailed(res.stderr.isEmpty ? "Apple Notes failed" : res.stderr)
+            }
+            let label = title.isEmpty ? L10n.tr("Note saved", ru: "Заметка сохранена") : title
+            return VoiceActionExecutionOutcome(
+                toastMessage: L10n.tr("Note saved: \(label)", ru: "Заметка в Notes: \(label)")
+            )
+
+        case "create_reminder":
+            guard let title = (args["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
+                throw VoiceActionError.invalidArguments("title")
+            }
+            let notes = ((args["notes"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let dueISO = ((args["due_iso"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let dueComponents = parseISOComponents(dueISO)
+
+            let script: String
+            var argv: [String]
+            if let comps = dueComponents {
+                script = """
+                on run argv
+                    set remTitle to item 1 of argv
+                    set remNotes to item 2 of argv
+                    set d to current date
+                    set day of d to 1
+                    set year of d to (item 3 of argv as integer)
+                    set month of d to (item 4 of argv as integer)
+                    set day of d to (item 5 of argv as integer)
+                    set hours of d to (item 6 of argv as integer)
+                    set minutes of d to (item 7 of argv as integer)
+                    set seconds of d to 0
+                    tell application "Reminders"
+                        set targetList to default list
+                        if remNotes is not "" then
+                            make new reminder at end of targetList with properties {name:remTitle, body:remNotes, remind me date:d}
+                        else
+                            make new reminder at end of targetList with properties {name:remTitle, remind me date:d}
+                        end if
+                    end tell
+                end run
+                """
+                argv = [title, notes, "\(comps.year)", "\(comps.month)", "\(comps.day)", "\(comps.hour)", "\(comps.minute)"]
+            } else {
+                script = """
+                on run argv
+                    set remTitle to item 1 of argv
+                    set remNotes to item 2 of argv
+                    tell application "Reminders"
+                        set targetList to default list
+                        if remNotes is not "" then
+                            make new reminder at end of targetList with properties {name:remTitle, body:remNotes}
+                        else
+                            make new reminder at end of targetList with properties {name:remTitle}
+                        end if
+                    end tell
+                end run
+                """
+                argv = [title, notes]
+            }
+
+            let res = await runProcessAsync(
+                executable: "/usr/bin/osascript",
+                arguments: ["-e", script, "--"] + argv,
+                timeoutSeconds: 10
+            )
+            guard res.exitCode == 0 else {
+                throw VoiceActionError.executionFailed(res.stderr.isEmpty ? "Apple Reminders failed" : res.stderr)
+            }
+            return VoiceActionExecutionOutcome(
+                toastMessage: L10n.tr("Reminder created: \(title)", ru: "Напоминание: \(title)")
+            )
+
+        case "run_shortcut":
+            guard let name = (args["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
+                throw VoiceActionError.invalidArguments("name")
+            }
+            let input = ((args["input"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var cliArgs = ["run", name]
+            var tempInputURL: URL?
+            if !input.isEmpty {
+                let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
+                    .appendingPathComponent("memeet-shortcut-\(UUID().uuidString).txt")
+                try input.write(to: tmp, atomically: true, encoding: .utf8)
+                tempInputURL = tmp
+                cliArgs += ["-i", tmp.path]
+            }
+            defer {
+                if let tempInputURL { try? FileManager.default.removeItem(at: tempInputURL) }
+            }
+
+            let res = await runProcessAsync(executable: "/usr/bin/shortcuts", arguments: cliArgs, timeoutSeconds: 25)
+            guard res.exitCode == 0 else {
+                throw VoiceActionError.executionFailed(res.stderr.isEmpty ? "Shortcut \"\(name)\" failed" : res.stderr)
+            }
+            let out = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            return VoiceActionExecutionOutcome(
+                toastMessage: L10n.tr("Shortcut ran: \(name)", ru: "Шорткат выполнен: \(name)"),
+                cardOutput: out.isEmpty ? nil : out
+            )
+
+        case "click_ui_element":
+            guard let uiSnapshot, !uiSnapshot.isEmpty else {
+                throw VoiceActionError.executionFailed(L10n.tr(
+                    "Active window UI snapshot unavailable",
+                    ru: "Снимок интерфейса активного окна недоступен"
+                ))
+            }
+            let targetId: Int
+            if let i = args["id"] as? Int {
+                targetId = i
+            } else if let s = args["id"] as? String, let i = Int(s) {
+                targetId = i
+            } else {
+                throw VoiceActionError.invalidArguments("id")
+            }
+            let pressed = try await MainActor.run {
+                try UIInspectorEngine.press(elementId: targetId, in: uiSnapshot)
+            }
+            return VoiceActionExecutionOutcome(
+                toastMessage: L10n.tr("Clicked: \(pressed.label)", ru: "Нажато: \(pressed.label)")
+            )
+
+        case "trigger_menu_item":
+            guard let uiSnapshot, !uiSnapshot.isEmpty else {
+                throw VoiceActionError.executionFailed(L10n.tr(
+                    "Active app menu bar unavailable",
+                    ru: "Меню активного приложения недоступно"
+                ))
+            }
+            let targetId: Int? = (args["id"] as? Int) ?? (args["id"] as? String).flatMap(Int.init)
+            let path = args["path"] as? String
+            let pressed = try await MainActor.run {
+                try UIInspectorEngine.triggerMenuItem(id: targetId, path: path, in: uiSnapshot)
+            }
+            return VoiceActionExecutionOutcome(
+                toastMessage: L10n.tr("Menu: \(pressed.label)", ru: "Меню: \(pressed.label)")
+            )
+
+        default:
+            if plan.tool.hasPrefix("mcp::") {
+                let pieces = plan.tool.components(separatedBy: "::")
+                guard pieces.count >= 3 else {
+                    throw VoiceActionError.unknownTool(plan.tool)
+                }
+                let serverId = pieces[1]
+                let toolName = pieces.dropFirst(2).joined(separator: "::")
+                guard let server = mcpServers.first(where: { $0.id == serverId && $0.isEnabled }) else {
+                    throw VoiceActionError.mcpServerNotFound(serverId)
+                }
+                let output = try await MCPClient.callTool(
+                    server: server,
+                    toolName: toolName,
+                    argumentsData: plan.rawArgumentsData
+                )
+                return VoiceActionExecutionOutcome(
+                    toastMessage: L10n.tr("MCP \(server.name): \(toolName) done", ru: "MCP \(server.name): \(toolName) выполнено"),
+                    cardOutput: output.isEmpty ? nil : output
+                )
+            }
+            throw VoiceActionError.unknownTool(plan.tool)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private static func buildArgPreviews(_ dict: [String: Any]) -> [VoiceActionArgPreview] {
+        dict.keys.sorted().prefix(5).compactMap { key in
+            guard let val = dict[key] else { return nil }
+            let rendered: String
+            if let s = val as? String {
+                rendered = s
+            } else if let b = val as? Bool {
+                rendered = b ? "true" : "false"
+            } else if let n = val as? NSNumber {
+                rendered = n.stringValue
+            } else if let data = try? JSONSerialization.data(withJSONObject: val),
+                      let str = String(data: data, encoding: .utf8) {
+                rendered = str
+            } else {
+                rendered = "\(val)"
+            }
+            let clean = rendered.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return nil }
+            let clipped = clean.count > 140 ? String(clean.prefix(140)) + "…" : clean
+            return VoiceActionArgPreview(key: key, value: clipped)
+        }
+    }
+
+    private static func buildAppleNotesHTML(title: String, body: String) -> String {
+        func escapeHTML(_ s: String) -> String {
+            s.replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+        }
+        var htmlParts: [String] = []
+        if !title.isEmpty {
+            htmlParts.append("<div><b>\(escapeHTML(title))</b></div>")
+        }
+        if !body.isEmpty {
+            let lines = body.components(separatedBy: .newlines)
+            for line in lines {
+                if line.trimmingCharacters(in: .whitespaces).isEmpty {
+                    htmlParts.append("<div><br></div>")
+                } else {
+                    htmlParts.append("<div>\(escapeHTML(line))</div>")
+                }
+            }
+        }
+        return htmlParts.joined()
+    }
+
+    struct DateParts {
+        let year: Int
+        let month: Int
+        let day: Int
+        let hour: Int
+        let minute: Int
+    }
+
+    static func parseISOComponents(_ raw: String) -> DateParts? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        // Match YYYY-MM-DD optionally followed by T/space HH:MM
+        let pattern = #"^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2}))?"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        guard let m = regex.firstMatch(in: trimmed, range: range), m.numberOfRanges >= 4 else {
+            return nil
+        }
+        func intGroup(_ idx: Int) -> Int? {
+            let r = m.range(at: idx)
+            guard r.location != NSNotFound, let sr = Range(r, in: trimmed) else { return nil }
+            return Int(trimmed[sr])
+        }
+        guard let year = intGroup(1), let month = intGroup(2), let day = intGroup(3),
+              (1...12).contains(month), (1...31).contains(day) else {
+            return nil
+        }
+        let hour = min(23, max(0, intGroup(4) ?? 9))
+        let minute = min(59, max(0, intGroup(5) ?? 0))
+        return DateParts(year: year, month: month, day: day, hour: hour, minute: minute)
+    }
+
+    private struct ProcessOutput {
+        let exitCode: Int32
+        let stdout: String
+        let stderr: String
+    }
+
+    private static func runProcessAsync(
+        executable: String,
+        arguments: [String],
+        timeoutSeconds: TimeInterval
+    ) async -> ProcessOutput {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let res = runProcessSync(executable: executable, arguments: arguments, timeoutSeconds: timeoutSeconds)
+                continuation.resume(returning: res)
+            }
+        }
+    }
+
+    private static func runProcessSync(
+        executable: String,
+        arguments: [String],
+        timeoutSeconds: TimeInterval
+    ) -> ProcessOutput {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = arguments
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        do {
+            try proc.run()
+        } catch {
+            return ProcessOutput(exitCode: -1, stdout: "", stderr: error.localizedDescription)
+        }
+
+        let sem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in sem.signal() }
+
+        let waitRes = sem.wait(timeout: .now() + timeoutSeconds)
+        if waitRes == .timedOut {
+            proc.terminate()
+            return ProcessOutput(exitCode: -1, stdout: "", stderr: L10n.tr("Action timed out", ru: "Истекло время ожидания действия"))
+        }
+
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        return ProcessOutput(
+            exitCode: proc.terminationStatus,
+            stdout: String(data: outData, encoding: .utf8) ?? "",
+            stderr: String(data: errData, encoding: .utf8) ?? ""
+        )
+    }
+}

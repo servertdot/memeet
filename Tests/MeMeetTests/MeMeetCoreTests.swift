@@ -453,4 +453,467 @@ final class MeMeetCoreTests: XCTestCase {
         let firstRU = diarizerRU.assignOnline(embedding: nil, durationSec: 2.0, savedProfiles: [])
         XCTAssertEqual(firstRU.label, "Собеседник 1")
     }
+
+    func testVoiceCommandHotkeyAndLegacyLLMConfigDecoding() throws {
+        let cmd = HotkeyBinding.defaultVoiceCommand
+        XCTAssertEqual(cmd.displayString, "⌥ ⇧ Space")
+        XCTAssertFalse(cmd.isModifierOnly)
+
+        // Legacy JSON stored before voiceCommandMode existed should decode cleanly and inherit meetingSummaryMode
+        let legacyJSON = Data("""
+        {
+            "dictationMode": "off",
+            "meetingSummaryMode": "cloud_hybrid",
+            "localBaseURL": "http://127.0.0.1:11434/v1",
+            "localModel": "qwen2.5:7b",
+            "cloudProvider": "openai",
+            "cloudBaseURL": "https://api.openai.com/v1",
+            "cloudModel": "gpt-4o-mini"
+        }
+        """.utf8)
+        let decoded = try JSONDecoder().decode(LLMConfiguration.self, from: legacyJSON)
+        XCTAssertEqual(decoded.voiceCommandMode, .cloudHybrid)
+        XCTAssertTrue(decoded.voiceCommandUseMeetings)
+    }
+
+    func testMeetingContextRetrieverIntentTemporalSpeakerAndDirective() throws {
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("memeet-retriever-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let db = try MeMeetDatabase(path: tmp.path)
+        let now = Date()
+        let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: now)!
+        let lastWeek = Calendar.current.date(byAdding: .day, value: -6, to: now)!
+
+        let mToday = try db.insertMeeting(MeetingRecord(
+            title: "Design Sync",
+            startedAt: now,
+            language: "ru",
+            summaryMarkdown: "Обсудили новый цвет HUD и анимацию волн."
+        ))
+        _ = try db.insertMeetingSegment(MeetingSegment(
+            meetingId: mToday.id,
+            channel: .remote,
+            speakerLabel: "Катя",
+            startSec: 12,
+            endSec: 20,
+            rawText: "Давайте сделаем синий акцент для голосовых команд."
+        ))
+
+        let mYesterday = try db.insertMeeting(MeetingRecord(
+            title: "Backend API Sync",
+            startedAt: yesterday,
+            language: "ru",
+            summaryMarkdown: "Решили перенести релиз API v2 на четверг."
+        ))
+        _ = try db.insertMeetingSegment(MeetingSegment(
+            meetingId: mYesterday.id,
+            channel: .remote,
+            speakerLabel: "Саша",
+            startSec: 30,
+            endSec: 45,
+            rawText: "Релиз API v2 точно сдвигаем на четверг, чтобы успеть прогнать тесты."
+        ))
+
+        let mOld = try db.insertMeeting(MeetingRecord(
+            title: "Hiring Kickoff",
+            startedAt: lastWeek,
+            language: "en",
+            summaryMarkdown: "Agreed to open two Swift engineer roles."
+        ))
+        _ = try db.insertMeetingSegment(MeetingSegment(
+            meetingId: mOld.id,
+            channel: .remote,
+            speakerLabel: "Alex",
+            startSec: 5,
+            endSec: 15,
+            rawText: "We need two Swift engineers for the macOS app."
+        ))
+
+        // 1. Intent detection: pure rewrite should NOT preload meetings; speaker / call cues SHOULD
+        XCTAssertFalse(MeetingContextRetriever.shouldPreloadMeetings(
+            command: "Перепиши вежливо на английском",
+            knownSpeakers: ["Саша", "Катя", "Alex"],
+            recentMeetingTitles: ["Design Sync", "Backend API Sync"]
+        ))
+        XCTAssertTrue(MeetingContextRetriever.shouldPreloadMeetings(
+            command: "Ответь по вчерашнему созвону с Сашей",
+            knownSpeakers: ["Саша", "Катя"],
+            recentMeetingTitles: ["Design Sync", "Backend API Sync"]
+        ))
+        XCTAssertTrue(MeetingContextRetriever.shouldPreloadMeetings(
+            command: "Напиши Саше про API",
+            knownSpeakers: ["Саша", "Катя"],
+            recentMeetingTitles: ["Design Sync"]
+        ))
+
+        // 2. Temporal + speaker + topic retrieval ranks yesterday's Backend API Sync #1
+        let results = MeetingContextRetriever.retrieve(
+            query: "Ответь, что мы вчера решили по релизу API с Сашей",
+            database: db,
+            referenceDate: now
+        )
+        XCTAssertEqual(results.first?.meetingId, mYesterday.id)
+        XCTAssertTrue(results.first?.excerpts.contains(where: { $0.contains("четверг") }) == true)
+
+        // 3. Catalog + prompt formatting + on-demand FETCH_MEETING directive parsing
+        let catalog = MeetingContextRetriever.recentCatalog(database: db, limit: 8, referenceDate: now)
+        XCTAssertEqual(catalog.count, 3)
+
+        let promptBlock = MeetingContextRetriever.formatForPrompt(contexts: Array(results.prefix(1)), catalog: catalog, referenceDate: now)
+        XCTAssertTrue(promptBlock.contains("Backend API Sync"))
+        XCTAssertTrue(promptBlock.contains("Hiring Kickoff"))
+
+        XCTAssertEqual(MeetingContextRetriever.parseFetchMeetingDirective(from: "[[FETCH_MEETING: 42]]"), 42)
+        XCTAssertNil(MeetingContextRetriever.parseFetchMeetingDirective(from: "Обычный текст ответа"))
+
+        // 4. Reply command inspecting selected message for meeting/speaker cues
+        XCTAssertTrue(MeetingContextRetriever.shouldPreloadMeetings(
+            command: "Ответь ему коротко",
+            selectedText: "Привет! Что вы вчера решили по API?",
+            knownSpeakers: ["Саша", "Катя"],
+            recentMeetingTitles: ["Backend API Sync"]
+        ))
+    }
+
+    func testDisableThinkingPayloadsForFastVoiceCommands() {
+        let sys = [SystemPromptBlock(text: "System")]
+        let turns = [(role: "user", content: "Rewrite this")]
+
+        // OpenRouter default disable -> reasoning.enabled = false
+        let orDisable = LLMService.buildOpenAICompatiblePayload(
+            baseURL: "https://openrouter.ai/api/v1",
+            model: "deepseek/deepseek-v4.1-flash",
+            isLocal: false,
+            systemBlocks: sys,
+            turns: turns,
+            temperature: 0.25,
+            maxTokens: 1024,
+            disableThinking: true,
+            thinkingStrategy: .disable
+        )
+        let orReasoning = orDisable["reasoning"] as? [String: Any]
+        XCTAssertEqual(orReasoning?["enabled"] as? Bool, false)
+
+        // OpenRouter fallback -> reasoning.effort = "minimal"
+        let orMinimal = LLMService.buildOpenAICompatiblePayload(
+            baseURL: "https://openrouter.ai/api/v1",
+            model: "deepseek/deepseek-r1",
+            isLocal: false,
+            systemBlocks: sys,
+            turns: turns,
+            temperature: 0.25,
+            maxTokens: 1024,
+            disableThinking: true,
+            thinkingStrategy: .minimal
+        )
+        let orMinReasoning = orMinimal["reasoning"] as? [String: Any]
+        XCTAssertEqual(orMinReasoning?["effort"] as? String, "minimal")
+
+        // Local Ollama -> think = false
+        let ollamaPayload = LLMService.buildOpenAICompatiblePayload(
+            baseURL: "http://127.0.0.1:11434/v1",
+            model: "qwen3:8b",
+            isLocal: true,
+            systemBlocks: sys,
+            turns: turns,
+            temperature: 0.25,
+            maxTokens: 1024,
+            disableThinking: true
+        )
+        XCTAssertEqual(ollamaPayload["think"] as? Bool, false)
+
+        // Gemini -> generationConfig.thinkingConfig.thinkingBudget = 0
+        let geminiPayload = LLMService.buildGeminiPayload(
+            systemBlocks: sys,
+            turns: turns,
+            temperature: 0.25,
+            maxTokens: 1024,
+            disableThinking: true
+        )
+        let genCfg = geminiPayload["generationConfig"] as? [String: Any]
+        let thinkingCfg = genCfg?["thinkingConfig"] as? [String: Any]
+        XCTAssertEqual(thinkingCfg?["thinkingBudget"] as? Int, 0)
+    }
+
+    func testVoiceActionDirectiveParsingAndURLValidation() throws {
+        // 1. Medium-risk built-in action (create_reminder)
+        let remResp = """
+        [[ACTION]]
+        {"tool": "create_reminder", "args": {"title": "Проверить деплой", "due_iso": "2026-12-29T11:00"}, "summary": "Создать напоминание на завтра 11:00"}
+        [[/ACTION]]
+        """
+        let remPlan = try XCTUnwrap(VoiceActionEngine.parseActionDirective(from: remResp, commandText: "поставь напоминание"))
+        XCTAssertEqual(remPlan.tool, "create_reminder")
+        XCTAssertEqual(remPlan.risk, .medium)
+        XCTAssertEqual(remPlan.summary, "Создать напоминание на завтра 11:00")
+        XCTAssertTrue(remPlan.argumentPreviews.contains(where: { $0.key == "title" && $0.value == "Проверить деплой" }))
+
+        // 2. Low-risk built-in action (open_app)
+        let openResp = """
+        [[ACTION]]
+        {"tool": "open_app", "args": {"name": "Safari"}, "summary": "Открыть Safari"}
+        [[/ACTION]]
+        """
+        let openPlan = try XCTUnwrap(VoiceActionEngine.parseActionDirective(from: openResp, commandText: "открой сафари"))
+        XCTAssertEqual(openPlan.risk, .low)
+
+        // 3. MCP tool with markdown fence tolerance
+        let mcpResp = """
+        [[ACTION]]
+        ```json
+        {"tool": "mcp::kaiten::create_card", "args": {"board_id": 42, "title": "Fix HUD"}, "summary": "Создать карточку Fix HUD"}
+        ```
+        [[/ACTION]]
+        """
+        let mcpPlan = try XCTUnwrap(VoiceActionEngine.parseActionDirective(from: mcpResp, commandText: "создай карточку"))
+        XCTAssertEqual(mcpPlan.tool, "mcp::kaiten::create_card")
+        XCTAssertEqual(mcpPlan.risk, .medium)
+        XCTAssertTrue(mcpPlan.displayBadge.contains("kaiten"))
+
+        // 4. Plain text or unknown tool returns nil
+        XCTAssertNil(VoiceActionEngine.parseActionDirective(from: "Just a rewritten sentence.", commandText: "rewrite"))
+        XCTAssertNil(VoiceActionEngine.parseActionDirective(
+            from: "[[ACTION]]{\"tool\":\"rm_rf\",\"args\":{}}[[/ACTION]]",
+            commandText: "hack"
+        ))
+
+        // 5. URL safety validation
+        XCTAssertEqual(VoiceActionEngine.validatedWebURL(from: "https://github.com")?.absoluteString, "https://github.com")
+        XCTAssertEqual(VoiceActionEngine.validatedWebURL(from: "github.com")?.absoluteString, "https://github.com")
+        XCTAssertNotNil(VoiceActionEngine.validatedWebURL(from: "mailto:test@example.com"))
+        XCTAssertNil(VoiceActionEngine.validatedWebURL(from: "file:///etc/passwd"))
+        XCTAssertNil(VoiceActionEngine.validatedWebURL(from: "javascript:alert(1)"))
+
+        // 6. ISO date parsing
+        let dt = try XCTUnwrap(VoiceActionEngine.parseISOComponents("2026-12-29T11:30"))
+        XCTAssertEqual(dt.year, 2026)
+        XCTAssertEqual(dt.month, 12)
+        XCTAssertEqual(dt.day, 29)
+        XCTAssertEqual(dt.hour, 11)
+        XCTAssertEqual(dt.minute, 30)
+    }
+
+    func testMCPClientEndToEndStdioDiscoveryAndToolCall() async throws {
+        let pyScript = """
+        import sys, json
+        for line in sys.stdin:
+            line = line.strip()
+            if not line: continue
+            msg = json.loads(line)
+            mid = msg.get("id")
+            method = msg.get("method")
+            if method == "initialize":
+                res = {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "mock", "version": "1.0"}}
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\\n")
+                sys.stdout.flush()
+            elif method == "tools/list":
+                res = {"tools": [{"name": "echo_task", "description": "Echoes task title", "inputSchema": {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}}]}
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\\n")
+                sys.stdout.flush()
+            elif method == "tools/call":
+                title = msg["params"]["arguments"].get("title", "")
+                res = {"content": [{"type": "text", "text": f"Created: {title}"}]}
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\\n")
+                sys.stdout.flush()
+        """
+        let server = MCPServerConfig(
+            id: "mock",
+            name: "MockMCP",
+            command: "/usr/bin/python3",
+            arguments: ["-u", "-c", pyScript]
+        )
+
+        let tools = try await MCPClient.discoverTools(server: server, timeoutSeconds: 8)
+        XCTAssertEqual(tools.count, 1)
+        XCTAssertEqual(tools[0].qualifiedName, "mcp::mock::echo_task")
+        XCTAssertTrue(tools[0].inputSchemaSummary.contains("title*:string"))
+
+        let output = try await MCPClient.callTool(
+            server: server,
+            toolName: "echo_task",
+            argumentsData: Data(#"{"title":"Ship Step 3"}"#.utf8),
+            timeoutSeconds: 8
+        )
+        XCTAssertEqual(output, "Created: Ship Step 3")
+    }
+
+    func testCoreMLSemanticEmbedderRouterAndHybridMeetingSearch() throws {
+        let repoModels = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("models")
+            .path
+
+        let paths = ModelPaths(directory: repoModels)
+        try XCTSkipUnless(paths.hasSemanticModels, "CoreML semantic models not present at \(repoModels)")
+
+        let modelPath = try XCTUnwrap(paths.semanticModelPath)
+        let tokenizerPath = try XCTUnwrap(paths.semanticTokenizerPath)
+        let embedder = try SemanticEmbedder(modelPath: modelPath, tokenizerPath: tokenizerPath)
+
+        // 1. Cross-lingual RU <-> EN semantic similarity on Apple Neural Engine
+        let qFocus = try XCTUnwrap(embedder.embedQuery("включи фокус"))
+        let pFocus = try XCTUnwrap(embedder.embedPassage("Focus"))
+        let pWeather = try XCTUnwrap(embedder.embedPassage("погода в Москве"))
+        XCTAssertEqual(qFocus.count, 384)
+        let simFocus = SemanticEmbedder.cosineSimilarity(qFocus, pFocus)
+        let simWeather = SemanticEmbedder.cosineSimilarity(qFocus, pWeather)
+        XCTAssertGreaterThan(simFocus, simWeather + 0.04, "Expected Focus (\(simFocus)) > Weather (\(simWeather))")
+
+        // 2. Fast offline action router (Shortcuts + Open App + Mute, blocking complex LLM tasks)
+        let router = LocalIntentRouter(embedder: embedder)
+        router.warmUp()
+
+        let shortcutMatch = router.matchFastLocalAction(command: "включи фокус", shortcuts: ["Focus", "Перерыв", "Open clock"])
+        XCTAssertEqual(shortcutMatch?.plan.tool, "run_shortcut")
+        XCTAssertTrue(shortcutMatch?.plan.argumentPreviews.contains(where: { $0.key == "name" && $0.value == "Focus" }) == true)
+
+        let appMatch = router.matchFastLocalAction(command: "открой телеграм", shortcuts: ["Focus"])
+        XCTAssertEqual(appMatch?.plan.tool, "open_app")
+        XCTAssertTrue(appMatch?.plan.argumentPreviews.contains(where: { $0.key == "name" && $0.value == "Telegram" }) == true)
+
+        let muteMatch = router.matchFastLocalAction(command: "выключи звук", shortcuts: ["Focus"])
+        XCTAssertEqual(muteMatch?.plan.tool, "toggle_mute")
+
+        // Complex reminder must NOT be hijacked by fast local action router
+        XCTAssertNil(router.matchFastLocalAction(command: "поставь напоминание завтра в 11 проверить релиз", shortcuts: ["Focus"]))
+
+        // 3. Smart Single-Hotkey classification across all 3 screen contexts + negative feedback override
+        let editableNoSelection = SmartContextSnapshot(appName: "Slack", appBundleId: "com.tinyspeck.slackmacgap", hasEditableInput: true)
+        let editableWithSelection = SmartContextSnapshot(appName: "Slack", appBundleId: "com.tinyspeck.slackmacgap", selectedText: "Скинь презентацию завтра", hasEditableInput: true)
+        let noEditable = SmartContextSnapshot(appName: "Finder", appBundleId: "com.apple.finder", hasEditableInput: false)
+
+        if case .dictate = router.classifySingleHotkey(text: "Привет, давай созвонимся в пятницу после обеда", context: editableNoSelection, shortcuts: ["Focus"]) {
+            // expected
+        } else {
+            XCTFail("Expected normal message in editable field to classify as .dictate")
+        }
+
+        if case .voiceCommand = router.classifySingleHotkey(text: "перепиши вежливее на английском", context: editableWithSelection, shortcuts: ["Focus"]) {
+            // expected
+        } else {
+            XCTFail("Expected rewrite instruction with selection to classify as .voiceCommand")
+        }
+
+        if case .fastLocalAction(let plan, _) = router.classifySingleHotkey(text: "включи фокус", context: noEditable, shortcuts: ["Focus", "Перерыв"]) {
+            XCTAssertEqual(plan.tool, "run_shortcut")
+        } else {
+            XCTFail("Expected shortcut command outside text field to classify as .fastLocalAction")
+        }
+
+        // Negative feedback override: user clicked "Paste as text" on a phrase previously
+        let negVec = try XCTUnwrap(embedder.embedQuery("открой телеграм"))
+        if case .dictate = router.classifySingleHotkey(text: "открой телеграм", context: editableNoSelection, shortcuts: ["Focus"], negativeExamples: [negVec]) {
+            // expected
+        } else {
+            XCTFail("Expected negative example override to force .dictate")
+        }
+
+        // 4. SQLite vector embeddings + semantic meeting search (zero keyword overlap: "деньги" -> "бюджет и смета")
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("memeet-semantic-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let db = try MeMeetDatabase(path: tmp.path)
+
+        let mFinance = try db.insertMeeting(MeetingRecord(
+            title: "Квартальное планирование",
+            summaryMarkdown: "Обсудили бюджет, смету, расходы на инфраструктуру и финальную стоимость разработки."
+        ))
+        let mRecipe = try db.insertMeeting(MeetingRecord(
+            title: "Кулинарный клуб",
+            summaryMarkdown: "Обменялись рецептом домашнего борща и обсудили лучшие кофейни в центре."
+        ))
+        _ = try db.insertMeetingSegment(MeetingSegment(meetingId: mFinance.id, channel: .remote, speakerLabel: "Саша", startSec: 10, endSec: 20, rawText: "Бюджет утвердили, смету закрываем до конца месяца."))
+        _ = try db.insertMeetingSegment(MeetingSegment(meetingId: mRecipe.id, channel: .remote, speakerLabel: "Катя", startSec: 10, endSec: 20, rawText: "Вкусный кофе на Патриарших."))
+
+        let retrieved = MeetingContextRetriever.retrieve(
+            query: "что мы решили по деньгам и затратам",
+            database: db,
+            embedder: embedder
+        )
+        XCTAssertEqual(retrieved.first?.meetingId, mFinance.id)
+
+        // Verify embeddings persisted in SQLite cache
+        let cached = try db.fetchMeetingEmbeddings()
+        XCTAssertEqual(cached.count, 2)
+        XCTAssertEqual(cached[mFinance.id]?.embedding.count, 384)
+    }
+
+    func testUIInspectorPromptSensitivityActionParsingAndFastCoreMLMatching() throws {
+        // 1. Sensitivity classifier & UI command cue detection
+        XCTAssertTrue(UIInspectorEngine.isSensitiveLabel("Delete repository"))
+        XCTAssertTrue(UIInspectorEngine.isSensitiveLabel("Отправить сообщение"))
+        XCTAssertTrue(UIInspectorEngine.isSensitiveLabel("Merge pull request"))
+        XCTAssertFalse(UIInspectorEngine.isSensitiveLabel("GitHub — Pull Requests"))
+        XCTAssertFalse(UIInspectorEngine.isSensitiveLabel("Reload This Page"))
+
+        XCTAssertTrue(UIInspectorEngine.looksLikeUICommand("нажми кнопку отправить"))
+        XCTAssertTrue(UIInspectorEngine.looksLikeUICommand("переключись на вкладку GitHub"))
+        XCTAssertFalse(UIInspectorEngine.looksLikeUICommand("перепиши вежливо на английском"))
+
+        // 2. Snapshot prompt formatting + LLM action directive parsing & risk assignment
+        let snap = UIInspectionSnapshot(
+            appName: "Google Chrome",
+            appBundleId: "com.google.Chrome",
+            windowTitle: "Pull Requests · GitHub",
+            elements: [
+                InspectableUIElement(id: 1, kind: .tab, label: "GitHub — Pull Requests", isSensitive: false),
+                InspectableUIElement(id: 2, kind: .tab, label: "Linear — Active Sprint", isSensitive: false),
+                InspectableUIElement(id: 3, kind: .button, label: "New pull request", isSensitive: false),
+                InspectableUIElement(id: 4, kind: .button, label: "Delete branch", isSensitive: true),
+                InspectableUIElement(id: 5, kind: .menuItem, label: "File → Export as PDF…", menuPath: ["File", "Export as PDF…"], isSensitive: false)
+            ]
+        )
+
+        let promptBlock = UIInspectorEngine.formatForPrompt(snap)
+        XCTAssertTrue(promptBlock.contains("#1 [tab] GitHub — Pull Requests"))
+        XCTAssertTrue(promptBlock.contains("#5 [menu] File → Export as PDF…"))
+
+        let safeClickResp = """
+        [[ACTION]]
+        {"tool": "click_ui_element", "args": {"id": 3, "label": "New pull request"}, "summary": "Нажать New pull request"}
+        [[/ACTION]]
+        """
+        let safePlan = try XCTUnwrap(VoiceActionEngine.parseActionDirective(from: safeClickResp, commandText: "нажми новый пулл реквест", uiSnapshot: snap))
+        XCTAssertEqual(safePlan.tool, "click_ui_element")
+        XCTAssertEqual(safePlan.risk, .low)
+
+        let dangerClickResp = """
+        [[ACTION]]
+        {"tool": "click_ui_element", "args": {"id": 4, "label": "Delete branch"}, "summary": "Удалить ветку"}
+        [[/ACTION]]
+        """
+        let dangerPlan = try XCTUnwrap(VoiceActionEngine.parseActionDirective(from: dangerClickResp, commandText: "удали ветку", uiSnapshot: snap))
+        XCTAssertEqual(dangerPlan.tool, "click_ui_element")
+        XCTAssertEqual(dangerPlan.risk, .medium)
+
+        // 3. Fast offline CoreML E5 matching against Chrome tabs, buttons, and menu items
+        let repoModels = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("models")
+            .path
+        let paths = ModelPaths(directory: repoModels)
+        try XCTSkipUnless(paths.hasSemanticModels, "CoreML semantic models not present")
+
+        let embedder = try SemanticEmbedder(modelPath: try XCTUnwrap(paths.semanticModelPath), tokenizerPath: try XCTUnwrap(paths.semanticTokenizerPath))
+        let router = LocalIntentRouter(embedder: embedder)
+
+        let tabMatch = router.matchFastUIElement(command: "переключись на вкладку GitHub", uiSnapshot: snap)
+        XCTAssertEqual(tabMatch?.plan.tool, "click_ui_element")
+        XCTAssertEqual(tabMatch?.plan.risk, .low)
+        XCTAssertTrue(tabMatch?.plan.argumentPreviews.first?.value.contains("GitHub") == true)
+
+        let pdfMenuMatch = router.matchFastUIElement(command: "экспортируй в PDF", uiSnapshot: snap)
+        XCTAssertEqual(pdfMenuMatch?.plan.tool, "trigger_menu_item")
+        XCTAssertTrue(pdfMenuMatch?.plan.argumentPreviews.first?.value.contains("PDF") == true)
+
+        let deleteMatch = router.matchFastUIElement(command: "нажми Delete branch", uiSnapshot: snap)
+        XCTAssertEqual(deleteMatch?.plan.tool, "click_ui_element")
+        XCTAssertEqual(deleteMatch?.plan.risk, .medium)
+    }
 }

@@ -61,6 +61,7 @@ public struct HotkeyBinding: Codable, Equatable, Hashable, Sendable {
 
     public static let defaultPushToTalk = HotkeyBinding(keyCode: 61, modifierFlagsRaw: 0, isModifierOnly: true) // Right ⌥
     public static let defaultToggle = HotkeyBinding(keyCode: 49, modifierFlagsRaw: 1 << 19, isModifierOnly: false) // ⌥ Space
+    public static let defaultVoiceCommand = HotkeyBinding(keyCode: 49, modifierFlagsRaw: (1 << 19) | (1 << 17), isModifierOnly: false) // ⌥ ⇧ Space
     public static let defaultCancel = HotkeyBinding(keyCode: 53, modifierFlagsRaw: 0, isModifierOnly: false) // Esc
 
     /// Checks whether a CGEvent (`keyCode`, `flags`) matches this non-modifier combo,
@@ -217,6 +218,8 @@ public struct SmartContextSnapshot: Equatable, Sendable {
     public let appBundleId: String
     public let windowTitle: String
     public let nearbyText: String
+    public let selectedText: String
+    public let hasEditableInput: Bool
     public let capturedAt: Date
 
     public init(
@@ -224,17 +227,21 @@ public struct SmartContextSnapshot: Equatable, Sendable {
         appBundleId: String = "",
         windowTitle: String = "",
         nearbyText: String = "",
+        selectedText: String = "",
+        hasEditableInput: Bool = false,
         capturedAt: Date = Date()
     ) {
         self.appName = appName
         self.appBundleId = appBundleId
         self.windowTitle = windowTitle
         self.nearbyText = nearbyText
+        self.selectedText = selectedText
+        self.hasEditableInput = hasEditableInput
         self.capturedAt = capturedAt
     }
 
     public var isEmpty: Bool {
-        appName.isEmpty && windowTitle.isEmpty && nearbyText.isEmpty
+        appName.isEmpty && windowTitle.isEmpty && nearbyText.isEmpty && selectedText.isEmpty
     }
 }
 
@@ -586,6 +593,10 @@ public enum CloudLLMProvider: String, CaseIterable, Codable, Identifiable, Senda
 public struct LLMConfiguration: Codable, Equatable, Sendable {
     public var dictationMode: LLMProcessingMode
     public var meetingSummaryMode: LLMProcessingMode
+    public var voiceCommandMode: LLMProcessingMode
+    public var voiceCommandUseMeetings: Bool
+    public var voiceCommandEnableActions: Bool
+    public var voiceCommandConfirmActions: Bool
 
     // Offline local OpenAI-compatible server (Ollama / LM Studio / MLX)
     public var localBaseURL: String
@@ -599,6 +610,10 @@ public struct LLMConfiguration: Codable, Equatable, Sendable {
     public init(
         dictationMode: LLMProcessingMode = .off,
         meetingSummaryMode: LLMProcessingMode = .offlineLocal,
+        voiceCommandMode: LLMProcessingMode? = nil,
+        voiceCommandUseMeetings: Bool = true,
+        voiceCommandEnableActions: Bool = true,
+        voiceCommandConfirmActions: Bool = true,
         localBaseURL: String = "http://127.0.0.1:11434/v1",
         localModel: String = "qwen2.5:7b",
         cloudProvider: CloudLLMProvider = .openAICompatible,
@@ -607,11 +622,216 @@ public struct LLMConfiguration: Codable, Equatable, Sendable {
     ) {
         self.dictationMode = dictationMode
         self.meetingSummaryMode = meetingSummaryMode
+        self.voiceCommandMode = voiceCommandMode ?? (meetingSummaryMode != .off ? meetingSummaryMode : (dictationMode != .off ? dictationMode : .offlineLocal))
+        self.voiceCommandUseMeetings = voiceCommandUseMeetings
+        self.voiceCommandEnableActions = voiceCommandEnableActions
+        self.voiceCommandConfirmActions = voiceCommandConfirmActions
         self.localBaseURL = localBaseURL
         self.localModel = localModel
         self.cloudProvider = cloudProvider
         self.cloudBaseURL = cloudBaseURL
         self.cloudModel = cloudModel
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case dictationMode
+        case meetingSummaryMode
+        case voiceCommandMode
+        case voiceCommandUseMeetings
+        case voiceCommandEnableActions
+        case voiceCommandConfirmActions
+        case localBaseURL
+        case localModel
+        case cloudProvider
+        case cloudBaseURL
+        case cloudModel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let dictMode = try c.decodeIfPresent(LLMProcessingMode.self, forKey: .dictationMode) ?? .off
+        let meetMode = try c.decodeIfPresent(LLMProcessingMode.self, forKey: .meetingSummaryMode) ?? .offlineLocal
+        let fallbackCmd: LLMProcessingMode = meetMode != .off ? meetMode : (dictMode != .off ? dictMode : .offlineLocal)
+
+        self.dictationMode = dictMode
+        self.meetingSummaryMode = meetMode
+        self.voiceCommandMode = try c.decodeIfPresent(LLMProcessingMode.self, forKey: .voiceCommandMode) ?? fallbackCmd
+        self.voiceCommandUseMeetings = try c.decodeIfPresent(Bool.self, forKey: .voiceCommandUseMeetings) ?? true
+        self.voiceCommandEnableActions = try c.decodeIfPresent(Bool.self, forKey: .voiceCommandEnableActions) ?? true
+        self.voiceCommandConfirmActions = try c.decodeIfPresent(Bool.self, forKey: .voiceCommandConfirmActions) ?? true
+        self.localBaseURL = try c.decodeIfPresent(String.self, forKey: .localBaseURL) ?? "http://127.0.0.1:11434/v1"
+        self.localModel = try c.decodeIfPresent(String.self, forKey: .localModel) ?? "qwen2.5:7b"
+        self.cloudProvider = try c.decodeIfPresent(CloudLLMProvider.self, forKey: .cloudProvider) ?? .openAICompatible
+        self.cloudBaseURL = try c.decodeIfPresent(String.self, forKey: .cloudBaseURL) ?? self.cloudProvider.defaultBaseURL
+        self.cloudModel = try c.decodeIfPresent(String.self, forKey: .cloudModel) ?? self.cloudProvider.defaultModel
+    }
+}
+
+// MARK: - Voice Command & Action Models
+
+public enum VoiceCommandOutcomeMode: String, Codable, Sendable {
+    case replaceSelection
+    case insertAtCursor
+    case answerCard
+    case action
+}
+
+public enum VoiceActionRisk: String, Codable, Sendable {
+    case low
+    case medium
+}
+
+public struct VoiceActionArgPreview: Identifiable, Equatable, Sendable {
+    public var id: String { key }
+    public let key: String
+    public let value: String
+
+    public init(key: String, value: String) {
+        self.key = key
+        self.value = value
+    }
+}
+
+public struct VoiceActionPlan: Equatable, Sendable {
+    public let tool: String
+    public let rawArgumentsData: Data
+    public let argumentPreviews: [VoiceActionArgPreview]
+    public let summary: String
+    public let commandText: String
+    public let risk: VoiceActionRisk
+    public let referencedMeetings: [String]
+
+    public init(
+        tool: String,
+        rawArgumentsData: Data,
+        argumentPreviews: [VoiceActionArgPreview],
+        summary: String,
+        commandText: String,
+        risk: VoiceActionRisk,
+        referencedMeetings: [String] = []
+    ) {
+        self.tool = tool
+        self.rawArgumentsData = rawArgumentsData
+        self.argumentPreviews = argumentPreviews
+        self.summary = summary
+        self.commandText = commandText
+        self.risk = risk
+        self.referencedMeetings = referencedMeetings
+    }
+
+    public var displayBadge: String {
+        switch tool {
+        case "open_app": return L10n.tr("Open App", ru: "Открыть приложение")
+        case "open_url": return L10n.tr("Open Link", ru: "Открыть ссылку")
+        case "create_note": return "Apple Notes"
+        case "create_reminder": return "Apple Reminders"
+        case "set_volume", "toggle_mute": return L10n.tr("System Audio", ru: "Звук системы")
+        case "run_shortcut": return "Apple Shortcuts"
+        case "click_ui_element": return L10n.tr("Click UI", ru: "Нажать элемент")
+        case "trigger_menu_item": return L10n.tr("App Menu", ru: "Меню приложения")
+        default:
+            if tool.hasPrefix("mcp::") {
+                let parts = tool.split(separator: ":", omittingEmptySubsequences: true)
+                if parts.count >= 3 {
+                    return "MCP · \(parts[1]) · \(parts[2])"
+                }
+            }
+            return tool
+        }
+    }
+
+    public var iconName: String {
+        switch tool {
+        case "open_app": return "app.badge"
+        case "open_url": return "safari"
+        case "create_note": return "note.text"
+        case "create_reminder": return "checklist"
+        case "set_volume", "toggle_mute": return "speaker.wave.2"
+        case "run_shortcut": return "bolt.fill"
+        case "click_ui_element": return "cursorarrow.click.2"
+        case "trigger_menu_item": return "menubar.rectangle"
+        default:
+            return tool.hasPrefix("mcp::") ? "puzzlepiece.extension.fill" : "sparkles"
+        }
+    }
+}
+
+public struct VoiceCommandResult: Equatable, Sendable {
+    public let commandText: String
+    public let outputText: String
+    public let mode: VoiceCommandOutcomeMode
+    public let referencedMeetings: [String]
+    public let usedMeetingsContext: Bool
+    public let actionPlan: VoiceActionPlan?
+
+    public init(
+        commandText: String,
+        outputText: String,
+        mode: VoiceCommandOutcomeMode,
+        referencedMeetings: [String] = [],
+        usedMeetingsContext: Bool = false,
+        actionPlan: VoiceActionPlan? = nil
+    ) {
+        self.commandText = commandText
+        self.outputText = outputText
+        self.mode = mode
+        self.referencedMeetings = referencedMeetings
+        self.usedMeetingsContext = usedMeetingsContext
+        self.actionPlan = actionPlan
+    }
+}
+
+// MARK: - MCP Stdio Server Configuration Models
+
+public struct MCPServerConfig: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var command: String
+    public var arguments: [String]
+    public var environment: [String: String]
+    public var isEnabled: Bool
+
+    public init(
+        id: String = UUID().uuidString.prefix(8).lowercased(),
+        name: String,
+        command: String,
+        arguments: [String] = [],
+        environment: [String: String] = [:],
+        isEnabled: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.command = command
+        self.arguments = arguments
+        self.environment = environment
+        self.isEnabled = isEnabled
+    }
+}
+
+public struct MCPToolDescriptor: Identifiable, Codable, Equatable, Sendable {
+    public var id: String { qualifiedName }
+    public let serverId: String
+    public let serverName: String
+    public let toolName: String
+    public let description: String
+    public let inputSchemaSummary: String
+
+    public var qualifiedName: String {
+        "mcp::\(serverId)::\(toolName)"
+    }
+
+    public init(
+        serverId: String,
+        serverName: String,
+        toolName: String,
+        description: String,
+        inputSchemaSummary: String = ""
+    ) {
+        self.serverId = serverId
+        self.serverName = serverName
+        self.toolName = toolName
+        self.description = description
+        self.inputSchemaSummary = inputSchemaSummary
     }
 }
 

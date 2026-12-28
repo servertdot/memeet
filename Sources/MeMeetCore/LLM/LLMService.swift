@@ -110,6 +110,36 @@ public final class LLMService: @unchecked Sendable {
     public static let defaultLiveTranscriptChunkSize = 25
 
     private let session: URLSession
+    private let fallbackLock = NSLock()
+    private var modelsRequiringMinimalEffort: Set<String> = []
+    private var modelsDisallowingThinkingParam: Set<String> = []
+
+    public enum ThinkingParamStrategy: String, Sendable {
+        case disable
+        case minimal
+        case omit
+    }
+
+    private func thinkingPreference(for cacheKey: String) -> ThinkingParamStrategy {
+        fallbackLock.lock()
+        defer { fallbackLock.unlock() }
+        if modelsDisallowingThinkingParam.contains(cacheKey) { return .omit }
+        if modelsRequiringMinimalEffort.contains(cacheKey) { return .minimal }
+        return .disable
+    }
+
+    private func recordThinkingFallback(_ strategy: ThinkingParamStrategy, for cacheKey: String) {
+        fallbackLock.lock()
+        defer { fallbackLock.unlock() }
+        switch strategy {
+        case .minimal:
+            modelsRequiringMinimalEffort.insert(cacheKey)
+        case .omit:
+            modelsDisallowingThinkingParam.insert(cacheKey)
+        case .disable:
+            break
+        }
+    }
 
     public init(timeoutSeconds: TimeInterval = 45) {
         let cfg = URLSessionConfiguration.default
@@ -162,7 +192,8 @@ public final class LLMService: @unchecked Sendable {
             systemPrompt: system,
             userPrompt: text,
             temperature: 0.1,
-            maxTokens: 2048
+            maxTokens: 2048,
+            disableThinking: true
         )
         let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? text : trimmed
@@ -468,6 +499,229 @@ public final class LLMService: @unchecked Sendable {
         return lower.hasPrefix("anthropic/") || lower.contains("claude")
     }
 
+    /// Executes an inline Voice Command (rewrite selected text, draft a reply, or answer using local recorded meetings).
+    /// Supports both zero-extra-latency preloaded meeting retrieval AND an on-demand `[[FETCH_MEETING: id]]` fallback
+    /// that works uniformly across Ollama, LM Studio, MLX, OpenAI, OpenRouter, Claude, and Gemini.
+    public func runVoiceCommand(
+        command: String,
+        context: SmartContextSnapshot,
+        meetingContexts: [RetrievedMeetingContext],
+        meetingCatalog: [MeetingCatalogItem],
+        dictionaryTerms: [String],
+        config: LLMConfiguration,
+        apiKey: String,
+        availableShortcuts: [String] = [],
+        availableMCPTools: [MCPToolDescriptor] = [],
+        uiSnapshot: UIInspectionSnapshot? = nil,
+        referenceDate: Date = Date(),
+        fetchMeetingById: (@Sendable (Int64) -> RetrievedMeetingContext?)? = nil,
+        onStatusUpdate: (@Sendable (String) -> Void)? = nil
+    ) async throws -> VoiceCommandResult {
+        let mode = config.voiceCommandMode
+        guard mode != .off else {
+            throw LLMError.disabled
+        }
+        let cleanCommand = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanCommand.isEmpty else {
+            throw LLMError.emptyResponse
+        }
+
+        let outcomeMode: VoiceCommandOutcomeMode
+        if context.hasEditableInput && !context.selectedText.isEmpty {
+            outcomeMode = .replaceSelection
+        } else if context.hasEditableInput {
+            outcomeMode = .insertAtCursor
+        } else {
+            outcomeMode = .answerCard
+        }
+
+        var loadedContexts = meetingContexts
+        let canFetchMore = fetchMeetingById != nil && !meetingCatalog.isEmpty
+
+        let firstSystem = buildVoiceCommandSystemPrompt(
+            outcomeMode: outcomeMode,
+            dictionaryTerms: dictionaryTerms,
+            meetingContexts: loadedContexts,
+            meetingCatalog: canFetchMore ? meetingCatalog : [],
+            allowFetchDirective: canFetchMore,
+            enableActions: config.voiceCommandEnableActions,
+            availableShortcuts: availableShortcuts,
+            availableMCPTools: availableMCPTools,
+            uiSnapshot: uiSnapshot,
+            referenceDate: referenceDate
+        )
+        let userPrompt = buildVoiceCommandUserPrompt(command: cleanCommand, context: context)
+
+        var reply = try await complete(
+            mode: mode,
+            config: config,
+            apiKey: apiKey,
+            systemPrompt: firstSystem,
+            userPrompt: userPrompt,
+            temperature: 0.25,
+            maxTokens: 1024,
+            disableThinking: true
+        )
+
+        // Optional 2nd pass if the model realized it needs full details of a listed recent meeting
+        if canFetchMore,
+           let requestedId = MeetingContextRetriever.parseFetchMeetingDirective(from: reply),
+           !loadedContexts.contains(where: { $0.meetingId == requestedId }),
+           let fetched = fetchMeetingById?(requestedId) {
+            onStatusUpdate?(L10n.tr("Reading meeting…", ru: "Читаю созвон…"))
+            loadedContexts.insert(fetched, at: 0)
+
+            let secondSystem = buildVoiceCommandSystemPrompt(
+                outcomeMode: outcomeMode,
+                dictionaryTerms: dictionaryTerms,
+                meetingContexts: loadedContexts,
+                meetingCatalog: [],
+                allowFetchDirective: false,
+                enableActions: config.voiceCommandEnableActions,
+                availableShortcuts: availableShortcuts,
+                availableMCPTools: availableMCPTools,
+                uiSnapshot: uiSnapshot,
+                referenceDate: referenceDate
+            )
+            reply = try await complete(
+                mode: mode,
+                config: config,
+                apiKey: apiKey,
+                systemPrompt: secondSystem,
+                userPrompt: userPrompt,
+                temperature: 0.25,
+                maxTokens: 1024,
+                disableThinking: true
+            )
+        }
+
+        let cleanedOutput = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedOutput.isEmpty else {
+            throw LLMError.emptyResponse
+        }
+
+        if config.voiceCommandEnableActions,
+           let plan = VoiceActionEngine.parseActionDirective(
+               from: cleanedOutput,
+               commandText: cleanCommand,
+               referencedMeetings: loadedContexts.map(\.title),
+               uiSnapshot: uiSnapshot
+           ) {
+            return VoiceCommandResult(
+                commandText: cleanCommand,
+                outputText: plan.summary,
+                mode: .action,
+                referencedMeetings: loadedContexts.map(\.title),
+                usedMeetingsContext: !loadedContexts.isEmpty,
+                actionPlan: plan
+            )
+        }
+
+        return VoiceCommandResult(
+            commandText: cleanCommand,
+            outputText: cleanedOutput,
+            mode: outcomeMode,
+            referencedMeetings: loadedContexts.map(\.title),
+            usedMeetingsContext: !loadedContexts.isEmpty
+        )
+    }
+
+    private func buildVoiceCommandSystemPrompt(
+        outcomeMode: VoiceCommandOutcomeMode,
+        dictionaryTerms: [String],
+        meetingContexts: [RetrievedMeetingContext],
+        meetingCatalog: [MeetingCatalogItem],
+        allowFetchDirective: Bool,
+        enableActions: Bool,
+        availableShortcuts: [String],
+        availableMCPTools: [MCPToolDescriptor],
+        uiSnapshot: UIInspectionSnapshot?,
+        referenceDate: Date
+    ) -> String {
+        let modeInstruction: String
+        switch outcomeMode {
+        case .replaceSelection:
+            modeInstruction = """
+            Mode: INLINE REWRITE (editable text selection).
+            Your output will IMMEDIATELY replace the user's selected text via paste.
+            Rules:
+            1. Return ONLY the final replacement text — zero preamble, zero explanations, zero surrounding quotation marks, no "Here is the rewritten text:".
+            2. Follow the user's spoken instruction faithfully (tone, language, brevity, formatting, reply, translation, grammar fix, etc.).
+            3. Preserve technical terms, URLs, mentions, and structure unless the instruction asks to change them.
+            """
+        case .insertAtCursor:
+            modeInstruction = """
+            Mode: INLINE COMPOSE (cursor inside an editable input field).
+            Your output will IMMEDIATELY be pasted at the user's cursor.
+            Rules:
+            1. Return ONLY the final text to insert — zero preamble, zero meta-commentary, zero surrounding quotation marks.
+            2. Follow the user's spoken instruction concisely and naturally in the requested language (or the instruction's language).
+            """
+        case .answerCard, .action:
+            modeInstruction = """
+            Mode: FLOATING ASSISTANT CARD (no editable text field is currently focused).
+            Rules:
+            1. If the user asks to draft a reply or rewrite the highlighted text, return ONLY the ready-to-copy message text with no preamble.
+            2. If the user asks a question (e.g. about recorded meetings, decisions, or action items), answer concisely and clearly in the language of the command.
+            """
+        }
+
+        var system = """
+        You are MeMeet Voice Command — an ultra-fast inline AI assistant on macOS invoked by voice.
+        \(modeInstruction)
+        4. Rely strictly on facts from the provided selection and recorded meetings. Never fabricate decisions, dates, or quotes.
+        """
+
+        let dictList = dictionaryTerms.prefix(35).joined(separator: ", ")
+        if !dictList.isEmpty {
+            system += "\nUser personal dictionary (prefer exact spelling): \(dictList)"
+        }
+
+        if enableActions {
+            let toolsBlock = VoiceActionEngine.buildToolsPromptSection(
+                shortcuts: availableShortcuts,
+                mcpTools: availableMCPTools,
+                uiSnapshot: uiSnapshot,
+                referenceDate: referenceDate
+            )
+            system += "\n\n\(toolsBlock)"
+        }
+
+        let meetingBlock = MeetingContextRetriever.formatForPrompt(
+            contexts: meetingContexts,
+            catalog: allowFetchDirective ? meetingCatalog : [],
+            referenceDate: referenceDate
+        )
+        if !meetingBlock.isEmpty {
+            system += "\n\n\(meetingBlock)"
+            if allowFetchDirective {
+                system += "\nIf and ONLY if you need details from one of the unlisted meetings in OTHER RECENT MEETINGS above to answer accurately (or before executing an action that needs meeting details), respond with ONLY `[[FETCH_MEETING: id]]` and nothing else."
+            }
+        }
+
+        return system
+    }
+
+    private func buildVoiceCommandUserPrompt(command: String, context: SmartContextSnapshot) -> String {
+        var parts: [String] = []
+
+        var appMeta: [String] = []
+        if !context.appName.isEmpty { appMeta.append("App: \(context.appName)") }
+        if !context.windowTitle.isEmpty { appMeta.append("Window: \(context.windowTitle)") }
+        if !appMeta.isEmpty {
+            parts.append(appMeta.joined(separator: " | "))
+        }
+
+        if !context.selectedText.isEmpty {
+            parts.append("Selected text:\n\"\"\"\n\(context.selectedText)\n\"\"\"")
+        } else if !context.nearbyText.isEmpty {
+            parts.append("Active field context:\n\"\"\"\n\(context.nearbyText)\n\"\"\"")
+        }
+
+        parts.append("Voice command: \(command)")
+        return parts.joined(separator: "\n\n")
+    }
+
     /// Quick connectivity check for Settings ("Test Connection").
     public func testConnection(mode: LLMProcessingMode, config: LLMConfiguration, apiKey: String) async throws -> String {
         let reply = try await complete(
@@ -493,7 +747,8 @@ public final class LLMService: @unchecked Sendable {
         userPrompt: String,
         temperature: Double,
         maxTokens: Int,
-        allowReasoningFallback: Bool = false
+        allowReasoningFallback: Bool = false,
+        disableThinking: Bool = false
     ) async throws -> String {
         try await completeTurns(
             mode: mode,
@@ -503,7 +758,8 @@ public final class LLMService: @unchecked Sendable {
             turns: [(role: "user", content: userPrompt)],
             temperature: temperature,
             maxTokens: maxTokens,
-            allowReasoningFallback: allowReasoningFallback
+            allowReasoningFallback: allowReasoningFallback,
+            disableThinking: disableThinking
         )
     }
 
@@ -515,7 +771,8 @@ public final class LLMService: @unchecked Sendable {
         turns: [(role: String, content: String)],
         temperature: Double,
         maxTokens: Int,
-        allowReasoningFallback: Bool = false
+        allowReasoningFallback: Bool = false,
+        disableThinking: Bool = false
     ) async throws -> String {
         let blocks = systemPrompt.isEmpty ? [] : [SystemPromptBlock(text: systemPrompt, cacheable: false)]
         let response = try await completeTurnsWithUsage(
@@ -527,7 +784,8 @@ public final class LLMService: @unchecked Sendable {
             temperature: temperature,
             maxTokens: maxTokens,
             cacheOptions: .none,
-            allowReasoningFallback: allowReasoningFallback
+            allowReasoningFallback: allowReasoningFallback,
+            disableThinking: disableThinking
         )
         return response.text
     }
@@ -541,7 +799,8 @@ public final class LLMService: @unchecked Sendable {
         temperature: Double,
         maxTokens: Int,
         cacheOptions: PromptCacheOptions = .none,
-        allowReasoningFallback: Bool = false
+        allowReasoningFallback: Bool = false,
+        disableThinking: Bool = false
     ) async throws -> LLMChatResponse {
         switch mode {
         case .off:
@@ -557,7 +816,8 @@ public final class LLMService: @unchecked Sendable {
                 temperature: temperature,
                 maxTokens: maxTokens,
                 cacheOptions: cacheOptions,
-                allowReasoningFallback: allowReasoningFallback
+                allowReasoningFallback: allowReasoningFallback,
+                disableThinking: disableThinking
             )
         case .cloudHybrid:
             let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -576,7 +836,8 @@ public final class LLMService: @unchecked Sendable {
                     temperature: temperature,
                     maxTokens: maxTokens,
                     cacheOptions: cacheOptions,
-                    allowReasoningFallback: allowReasoningFallback
+                    allowReasoningFallback: allowReasoningFallback,
+                    disableThinking: disableThinking
                 )
             case .anthropic:
                 return try await callAnthropic(
@@ -597,7 +858,8 @@ public final class LLMService: @unchecked Sendable {
                     systemBlocks: systemBlocks,
                     turns: turns,
                     temperature: temperature,
-                    maxTokens: maxTokens
+                    maxTokens: maxTokens,
+                    disableThinking: disableThinking
                 )
             }
         }
@@ -613,41 +875,67 @@ public final class LLMService: @unchecked Sendable {
         temperature: Double,
         maxTokens: Int,
         cacheOptions: PromptCacheOptions = .none,
-        allowReasoningFallback: Bool = false
+        allowReasoningFallback: Bool = false,
+        disableThinking: Bool = false
     ) async throws -> LLMChatResponse {
         let trimmedBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let endpoint = trimmedBase.hasSuffix("/chat/completions") ? trimmedBase : "\(trimmedBase)/chat/completions"
         guard let url = URL(string: endpoint) else {
             throw LLMError.invalidURL(endpoint)
         }
+        let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isOpenRouter = !isLocal && Self.isOpenRouterEndpoint(trimmedBase)
+        let cacheKey = "\(trimmedBase.lowercased())|\(cleanModel.lowercased())"
+        let initialStrategy: ThinkingParamStrategy = disableThinking ? thinkingPreference(for: cacheKey) : .omit
 
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let apiKey, !apiKey.isEmpty {
-            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        func send(strategy: ThinkingParamStrategy) async throws -> LLMChatResponse {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            if let apiKey, !apiKey.isEmpty {
+                req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+            if isOpenRouter {
+                req.setValue("https://github.com/servertdot/memeet", forHTTPHeaderField: "HTTP-Referer")
+                req.setValue("MeMeet", forHTTPHeaderField: "X-Title")
+            }
+
+            let payload = Self.buildOpenAICompatiblePayload(
+                baseURL: trimmedBase,
+                model: model,
+                isLocal: isLocal,
+                systemBlocks: systemBlocks,
+                turns: turns,
+                temperature: temperature,
+                maxTokens: maxTokens,
+                cacheOptions: cacheOptions,
+                disableThinking: disableThinking,
+                thinkingStrategy: strategy
+            )
+            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+            let (data, response) = try await session.data(for: req)
+            try validateHTTP(response: response, data: data)
+
+            return try Self.parseOpenAICompatibleCompletion(data: data, allowReasoningFallback: allowReasoningFallback)
         }
-        if Self.isOpenRouterEndpoint(trimmedBase) {
-            req.setValue("https://github.com/servertdot/memeet", forHTTPHeaderField: "HTTP-Referer")
-            req.setValue("MeMeet", forHTTPHeaderField: "X-Title")
+
+        do {
+            return try await send(strategy: initialStrategy)
+        } catch LLMError.httpError(let code, _) where disableThinking && code == 400 && initialStrategy != .omit {
+            if isOpenRouter && initialStrategy == .disable {
+                recordThinkingFallback(.minimal, for: cacheKey)
+                do {
+                    return try await send(strategy: .minimal)
+                } catch LLMError.httpError(let code2, _) where code2 == 400 {
+                    recordThinkingFallback(.omit, for: cacheKey)
+                    return try await send(strategy: .omit)
+                }
+            } else {
+                recordThinkingFallback(.omit, for: cacheKey)
+                return try await send(strategy: .omit)
+            }
         }
-
-        let payload = Self.buildOpenAICompatiblePayload(
-            baseURL: trimmedBase,
-            model: model,
-            isLocal: isLocal,
-            systemBlocks: systemBlocks,
-            turns: turns,
-            temperature: temperature,
-            maxTokens: maxTokens,
-            cacheOptions: cacheOptions
-        )
-        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-
-        let (data, response) = try await session.data(for: req)
-        try validateHTTP(response: response, data: data)
-
-        return try Self.parseOpenAICompatibleCompletion(data: data, allowReasoningFallback: allowReasoningFallback)
     }
 
     public static func buildOpenAICompatiblePayload(
@@ -658,7 +946,9 @@ public final class LLMService: @unchecked Sendable {
         turns: [(role: String, content: String)],
         temperature: Double,
         maxTokens: Int,
-        cacheOptions: PromptCacheOptions = .none
+        cacheOptions: PromptCacheOptions = .none,
+        disableThinking: Bool = false,
+        thinkingStrategy: ThinkingParamStrategy = .disable
     ) -> [String: Any] {
         let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let isOpenRouter = !isLocal && isOpenRouterEndpoint(baseURL)
@@ -722,6 +1012,25 @@ public final class LLMService: @unchecked Sendable {
                 if cleanModel.lowercased().hasPrefix("openai/") {
                     payload["prompt_cache_key"] = safeKey
                 }
+            }
+        }
+
+        if disableThinking && thinkingStrategy != .omit {
+            let lowerModel = cleanModel.lowercased()
+            if isOpenRouter {
+                switch thinkingStrategy {
+                case .disable:
+                    payload["reasoning"] = ["enabled": false]
+                case .minimal:
+                    payload["reasoning"] = ["effort": "minimal"]
+                case .omit:
+                    break
+                }
+            } else if isLocal && baseURL.contains(":11434") {
+                payload["think"] = false
+            } else if isOpenAI &&
+                        (lowerModel.hasPrefix("o1") || lowerModel.hasPrefix("o3") || lowerModel.hasPrefix("o4") || lowerModel.hasPrefix("gpt-5")) {
+                payload["reasoning_effort"] = "minimal"
             }
         }
 
@@ -945,7 +1254,8 @@ public final class LLMService: @unchecked Sendable {
         systemBlocks: [SystemPromptBlock],
         turns: [(role: String, content: String)],
         temperature: Double,
-        maxTokens: Int
+        maxTokens: Int,
+        disableThinking: Bool = false
     ) async throws -> LLMChatResponse {
         let trimmedBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -954,30 +1264,44 @@ public final class LLMService: @unchecked Sendable {
             throw LLMError.invalidURL(endpoint)
         }
 
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        let cacheKey = "gemini|\(cleanModel.lowercased())"
+        let useThinkingZero = disableThinking && thinkingPreference(for: cacheKey) != .omit
 
-        let payload = Self.buildGeminiPayload(
-            systemBlocks: systemBlocks,
-            turns: turns,
-            temperature: temperature,
-            maxTokens: maxTokens
-        )
-        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        func send(disableThinkingFlag: Bool) async throws -> LLMChatResponse {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
 
-        let (data, response) = try await session.data(for: req)
-        try validateHTTP(response: response, data: data)
+            let payload = Self.buildGeminiPayload(
+                systemBlocks: systemBlocks,
+                turns: turns,
+                temperature: temperature,
+                maxTokens: maxTokens,
+                disableThinking: disableThinkingFlag
+            )
+            req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        return try Self.parseGeminiCompletion(data: data)
+            let (data, response) = try await session.data(for: req)
+            try validateHTTP(response: response, data: data)
+
+            return try Self.parseGeminiCompletion(data: data)
+        }
+
+        do {
+            return try await send(disableThinkingFlag: useThinkingZero)
+        } catch LLMError.httpError(let code, _) where useThinkingZero && code == 400 {
+            recordThinkingFallback(.omit, for: cacheKey)
+            return try await send(disableThinkingFlag: false)
+        }
     }
 
     public static func buildGeminiPayload(
         systemBlocks: [SystemPromptBlock],
         turns: [(role: String, content: String)],
         temperature: Double,
-        maxTokens: Int
+        maxTokens: Int,
+        disableThinking: Bool = false
     ) -> [String: Any] {
         let contents: [[String: Any]] = turns.map { t in
             [
@@ -986,12 +1310,17 @@ public final class LLMService: @unchecked Sendable {
             ]
         }
 
+        var genConfig: [String: Any] = [
+            "temperature": temperature,
+            "maxOutputTokens": maxTokens
+        ]
+        if disableThinking {
+            genConfig["thinkingConfig"] = ["thinkingBudget": 0]
+        }
+
         var payload: [String: Any] = [
             "contents": contents,
-            "generationConfig": [
-                "temperature": temperature,
-                "maxOutputTokens": maxTokens
-            ]
+            "generationConfig": genConfig
         ]
 
         let nonEmptySystem = systemBlocks.filter { !$0.text.isEmpty }
