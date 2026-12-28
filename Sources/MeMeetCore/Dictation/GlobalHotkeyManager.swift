@@ -15,17 +15,19 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     public var toggleBinding: HotkeyBinding? {
         didSet { reconfigure() }
     }
-    public var cancelWithEscapeEnabled: Bool = true {
-        didSet { updateEscapeHotKey() }
+    public var cancelBinding: HotkeyBinding? {
+        didSet { updateCancelHotKey() }
     }
     /// Set true while the user is recording a new shortcut in Settings so hotkeys don't trigger mid-bind.
-    public var isSuspended: Bool = false
+    public var isSuspended: Bool = false {
+        didSet { updateCancelHotKey() }
+    }
 
     /// Updated by AppState as dictation enters/leaves active states.
     public var isDictationActive: Bool = false {
         didSet {
             if isDictationActive != oldValue {
-                updateEscapeHotKey()
+                updateCancelHotKey()
             }
         }
     }
@@ -49,7 +51,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
 
     private var pttHotKeyRef: EventHotKeyRef?
     private var toggleHotKeyRef: EventHotKeyRef?
-    private var escHotKeyRef: EventHotKeyRef?
+    private var cancelHotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
 
     private var globalFlagsMonitor: Any?
@@ -78,17 +80,17 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         tearDown()
     }
 
-    public func configure(pushToTalk: HotkeyBinding?, toggle: HotkeyBinding?, cancelWithEscape: Bool = true) {
+    public func configure(pushToTalk: HotkeyBinding?, toggle: HotkeyBinding?, cancel: HotkeyBinding?) {
         self.pushToTalkBinding = pushToTalk
         self.toggleBinding = toggle
-        self.cancelWithEscapeEnabled = cancelWithEscape
+        self.cancelBinding = cancel
         reconfigure()
     }
 
     public func tearDown() {
         if let ref = pttHotKeyRef { UnregisterEventHotKey(ref); pttHotKeyRef = nil }
         if let ref = toggleHotKeyRef { UnregisterEventHotKey(ref); toggleHotKeyRef = nil }
-        if let ref = escHotKeyRef { UnregisterEventHotKey(ref); escHotKeyRef = nil }
+        if let ref = cancelHotKeyRef { UnregisterEventHotKey(ref); cancelHotKeyRef = nil }
         if let handler = eventHandlerRef { RemoveEventHandler(handler); eventHandlerRef = nil }
         if let m = globalFlagsMonitor { NSEvent.removeMonitor(m); globalFlagsMonitor = nil }
         if let m = localFlagsMonitor { NSEvent.removeMonitor(m); localFlagsMonitor = nil }
@@ -114,21 +116,21 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
             let id = EventHotKeyID(signature: Self.signature, id: Self.toggleHotKeyID)
             RegisterEventHotKey(UInt32(tog.keyCode), tog.carbonModifiers, id, GetApplicationEventTarget(), 0, &toggleHotKeyRef)
         }
-        updateEscapeHotKey()
+        updateCancelHotKey()
 
         // Always install modifier monitors so both modifier-only shortcuts AND Granola-style single-modifier
         // finish in Hands-Free mode work seamlessly.
         installModifierMonitors()
     }
 
-    private func updateEscapeHotKey() {
-        if let ref = escHotKeyRef {
+    private func updateCancelHotKey() {
+        if let ref = cancelHotKeyRef {
             UnregisterEventHotKey(ref)
-            escHotKeyRef = nil
+            cancelHotKeyRef = nil
         }
-        if isDictationActive && cancelWithEscapeEnabled && !isSuspended {
+        if isDictationActive, !isSuspended, let cancel = cancelBinding, !cancel.isModifierOnly {
             let id = EventHotKeyID(signature: Self.signature, id: Self.escHotKeyID)
-            RegisterEventHotKey(UInt32(kVK_Escape), 0, id, GetApplicationEventTarget(), 0, &escHotKeyRef)
+            RegisterEventHotKey(UInt32(cancel.keyCode), cancel.carbonModifiers, id, GetApplicationEventTarget(), 0, &cancelHotKeyRef)
         }
     }
 
@@ -225,6 +227,14 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     private func handleFlagsChanged(_ event: NSEvent) {
         let code = event.keyCode
         let isPressed = Self.isModifierKeyPressed(keyCode: code, flags: event.modifierFlags)
+
+        // Optional modifier-only cancel shortcut while dictating
+        if isDictationActive, let cancel = cancelBinding, cancel.isModifierOnly, cancel.keyCode == code, isPressed {
+            DispatchQueue.main.async { [weak self] in
+                self?.onCancel?()
+            }
+            return
+        }
 
         // 0. Granola-style quick single-modifier tap to finish Hands-Free dictation!
         //    e.g., started Hands-Free with ⌘+Space or ⌥+Space -> later tap ⌘ or ⌥ (or PTT modifier) once to finish.

@@ -40,6 +40,7 @@ public struct HotkeyBinding: Codable, Equatable, Hashable, Sendable {
 
     public static let defaultPushToTalk = HotkeyBinding(keyCode: 61, modifierFlagsRaw: 0, isModifierOnly: true) // Right ⌥
     public static let defaultToggle = HotkeyBinding(keyCode: 49, modifierFlagsRaw: 1 << 19, isModifierOnly: false) // ⌥ Space
+    public static let defaultCancel = HotkeyBinding(keyCode: 53, modifierFlagsRaw: 0, isModifierOnly: false) // Esc
 
     public var displayString: String {
         if isModifierOnly {

@@ -68,6 +68,25 @@ enum SnapshotRenderer {
             to: outDir.appendingPathComponent("memeet-hud.png")
         )
 
+        // 4. Learned replacement HUD pill preview (gray old -> green new)
+        state.dictationPhase = .idle
+        state.hudToast = .learned(
+            pairs: [AppState.LearnedPairDisplay(wrong: "хатки", right: "хоткеи")],
+            terms: ["хоткеи"]
+        )
+        let learnedHudView = ZStack {
+            Color(hex: 0x0E0F18)
+            FloatingHUDView(appState: state)
+        }
+        .preferredColorScheme(.dark)
+        .frame(width: 400, height: 110)
+        renderToPNG(
+            view: learnedHudView,
+            size: NSSize(width: 400, height: 110),
+            to: outDir.appendingPathComponent("memeet-learned-hud.png")
+        )
+        state.hudToast = nil
+
         return true
     }
 

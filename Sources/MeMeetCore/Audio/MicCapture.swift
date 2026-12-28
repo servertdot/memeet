@@ -25,7 +25,8 @@ public final class MicCapture: @unchecked Sendable {
     private let controlQueue = DispatchQueue(label: "com.memeet.mic.control", qos: .userInteractive)
     private var engine = AVAudioEngine()
     private var shouldBeRunning = false
-    private var barHistory: [Float] = Array(repeating: 0.08, count: 9)
+    private var barHistory: [Float] = Array(repeating: 0.04, count: 9)
+    private var prevBandEnergy: [Float] = Array(repeating: 0.0, count: 9)
 
     private var configObserver: NSObjectProtocol?
     private var defaultInputListener: AudioObjectPropertyListenerBlock?
@@ -130,7 +131,8 @@ public final class MicCapture: @unchecked Sendable {
         }
 
         inputNode.removeTap(onBus: 0)
-        let tapBufferSize: AVAudioFrameCount = 2048
+        // 1024 frames @ 48 kHz ~= 21ms (~47 FPS) for ultra-snappy, lively HUD waveform motion
+        let tapBufferSize: AVAudioFrameCount = 1024
 
         inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: inputFormat) { [weak self] buffer, _ in
             guard let self, buffer.frameLength > 0 else { return }
@@ -306,26 +308,30 @@ public final class MicCapture: @unchecked Sendable {
                 let meanMag = sqrtf(bandEnergy / Float(range.count)) / Float(n)
                 let bandDb = 20.0 * log10f(max(meanMag, 1e-6))
                 // Boost upper-frequency bands slightly since speech rolls off ~6 dB/octave
-                let tiltBoost: Float = abs(Float(i) - 4.0) * 3.2
-                let norm = max(0.0, min(1.0, (bandDb + 58.0 + tiltBoost) / 30.0))
-                let punchy = powf(norm, 0.72) * (0.25 + 0.75 * speechGate)
-                bandTargets[i] = max(0.04, min(1.0, punchy))
+                let tiltBoost: Float = abs(Float(i) - 4.0) * 3.8
+                let norm = max(0.0, min(1.0, (bandDb + 54.0 + tiltBoost) / 22.0))
+                // Add spectral-flux emphasis so rapid syllable changes make individual bars dance vividly
+                let flux = max(0.0, norm - prevBandEnergy[i]) * 0.75
+                prevBandEnergy[i] = prevBandEnergy[i] * 0.45 + norm * 0.55
+                let combined = min(1.0, powf(norm, 0.65) + flux)
+                let punchy = combined * (0.15 + 0.85 * speechGate)
+                bandTargets[i] = max(0.03, min(1.0, punchy))
             }
         } else {
             for i in 0..<barCount {
-                bandTargets[i] = max(0.04, speechGate)
+                bandTargets[i] = max(0.03, speechGate)
             }
         }
 
-        // Fast attack (0.82) for crisp syllable punch, smooth release (0.45) for organic bounce
-        var nextBars = [Float](repeating: 0.04, count: barCount)
+        // Ultra-snappy attack (0.90) for instant syllable bounce, crisp release (0.58)
+        var nextBars = [Float](repeating: 0.03, count: barCount)
         for i in 0..<barCount {
             let prev = barHistory[i]
             let target = bandTargets[i]
             if target > prev {
-                nextBars[i] = prev * 0.18 + target * 0.82
+                nextBars[i] = prev * 0.10 + target * 0.90
             } else {
-                nextBars[i] = prev * 0.52 + target * 0.48
+                nextBars[i] = prev * 0.42 + target * 0.58
             }
         }
         barHistory = nextBars

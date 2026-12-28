@@ -384,307 +384,481 @@ struct PeopleView: View {
     }
 }
 
-// MARK: - Settings View
+// MARK: - Settings View (Structured 2-Column Tabbed Menu)
 
 struct SettingsView: View {
+    enum SettingsTab: String, CaseIterable, Identifiable {
+        case general = "general"
+        case hotkeys = "hotkeys"
+        case ai = "ai"
+        case permissions = "permissions"
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .general: return "Общие"
+            case .hotkeys: return "Горячие клавиши"
+            case .ai: return "AI и модели"
+            case .permissions: return "Права macOS"
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .general: return "slider.horizontal.3"
+            case .hotkeys: return "command"
+            case .ai: return "sparkles"
+            case .permissions: return "lock.shield"
+            }
+        }
+    }
+
     @ObservedObject var appState: AppState
+    @State private var selectedTab: SettingsTab = .general
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+        HStack(spacing: 0) {
+            // Left Settings category menu
+            VStack(alignment: .leading, spacing: 4) {
                 Text("Settings")
-                    .font(.system(size: 20, weight: .bold))
+                    .font(.system(size: 16, weight: .bold))
                     .foregroundStyle(MeMeetTheme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 18)
+                    .padding(.bottom, 10)
 
-                settingsSection("Горячие клавиши") {
-                    settingsRow(
-                        "Удержание (Push-to-Talk)",
-                        subtitle: "Зажмите клавишу и говорите — отпустите, чтобы вставить текст"
-                    ) {
-                        HotkeyRecorderButton(
-                            binding: $appState.pushToTalkHotkey,
-                            placeholder: "Назначить…"
-                        ) { recording in
-                            appState.isRecordingShortcut = recording
-                        }
-                    }
-
-                    Divider().overlay(MeMeetTheme.border)
-
-                    settingsRow(
-                        "Свободные руки (Toggle)",
-                        subtitle: "Нажмите один раз — завершить можно повторно, одиночным тапом модификатора или ✓"
-                    ) {
-                        HotkeyRecorderButton(
-                            binding: $appState.toggleHotkey,
-                            placeholder: "Назначить…"
-                        ) { recording in
-                            appState.isRecordingShortcut = recording
-                        }
-                    }
-
-                    Divider().overlay(MeMeetTheme.border)
-
-                    settingsRow(
-                        "Отмена диктовки по Esc",
-                        subtitle: "Нажатие Esc во время речи отменяет диктовку без вставки текста"
-                    ) {
-                        Toggle("", isOn: $appState.cancelDictationWithEscape)
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .fixedSize()
-                    }
-                }
-
-                settingsSection("Диктовка и язык") {
-                    settingsRow(
-                        "Язык распознавания",
-                        subtitle: "По умолчанию Авто (tinylid сам определяет RU / EN)"
-                    ) {
-                        Picker("", selection: $appState.languageMode) {
-                            ForEach(LanguageMode.allCases) { mode in
-                                Text(mode.displayName).tag(mode)
-                            }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
-                    }
-
-                    Divider().overlay(MeMeetTheme.border)
-
-                    settingsRow("Показывать живой текст над HUD") {
-                        Toggle("", isOn: $appState.showLiveCaptionAboveHUD)
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .fixedSize()
-                    }
-
-                    Divider().overlay(MeMeetTheme.border)
-
-                    settingsRow(
-                        "Громкость системы при диктовке",
-                        subtitle: "Приглушает звук на время речи и возвращает обратно (100% — без приглушения)"
-                    ) {
-                        HStack(spacing: 10) {
-                            Slider(value: $appState.dictationDuckVolumePercent, in: 0...100, step: 1)
-                                .frame(width: 140)
-                                .controlSize(.small)
-                            Text(duckVolumeLabel)
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(appState.dictationDuckVolumePercent >= 100 ? MeMeetTheme.textMuted : MeMeetTheme.textPrimary)
-                                .frame(width: 42, alignment: .trailing)
-                        }
-                        .fixedSize()
-                    }
-                }
-
-                settingsSection("Самообучение и контекст") {
-                    settingsRow("Smart Context (чтение активного окна для tinyasr)") {
-                        Toggle("", isOn: $appState.smartContextEnabled)
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .fixedSize()
-                    }
-
-                    Divider().overlay(MeMeetTheme.border)
-
-                    settingsRow("Auto-Learn (запоминать правки после вставки)") {
-                        Toggle("", isOn: $appState.autoLearnEnabled)
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .fixedSize()
-                    }
-
-                    Divider().overlay(MeMeetTheme.border)
-
-                    settingsRow("Автоматически вставлять текст в активное окно") {
-                        Toggle("", isOn: $appState.autoPasteEnabled)
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .fixedSize()
-                    }
-                }
-
-                settingsSection("AI и постобработка (Offline & Hybrid)") {
-                    settingsRow(
-                        "Полировка диктовки",
-                        subtitle: "Чистка Ru+En терминов и слов-паразитов с учётом ваших правок"
-                    ) {
-                        Picker("", selection: $appState.llmConfig.dictationMode) {
-                            ForEach(LLMProcessingMode.allCases) { mode in
-                                Text(mode.displayName).tag(mode)
-                            }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
-                    }
-
-                    Divider().overlay(MeMeetTheme.border)
-
-                    settingsRow(
-                        "Конспекты созвонов (Summary)",
-                        subtitle: "Резюме, решения и Action Items после созвона"
-                    ) {
-                        Picker("", selection: $appState.llmConfig.meetingSummaryMode) {
-                            ForEach(LLMProcessingMode.allCases) { mode in
-                                Text(mode.displayName).tag(mode)
-                            }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
-                    }
-
-                    if appState.llmConfig.dictationMode == .offlineLocal || appState.llmConfig.meetingSummaryMode == .offlineLocal {
-                        Divider().overlay(MeMeetTheme.border)
-
-                        settingsRow(
-                            "Offline сервер (Ollama / LM Studio / MLX)",
-                            subtitle: "Локальный OpenAI-совместимый API без отправки данных в сеть"
-                        ) {
-                            HStack(spacing: 6) {
-                                presetChip("Ollama") {
-                                    appState.llmConfig.localBaseURL = "http://127.0.0.1:11434/v1"
-                                    appState.llmConfig.localModel = "qwen2.5:7b"
-                                }
-                                presetChip("LM Studio") {
-                                    appState.llmConfig.localBaseURL = "http://127.0.0.1:1234/v1"
-                                }
-                                presetChip("MLX") {
-                                    appState.llmConfig.localBaseURL = "http://127.0.0.1:8080/v1"
-                                }
-                            }
-                        }
-
-                        HStack(spacing: 10) {
-                            TextField("http://127.0.0.1:11434/v1", text: $appState.llmConfig.localBaseURL)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 12, design: .monospaced))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
-
-                            TextField("qwen2.5:7b", text: $appState.llmConfig.localModel)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 12, design: .monospaced))
-                                .frame(width: 170)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
-
-                            Button("Тест") {
-                                appState.testLLMConnection(mode: .offlineLocal)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(appState.isTestingLLMConnection)
-                        }
-                        .padding(.bottom, 10)
-                    }
-
-                    if appState.llmConfig.dictationMode == .cloudHybrid || appState.llmConfig.meetingSummaryMode == .cloudHybrid {
-                        Divider().overlay(MeMeetTheme.border)
-
-                        settingsRow("Cloud провайдер") {
-                            Picker("", selection: Binding(
-                                get: { appState.llmConfig.cloudProvider },
-                                set: { newProvider in
-                                    appState.llmConfig.cloudProvider = newProvider
-                                    appState.llmConfig.cloudBaseURL = newProvider.defaultBaseURL
-                                    appState.llmConfig.cloudModel = newProvider.defaultModel
-                                }
-                            )) {
-                                ForEach(CloudLLMProvider.allCases) { p in
-                                    Text(p.displayName).tag(p)
-                                }
-                            }
-                            .labelsHidden()
-                            .fixedSize()
-                        }
-
-                        VStack(spacing: 8) {
-                            HStack(spacing: 10) {
-                                TextField("Base URL", text: $appState.llmConfig.cloudBaseURL)
-                                    .textFieldStyle(.plain)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
-
-                                TextField("Model", text: $appState.llmConfig.cloudModel)
-                                    .textFieldStyle(.plain)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .frame(width: 190)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
-                            }
-
-                            HStack(spacing: 10) {
-                                SecureField("API Key (хранится в macOS Keychain)", text: $appState.cloudAPIKey)
-                                    .textFieldStyle(.plain)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
-
-                                Button("Тест") {
-                                    appState.testLLMConnection(mode: .cloudHybrid)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(appState.isTestingLLMConnection)
-                            }
-                        }
-                        .padding(.bottom, 10)
-                    }
-
-                    if let status = appState.llmConnectionStatus {
-                        Divider().overlay(MeMeetTheme.border)
-                        HStack {
-                            Text(status)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(status.hasPrefix("Успешно") ? MeMeetTheme.recordGreen : MeMeetTheme.warningAmber)
+                ForEach(SettingsTab.allCases) { tab in
+                    let active = selectedTab == tab
+                    Button {
+                        selectedTab = tab
+                    } label: {
+                        HStack(spacing: 9) {
+                            Image(systemName: tab.icon)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(active ? .white : MeMeetTheme.textSecondary)
+                                .frame(width: 16)
+                            Text(tab.title)
+                                .font(.system(size: 12.5, weight: active ? .semibold : .regular))
+                                .foregroundStyle(active ? .white : MeMeetTheme.textPrimary.opacity(0.85))
                             Spacer()
                         }
-                        .padding(.vertical, 8)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(active ? MeMeetTheme.selectedRowBg : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .frame(width: 196)
+            .background(MeMeetTheme.listBg)
+
+            Rectangle()
+                .fill(MeMeetTheme.border)
+                .frame(width: 1)
+
+            // Right Settings content pane
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    Text(selectedTab.title)
+                        .font(.system(size: 19, weight: .bold))
+                        .foregroundStyle(MeMeetTheme.textPrimary)
+
+                    switch selectedTab {
+                    case .general:
+                        generalTab
+                    case .hotkeys:
+                        hotkeysTab
+                    case .ai:
+                        aiTab
+                    case .permissions:
+                        permissionsTab
+                    }
+                }
+                .padding(24)
+                .frame(maxWidth: 680, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
+
+    // MARK: - General Tab
+
+    @ViewBuilder
+    private var generalTab: some View {
+        settingsSection("Диктовка и звук") {
+            settingsRow(
+                "Язык распознавания",
+                subtitle: "По умолчанию Авто (tinylid сам определяет RU / EN)"
+            ) {
+                Picker("", selection: $appState.languageMode) {
+                    ForEach(LanguageMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                "Громкость системы при диктовке",
+                subtitle: "Приглушает звук на время речи и возвращает обратно (100% — без приглушения)"
+            ) {
+                HStack(spacing: 10) {
+                    Slider(value: $appState.dictationDuckVolumePercent, in: 0...100, step: 1)
+                        .frame(width: 136)
+                        .controlSize(.small)
+                    Text(duckVolumeLabel)
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(appState.dictationDuckVolumePercent >= 100 ? MeMeetTheme.textMuted : MeMeetTheme.textPrimary)
+                        .frame(width: 40, alignment: .trailing)
+                }
+                .fixedSize()
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow("Показывать живой текст над HUD") {
+                Toggle("", isOn: $appState.showLiveCaptionAboveHUD)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .fixedSize()
+            }
+        }
+
+        settingsSection("Самообучение и вставка") {
+            settingsRow("Smart Context (чтение активного окна для tinyasr)") {
+                Toggle("", isOn: $appState.smartContextEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .fixedSize()
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow("Auto-Learn (запоминать правки после вставки)") {
+                Toggle("", isOn: $appState.autoLearnEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .fixedSize()
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow("Автоматически вставлять текст в активное поле") {
+                Toggle("", isOn: $appState.autoPasteEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .fixedSize()
+            }
+        }
+    }
+
+    // MARK: - Hotkeys Tab
+
+    @ViewBuilder
+    private var hotkeysTab: some View {
+        settingsSection("Режимы диктовки") {
+            settingsRow(
+                "Удержание (Push-to-Talk)",
+                subtitle: "Зажмите клавишу и говорите — отпустите, чтобы вставить текст"
+            ) {
+                HotkeyRecorderButton(
+                    binding: $appState.pushToTalkHotkey,
+                    placeholder: "Назначить…"
+                ) { recording in
+                    appState.isRecordingShortcut = recording
+                }
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                "Свободные руки (Toggle)",
+                subtitle: "Нажмите один раз — завершить можно повторно, одиночным тапом модификатора или ✓"
+            ) {
+                HotkeyRecorderButton(
+                    binding: $appState.toggleHotkey,
+                    placeholder: "Назначить…"
+                ) { recording in
+                    appState.isRecordingShortcut = recording
+                }
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                "Отмена диктовки (опционально)",
+                subtitle: "Отменяет запись без вставки текста. Очистите ×, чтобы отключить"
+            ) {
+                HotkeyRecorderButton(
+                    binding: $appState.cancelHotkey,
+                    placeholder: "Не назначен",
+                    allowEscapeAsBinding: true
+                ) { recording in
+                    appState.isRecordingShortcut = recording
+                }
+            }
+        }
+
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "info.circle")
+                .font(.system(size: 13))
+                .foregroundStyle(MeMeetTheme.accentBlue)
+                .padding(.top, 1)
+            Text("Подсказка: в режиме Push-to-Talk нажмите Space (или вашу Toggle-комбинацию), чтобы зафиксировать запись в «Свободные руки» и убрать пальцы с клавиатуры.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(MeMeetTheme.textSecondary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(MeMeetTheme.infoBg.opacity(0.75))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(MeMeetTheme.accentBlue.opacity(0.25)))
+        )
+    }
+
+    // MARK: - AI & Models Tab
+
+    @ViewBuilder
+    private var aiTab: some View {
+        settingsSection("Постобработка (Offline & Hybrid)") {
+            settingsRow(
+                "Полировка диктовки",
+                subtitle: "Опциональный LLM-проход для чистки слов-паразитов и новых Ru+En терминов"
+            ) {
+                Picker("", selection: $appState.llmConfig.dictationMode) {
+                    ForEach(LLMProcessingMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                "Конспекты созвонов (Summary)",
+                subtitle: "Резюме, ключевые решения и Action Items после созвона"
+            ) {
+                Picker("", selection: $appState.llmConfig.meetingSummaryMode) {
+                    ForEach(LLMProcessingMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+
+            if appState.llmConfig.dictationMode == .offlineLocal || appState.llmConfig.meetingSummaryMode == .offlineLocal {
+                Divider().overlay(MeMeetTheme.border)
+
+                settingsRow(
+                    "Offline сервер (Ollama / LM Studio / MLX)",
+                    subtitle: "Локальный OpenAI-совместимый API без отправки данных в сеть"
+                ) {
+                    HStack(spacing: 6) {
+                        presetChip("Ollama") {
+                            appState.llmConfig.localBaseURL = "http://127.0.0.1:11434/v1"
+                            appState.llmConfig.localModel = "qwen2.5:7b"
+                        }
+                        presetChip("LM Studio") {
+                            appState.llmConfig.localBaseURL = "http://127.0.0.1:1234/v1"
+                        }
+                        presetChip("MLX") {
+                            appState.llmConfig.localBaseURL = "http://127.0.0.1:8080/v1"
+                        }
                     }
                 }
 
-                settingsSection("Права macOS") {
-                    settingsRow("Микрофон") {
-                        HStack(spacing: 10) {
-                            statusPill(granted: appState.hasMicPermission)
-                            if !appState.hasMicPermission {
-                                Button("Разрешить") { appState.requestMicPermission() }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
-                            }
+                HStack(spacing: 10) {
+                    TextField("http://127.0.0.1:11434/v1", text: $appState.llmConfig.localBaseURL)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12, design: .monospaced))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
+
+                    TextField("qwen2.5:7b", text: $appState.llmConfig.localModel)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(width: 170)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
+
+                    Button("Тест") {
+                        appState.testLLMConnection(mode: .offlineLocal)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(appState.isTestingLLMConnection)
+                }
+                .padding(.bottom, 10)
+            }
+
+            if appState.llmConfig.dictationMode == .cloudHybrid || appState.llmConfig.meetingSummaryMode == .cloudHybrid {
+                Divider().overlay(MeMeetTheme.border)
+
+                settingsRow("Cloud провайдер") {
+                    Picker("", selection: Binding(
+                        get: { appState.llmConfig.cloudProvider },
+                        set: { newProvider in
+                            appState.llmConfig.cloudProvider = newProvider
+                            appState.llmConfig.cloudBaseURL = newProvider.defaultBaseURL
+                            appState.llmConfig.cloudModel = newProvider.defaultModel
+                        }
+                    )) {
+                        ForEach(CloudLLMProvider.allCases) { p in
+                            Text(p.displayName).tag(p)
                         }
                     }
+                    .labelsHidden()
+                    .fixedSize()
+                }
 
-                    Divider().overlay(MeMeetTheme.border)
+                VStack(spacing: 8) {
+                    HStack(spacing: 10) {
+                        TextField("Base URL", text: $appState.llmConfig.cloudBaseURL)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, design: .monospaced))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
 
-                    settingsRow("Accessibility (автовставка, Smart Context, правки)") {
-                        HStack(spacing: 10) {
-                            statusPill(granted: appState.hasAccessibilityPermission)
-                            if !appState.hasAccessibilityPermission {
-                                Button("Открыть настройки") { appState.requestAccessibilityPermission() }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
-                            }
+                        TextField("Model", text: $appState.llmConfig.cloudModel)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(width: 190)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
+                    }
+
+                    HStack(spacing: 10) {
+                        SecureField("API Key (хранится в macOS Keychain)", text: $appState.cloudAPIKey)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, design: .monospaced))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
+
+                        Button("Тест") {
+                            appState.testLLMConnection(mode: .cloudHybrid)
                         }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(appState.isTestingLLMConnection)
+                    }
+                }
+                .padding(.bottom, 10)
+            }
+
+            if let status = appState.llmConnectionStatus {
+                Divider().overlay(MeMeetTheme.border)
+                HStack {
+                    Text(status)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(status.hasPrefix("Успешно") ? MeMeetTheme.recordGreen : MeMeetTheme.warningAmber)
+                    Spacer()
+                }
+                .padding(.vertical, 8)
+            }
+        }
+
+        settingsSection("Локальные модели на устройстве") {
+            settingsRow("Распознавание речи (tinyasr INT4)") {
+                statusPill(
+                    granted: appState.isEngineReady,
+                    okText: engineModelBadge,
+                    missingText: "Не загружена"
+                )
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow("Диаризация спикеров (CoreML WeSpeaker ANE)") {
+                statusPill(
+                    granted: appState.isDiarizationReady,
+                    okText: "Активна",
+                    missingText: "Не найдена"
+                )
+            }
+        }
+    }
+
+    // MARK: - Permissions Tab
+
+    @ViewBuilder
+    private var permissionsTab: some View {
+        settingsSection("Доступ macOS") {
+            settingsRow(
+                "Микрофон",
+                subtitle: "Голосовая диктовка и канал «Я» на созвонах"
+            ) {
+                HStack(spacing: 10) {
+                    statusPill(granted: appState.hasMicPermission)
+                    if !appState.hasMicPermission {
+                        Button("Разрешить") { appState.requestMicPermission() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
                     }
                 }
             }
-            .padding(24)
-            .frame(maxWidth: 740, alignment: .leading)
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                "Accessibility",
+                subtitle: "Автовставка текста, Smart Context и захват ваших правок"
+            ) {
+                HStack(spacing: 10) {
+                    statusPill(granted: appState.hasAccessibilityPermission)
+                    if !appState.hasAccessibilityPermission {
+                        Button("Открыть настройки") { appState.requestAccessibilityPermission() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    }
+                }
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                "System Audio Recording",
+                subtitle: "Захват голоса собеседников на созвонах через Core Audio Process Tap"
+            ) {
+                Button("Открыть настройки") {
+                    appState.openSystemSettings(pane: "Privacy_AudioCapture")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
         }
+    }
+
+    private var engineModelBadge: String {
+        if case .ready(let model, let threads, _) = appState.engineStatus {
+            return "\(model.replacingOccurrences(of: ".tzf", with: "")) · \(threads)P"
+        }
+        return "Готова"
     }
 
     private func settingsSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title)
-                .font(.system(size: 12.5, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(MeMeetTheme.textSecondary)
             VStack(spacing: 0) {
                 content()
@@ -740,8 +914,8 @@ struct SettingsView: View {
             )
     }
 
-    private func statusPill(granted: Bool) -> some View {
-        Text(granted ? "Разрешено" : "Не выдано")
+    private func statusPill(granted: Bool, okText: String = "Разрешено", missingText: String = "Не выдано") -> some View {
+        Text(granted ? okText : missingText)
             .font(.system(size: 11.5, weight: .semibold))
             .foregroundStyle(granted ? MeMeetTheme.recordGreen : MeMeetTheme.warningAmber)
             .padding(.horizontal, 9)

@@ -33,6 +33,7 @@ struct WindowTitlebarConfigurator: NSViewRepresentable {
 struct HotkeyRecorderButton: View {
     @Binding var binding: HotkeyBinding?
     var placeholder: String = "Назначить…"
+    var allowEscapeAsBinding: Bool = false
     var onRecordingStateChange: ((Bool) -> Void)?
 
     @State private var isRecording = false
@@ -109,8 +110,12 @@ struct HotkeyRecorderButton: View {
             let code = event.keyCode
             let mods = GlobalHotkeyManager.relevantModifierMask(from: event.modifierFlags)
 
-            // Plain Escape cancels recording
+            // Plain Escape either binds Esc (when allowEscapeAsBinding) or cancels recording
             if code == 53 && mods == 0 {
+                if allowEscapeAsBinding {
+                    modifierSawOtherKey = true
+                    binding = HotkeyBinding(keyCode: 53, modifierFlagsRaw: 0, isModifierOnly: false)
+                }
                 stopRecording()
                 return nil
             }

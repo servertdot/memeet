@@ -70,24 +70,12 @@ struct FloatingHUDView: View {
         VStack(spacing: 6) {
             Spacer(minLength: 0)
 
-            // Compact toast pill in the exact same spot (e.g. "Скопировано в буфер" when no input is focused)
-            if let toast = appState.hudToastMessage, appState.dictationPhase == .idle {
-                HStack(spacing: 6) {
-                    Image(systemName: "doc.on.clipboard.fill")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(MeMeetTheme.waveformGreen)
-                    Text(toast)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(MeMeetTheme.textPrimary)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 6)
-                .background(Capsule().fill(Color(hex: 0x1E1F1E, opacity: 0.96)))
-                .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
-                .compositingGroup()
-                .shadow(color: .black.opacity(0.45), radius: 12, y: 4)
-                .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            // Compact toast pill in the exact same HUD spot:
+            // - Learned edit diff: ✨ старое слово (gray) → новое слово (green)
+            // - Clipboard fallback: 📋 Текст скопирован в буфер
+            if let toast = appState.hudToast, appState.dictationPhase == .idle {
+                toastPillView(toast)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
 
             // Compact live streaming caption above the pill when speaking
@@ -106,7 +94,70 @@ struct FloatingHUDView: View {
         .frame(width: 380, height: 104, alignment: .bottom)
         .animation(.spring(response: 0.22, dampingFraction: 0.86), value: appState.dictationPhase)
         .animation(.easeOut(duration: 0.14), value: appState.liveDisplayText)
-        .animation(.easeOut(duration: 0.16), value: appState.hudToastMessage)
+        .animation(.easeOut(duration: 0.16), value: appState.hudToast)
+    }
+
+    @ViewBuilder
+    private func toastPillView(_ content: AppState.HUDToastContent) -> some View {
+        switch content {
+        case .message(let icon, let text):
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(MeMeetTheme.waveformGreen)
+                Text(text)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(MeMeetTheme.textPrimary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(Capsule().fill(Color(hex: 0x1E1F1E, opacity: 0.96)))
+            .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
+            .compositingGroup()
+            .shadow(color: .black.opacity(0.45), radius: 12, y: 4)
+
+        case .learned(let pairs, let terms):
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(MeMeetTheme.waveformGreen)
+
+                if !pairs.isEmpty {
+                    ForEach(Array(pairs.enumerated()), id: \.element.id) { idx, pair in
+                        if idx > 0 {
+                            Text("·")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color.white.opacity(0.3))
+                        }
+                        HStack(spacing: 5) {
+                            Text(pair.wrong)
+                                .font(.system(size: 11.5, weight: .regular))
+                                .foregroundStyle(Color.white.opacity(0.48))
+                                .lineLimit(1)
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(Color.white.opacity(0.36))
+                            Text(pair.right)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(MeMeetTheme.waveformGreen)
+                                .lineLimit(1)
+                        }
+                    }
+                } else {
+                    Text(terms.joined(separator: ", "))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.waveformGreen)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Capsule().fill(Color(hex: 0x1E1F1E, opacity: 0.96)))
+            .overlay(Capsule().stroke(MeMeetTheme.waveformGreen.opacity(0.28), lineWidth: 1))
+            .compositingGroup()
+            .shadow(color: .black.opacity(0.5), radius: 14, y: 5)
+        }
     }
 
     private var liveCaptionView: some View {
@@ -139,20 +190,20 @@ struct FloatingHUDView: View {
         let showControls = appState.activeDictationTrigger == .handsFree
 
         return HStack(spacing: 0) {
-            // 9 dynamic FFT-driven lime-green vertical waveform bars
+            // 9 dynamic FFT-driven lime-green vertical waveform bars (~47 FPS + spectral flux)
             HStack(spacing: 3) {
                 ForEach(0..<appState.waveformBars.count, id: \.self) { idx in
                     let level = CGFloat(appState.waveformBars[idx])
                     let barHeight: CGFloat = appState.dictationPhase == .finalizing
                         ? 4
-                        : max(2.5, min(16, 2.5 + level * 13.5))
+                        : max(2.5, min(18, 2.5 + level * 15.5))
                     Capsule()
                         .fill(MeMeetTheme.waveformGreen)
                         .frame(width: 2, height: barHeight)
-                        .animation(.easeOut(duration: 0.065), value: appState.waveformBars[idx])
+                        .animation(.easeOut(duration: 0.045), value: appState.waveformBars[idx])
                 }
             }
-            .frame(height: 16)
+            .frame(height: 18)
             .padding(.leading, 11)
             .padding(.trailing, showControls ? 10 : 11)
 

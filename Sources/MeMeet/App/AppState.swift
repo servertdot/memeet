@@ -276,6 +276,17 @@ final class AppState: ObservableObject {
     @Published var searchQuery: String = ""
     @Published var isSidebarVisible: Bool = true
 
+    struct LearnedPairDisplay: Equatable, Identifiable {
+        let id = UUID()
+        let wrong: String
+        let right: String
+    }
+
+    enum HUDToastContent: Equatable {
+        case message(icon: String, text: String)
+        case learned(pairs: [LearnedPairDisplay], terms: [String])
+    }
+
     // Engine & live dictation state
     @Published var engineStatus: EngineStatus = .loading
     @Published var dictationPhase: DictationPhase = .idle {
@@ -289,10 +300,10 @@ final class AppState: ObservableObject {
             hotkeyManager.isHandsFreeActive = (dictationPhase == .recording && activeDictationTrigger == .handsFree)
         }
     }
-    @Published var waveformBars: [Float] = Array(repeating: 0.14, count: 9)
+    @Published var waveformBars: [Float] = Array(repeating: 0.04, count: 9)
     @Published var liveCommittedText: String = ""
     @Published var livePartialText: String = ""
-    @Published var hudToastMessage: String?
+    @Published var hudToast: HUDToastContent?
 
     // Data from SQLite
     @Published var dictations: [DictationRecord] = []
@@ -358,6 +369,12 @@ final class AppState: ObservableObject {
             hotkeyManager.toggleBinding = toggleHotkey
         }
     }
+    @Published var cancelHotkey: HotkeyBinding? {
+        didSet {
+            Self.saveHotkey(cancelHotkey, key: "memeet.hotkey.cancel")
+            hotkeyManager.cancelBinding = cancelHotkey
+        }
+    }
     @Published var isRecordingShortcut: Bool = false {
         didSet { hotkeyManager.isSuspended = isRecordingShortcut }
     }
@@ -375,12 +392,6 @@ final class AppState: ObservableObject {
     }
     @Published var dictationDuckVolumePercent: Double {
         didSet { UserDefaults.standard.set(dictationDuckVolumePercent, forKey: "memeet.duckVolumePercent") }
-    }
-    @Published var cancelDictationWithEscape: Bool {
-        didSet {
-            UserDefaults.standard.set(cancelDictationWithEscape, forKey: "memeet.cancelWithEscape")
-            hotkeyManager.cancelWithEscapeEnabled = cancelDictationWithEscape
-        }
     }
 
     private let asrWorker = ASRSessionWorker()
@@ -408,12 +419,12 @@ final class AppState: ObservableObject {
         self.languageMode = LanguageMode(rawValue: ud.string(forKey: "memeet.languageMode") ?? "") ?? .auto
         self.pushToTalkHotkey = Self.loadHotkey(key: "memeet.hotkey.pushToTalk", fallback: .defaultPushToTalk)
         self.toggleHotkey = Self.loadHotkey(key: "memeet.hotkey.toggle", fallback: .defaultToggle)
+        self.cancelHotkey = Self.loadHotkey(key: "memeet.hotkey.cancel", fallback: .defaultCancel)
         self.smartContextEnabled = ud.object(forKey: "memeet.smartContext") as? Bool ?? true
         self.autoLearnEnabled = ud.object(forKey: "memeet.autoLearn") as? Bool ?? true
         self.autoPasteEnabled = ud.object(forKey: "memeet.autoPaste") as? Bool ?? true
         self.showLiveCaptionAboveHUD = ud.object(forKey: "memeet.showLiveCaption") as? Bool ?? true
         self.dictationDuckVolumePercent = ud.object(forKey: "memeet.duckVolumePercent") as? Double ?? 5.0
-        self.cancelDictationWithEscape = ud.object(forKey: "memeet.cancelWithEscape") as? Bool ?? true
 
         let loadedLLM: LLMConfiguration
         if let data = ud.data(forKey: "memeet.llmConfig"),
@@ -682,7 +693,7 @@ final class AppState: ObservableObject {
         hotkeyManager.configure(
             pushToTalk: pushToTalkHotkey,
             toggle: toggleHotkey,
-            cancelWithEscape: cancelDictationWithEscape
+            cancel: cancelHotkey
         )
 
         micCapture.onWaveformBars = { [weak self] bars in
@@ -1231,7 +1242,7 @@ final class AppState: ObservableObject {
         ), !learned.isEmpty {
             let summary = formatLearningSummary(learned)
             lastLearningBanner = summary
-            showHUDToast("Выучено из созвона: \(summary)")
+            showHUDLearned(learned)
         }
         reloadData()
     }
@@ -1504,7 +1515,7 @@ final class AppState: ObservableObject {
         ), !learned.isEmpty {
             let summary = formatLearningSummary(learned)
             lastLearningBanner = summary
-            showHUDToast("Выучено: \(summary)")
+            showHUDLearned(learned)
         }
         reloadData()
     }
@@ -1555,19 +1566,29 @@ final class AppState: ObservableObject {
         reloadData()
     }
 
-    func showHUDToast(_ message: String) {
+    func showHUDToast(_ message: String, icon: String = "doc.on.clipboard.fill") {
+        presentHUDToast(.message(icon: icon, text: message), duration: 2.5)
+    }
+
+    func showHUDLearned(_ result: LearningResult) {
+        let pairs = result.learnedPairs.prefix(2).map { LearnedPairDisplay(wrong: $0.wrong, right: $0.right) }
+        let terms = Array(result.learnedTerms.prefix(2))
+        presentHUDToast(.learned(pairs: pairs, terms: terms), duration: 3.4)
+    }
+
+    private func presentHUDToast(_ content: HUDToastContent, duration: TimeInterval) {
         toastDismissWorkItem?.cancel()
-        hudToastMessage = message
+        hudToast = content
         hudController.showToastTemporarily()
 
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.hudToastMessage = nil
+            self.hudToast = nil
             if self.dictationPhase == .idle {
                 self.hudController.hide()
             }
         }
         toastDismissWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: item)
     }
 }
