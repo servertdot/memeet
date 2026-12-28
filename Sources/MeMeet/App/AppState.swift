@@ -265,6 +265,11 @@ final class AppState: ObservableObject {
         case finalizing
     }
 
+    enum DictationTrigger: Equatable {
+        case pushToTalk
+        case handsFree
+    }
+
     // Navigation & selection
     @Published var selectedSection: SidebarSection = .meetings
     @Published var selectedDictationId: Int64?
@@ -274,6 +279,7 @@ final class AppState: ObservableObject {
     // Engine & live dictation state
     @Published var engineStatus: EngineStatus = .loading
     @Published var dictationPhase: DictationPhase = .idle
+    @Published var activeDictationTrigger: DictationTrigger = .handsFree
     @Published var waveformBars: [Float] = Array(repeating: 0.14, count: 9)
     @Published var liveCommittedText: String = ""
     @Published var livePartialText: String = ""
@@ -630,7 +636,7 @@ final class AppState: ObservableObject {
             Task { @MainActor in self?.toggleDictation() }
         }
         hotkeyManager.onPushToTalkStart = { [weak self] in
-            Task { @MainActor in self?.startDictation() }
+            Task { @MainActor in self?.startDictation(trigger: .pushToTalk) }
         }
         hotkeyManager.onPushToTalkStop = { [weak self] in
             Task { @MainActor in self?.finishDictation() }
@@ -757,7 +763,7 @@ final class AppState: ObservableObject {
     func toggleDictation() {
         switch dictationPhase {
         case .idle:
-            startDictation()
+            startDictation(trigger: .handsFree)
         case .recording:
             finishDictation()
         case .finalizing:
@@ -765,7 +771,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    func startDictation() {
+    func startDictation(trigger: DictationTrigger = .handsFree) {
         guard dictationPhase == .idle else { return }
         if isMeetingRecording {
             showHUDToast("Сначала остановите запись созвона")
@@ -776,6 +782,7 @@ final class AppState: ObservableObject {
             return
         }
 
+        activeDictationTrigger = trigger
         editWatcher.stop()
 
         if !hasMicPermission {

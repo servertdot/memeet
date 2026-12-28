@@ -136,61 +136,67 @@ struct FloatingHUDView: View {
     }
 
     private var recordingPillView: some View {
-        HStack(spacing: 8) {
+        let showControls = appState.activeDictationTrigger == .handsFree
+
+        return HStack(spacing: 0) {
             // 9 delicate lime-green vertical waveform bars
-            HStack(spacing: 2.5) {
+            HStack(spacing: 3) {
                 ForEach(0..<appState.waveformBars.count, id: \.self) { idx in
                     let level = CGFloat(appState.waveformBars[idx])
                     let barHeight: CGFloat = appState.dictationPhase == .finalizing
-                        ? 5
-                        : max(3, min(14, 2.5 + level * 11.5))
+                        ? 4
+                        : max(3, min(12, 2.5 + level * 9.5))
                     Capsule()
                         .fill(MeMeetTheme.waveformGreen)
                         .frame(width: 2, height: barHeight)
                         .animation(.interpolatingSpring(stiffness: 340, damping: 24), value: appState.waveformBars[idx])
                 }
             }
-            .frame(height: 16)
-            .padding(.leading, 6)
+            .frame(height: 14)
+            .padding(.leading, 11)
+            .padding(.trailing, showControls ? 10 : 11)
 
-            // Compact cancel × button
-            Button {
-                appState.cancelDictation()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.52))
-                    .frame(width: 18, height: 18)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .help("Отменить диктовку")
+            if showControls {
+                // Cancel × icon matching the optical weight of the checkmark
+                Button {
+                    appState.cancelDictation()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.55))
+                        .frame(width: 14, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Отменить диктовку")
+                .padding(.trailing, 7)
 
-            // Compact white circular ✓ commit button
-            Button {
-                appState.finishDictation()
-            } label: {
-                ZStack {
-                    Circle()
-                        .fill(Color.white.opacity(0.95))
-                        .frame(width: 20, height: 20)
-                    if appState.dictationPhase == .finalizing {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .tint(.black)
-                    } else {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(Color(hex: 0x18181A))
+                // Concentric 20×20 white circular ✓ commit button inside 28pt capsule (4pt edge margin)
+                Button {
+                    appState.finishDictation()
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill(Color.white.opacity(0.96))
+                            .frame(width: 20, height: 20)
+                        if appState.dictationPhase == .finalizing {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(.black)
+                        } else {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(Color(hex: 0x18181A))
+                        }
                     }
                 }
+                .buttonStyle(.plain)
+                .disabled(appState.dictationPhase == .finalizing)
+                .help("Завершить и вставить текст")
+                .padding(.trailing, 4)
             }
-            .buttonStyle(.plain)
-            .disabled(appState.dictationPhase == .finalizing)
-            .help("Завершить и вставить текст")
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 5)
+        .frame(height: 28)
         .background(Capsule().fill(Color(hex: 0x1E1F1E, opacity: 0.96)))
         .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
         .compositingGroup()
