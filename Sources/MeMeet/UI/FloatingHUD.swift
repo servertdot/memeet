@@ -139,20 +139,20 @@ struct FloatingHUDView: View {
         let showControls = appState.activeDictationTrigger == .handsFree
 
         return HStack(spacing: 0) {
-            // 9 delicate lime-green vertical waveform bars
+            // 9 dynamic FFT-driven lime-green vertical waveform bars
             HStack(spacing: 3) {
                 ForEach(0..<appState.waveformBars.count, id: \.self) { idx in
                     let level = CGFloat(appState.waveformBars[idx])
                     let barHeight: CGFloat = appState.dictationPhase == .finalizing
                         ? 4
-                        : max(3, min(12, 2.5 + level * 9.5))
+                        : max(2.5, min(16, 2.5 + level * 13.5))
                     Capsule()
                         .fill(MeMeetTheme.waveformGreen)
                         .frame(width: 2, height: barHeight)
-                        .animation(.interpolatingSpring(stiffness: 340, damping: 24), value: appState.waveformBars[idx])
+                        .animation(.easeOut(duration: 0.065), value: appState.waveformBars[idx])
                 }
             }
-            .frame(height: 14)
+            .frame(height: 16)
             .padding(.leading, 11)
             .padding(.trailing, showControls ? 10 : 11)
 

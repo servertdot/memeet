@@ -30,14 +30,21 @@ public final class MicCapture: @unchecked Sendable {
     private var configObserver: NSObjectProtocol?
     private var defaultInputListener: AudioObjectPropertyListenerBlock?
     private var pendingRestartWorkItem: DispatchWorkItem?
+    private let fftLog2n: vDSP_Length = 8 // 256-point FFT @ 16 kHz -> 62.5 Hz per bin
+    private var fftSetup: FFTSetup?
 
     public var onAudioChunk: (([Float]) -> Void)?
     public var onWaveformBars: (([Float]) -> Void)?
 
-    public init() {}
+    public init() {
+        self.fftSetup = vDSP_create_fftsetup(fftLog2n, FFTRadix(kFFTRadix2))
+    }
 
     deinit {
         stop()
+        if let setup = fftSetup {
+            vDSP_destroy_fftsetup(setup)
+        }
     }
 
     public static func authorizationStatus() -> AVAuthorizationStatus {
@@ -237,32 +244,89 @@ public final class MicCapture: @unchecked Sendable {
 
     private func emitWaveform(samples: [Float]) {
         guard !samples.isEmpty else { return }
+        let barCount = 9
+
+        // Overall loudness gate so quiet background noise stays near tiny idle dots
         var rms: Float = 0
         vDSP_rmsqv(samples, 1, &rms, vDSP_Length(samples.count))
-        let db = 20.0 * log10f(max(rms, 1e-5))
-        let normalized = max(0.0, min(1.0, (db + 52.0) / 38.0))
-        let shaped = powf(normalized, 0.85)
+        let overallDb = 20.0 * log10f(max(rms, 1e-6))
+        let speechGate = max(0.0, min(1.0, (overallDb + 48.0) / 26.0))
 
-        let barCount = 9
-        let step = max(1, samples.count / barCount)
-        var nextBars = [Float](repeating: 0.12, count: barCount)
-        for i in 0..<barCount {
-            let start = min(i * step, samples.count - 1)
-            let end = min(start + step, samples.count)
-            var subRms: Float = rms
-            if end > start {
-                samples[start..<end].withUnsafeBufferPointer { ptr in
-                    if let base = ptr.baseAddress {
-                        vDSP_rmsqv(base, 1, &subRms, vDSP_Length(ptr.count))
+        // Compute 256-point real FFT magnitudes across the latest window for genuine per-band voice motion
+        let n = 256
+        let halfN = n / 2
+        var bandTargets = [Float](repeating: 0.0, count: barCount)
+
+        if let setup = fftSetup, samples.count >= 64 {
+            var windowed = [Float](repeating: 0, count: n)
+            let copyCount = min(n, samples.count)
+            let startOffset = samples.count - copyCount
+            for i in 0..<copyCount {
+                // Hann window for clean spectral separation
+                let w = 0.5 * (1.0 - cosf(2.0 * .pi * Float(i) / Float(max(1, copyCount - 1))))
+                windowed[i] = samples[startOffset + i] * w
+            }
+
+            var real = [Float](repeating: 0, count: halfN)
+            var imag = [Float](repeating: 0, count: halfN)
+            var mags = [Float](repeating: 0, count: halfN)
+
+            real.withUnsafeMutableBufferPointer { rPtr in
+                imag.withUnsafeMutableBufferPointer { iPtr in
+                    var split = DSPSplitComplex(realp: rPtr.baseAddress!, imagp: iPtr.baseAddress!)
+                    windowed.withUnsafeBytes { raw in
+                        let cPtr = raw.bindMemory(to: DSPComplex.self).baseAddress!
+                        vDSP_ctoz(cPtr, 2, &split, 1, vDSP_Length(halfN))
                     }
+                    vDSP_fft_zrip(setup, &split, 1, fftLog2n, FFTDirection(FFT_FORWARD))
+                    vDSP_zvmags(&split, 1, &mags, 1, vDSP_Length(halfN))
                 }
             }
-            let subDb = 20.0 * log10f(max(subRms, 1e-5))
-            let subNorm = max(0.0, min(1.0, (subDb + 52.0) / 38.0))
-            let centerDist = abs(Float(i) - Float(barCount - 1) / 2.0) / (Float(barCount - 1) / 2.0)
-            let envelope = 1.0 - 0.35 * centerDist
-            let target = max(0.14, min(1.0, (0.45 * shaped + 0.55 * subNorm) * envelope))
-            nextBars[i] = barHistory[i] * 0.42 + target * 0.58
+
+            // Map 9 symmetric speech formant bands (center = strong vocal formants 250-1500Hz, outer = harmonics/sibilants)
+            // Bin width = 16000 / 256 = 62.5 Hz
+            let bandBins: [ClosedRange<Int>] = [
+                36...60, // outer left: sibilants / air (2250-3750 Hz)
+                22...35, // mid-high (1375-2187 Hz)
+                12...21, // upper vocal formants (750-1312 Hz)
+                6...11,  // core vowel formants (375-687 Hz)
+                2...6,   // fundamental + low formant (125-375 Hz) - center bar
+                8...15,  // core vowel formants (500-937 Hz)
+                16...26, // presence (1000-1625 Hz)
+                27...42, // consonants (1687-2625 Hz)
+                43...68  // outer right: crisp highs (2687-4250 Hz)
+            ]
+
+            for i in 0..<barCount {
+                let range = bandBins[i]
+                var bandEnergy: Float = 0
+                for b in range where b < halfN {
+                    bandEnergy += mags[b]
+                }
+                let meanMag = sqrtf(bandEnergy / Float(range.count)) / Float(n)
+                let bandDb = 20.0 * log10f(max(meanMag, 1e-6))
+                // Boost upper-frequency bands slightly since speech rolls off ~6 dB/octave
+                let tiltBoost: Float = abs(Float(i) - 4.0) * 3.2
+                let norm = max(0.0, min(1.0, (bandDb + 58.0 + tiltBoost) / 30.0))
+                let punchy = powf(norm, 0.72) * (0.25 + 0.75 * speechGate)
+                bandTargets[i] = max(0.04, min(1.0, punchy))
+            }
+        } else {
+            for i in 0..<barCount {
+                bandTargets[i] = max(0.04, speechGate)
+            }
+        }
+
+        // Fast attack (0.82) for crisp syllable punch, smooth release (0.45) for organic bounce
+        var nextBars = [Float](repeating: 0.04, count: barCount)
+        for i in 0..<barCount {
+            let prev = barHistory[i]
+            let target = bandTargets[i]
+            if target > prev {
+                nextBars[i] = prev * 0.18 + target * 0.82
+            } else {
+                nextBars[i] = prev * 0.52 + target * 0.48
+            }
         }
         barHistory = nextBars
         onWaveformBars?(nextBars)
