@@ -942,8 +942,12 @@ struct MeetingDetailView: View {
                 .help("Настроить модель в Settings → AI и модели")
             }
 
-            // Main bordered Chat card (context strip + scrollable feed + pinned unclipped composer)
+            // Clean frameless Chat surface sitting directly on the main dark background
             VStack(spacing: 0) {
+                Rectangle()
+                    .fill(MeMeetTheme.border)
+                    .frame(height: 1)
+
                 // Document scope pill row
                 HStack(spacing: 8) {
                     HStack(spacing: 5) {
@@ -967,8 +971,7 @@ struct MeetingDetailView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(MeMeetTheme.textMuted)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
+                .padding(.vertical, 10)
 
                 Rectangle()
                     .fill(MeMeetTheme.border)
@@ -1005,16 +1008,8 @@ struct MeetingDetailView: View {
                                                 .font(.system(size: 14))
                                                 .foregroundStyle(MeMeetTheme.textSecondary)
                                         }
-                                        .padding(.horizontal, 14)
+                                        .padding(.horizontal, 12)
                                         .padding(.vertical, 9)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                .fill(Color.white.opacity(0.03))
-                                                .overlay(
-                                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                        .stroke(MeMeetTheme.border.opacity(0.75))
-                                                )
-                                        )
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
@@ -1022,7 +1017,6 @@ struct MeetingDetailView: View {
                             }
                             .frame(maxWidth: 540)
                             .padding(.top, 12)
-                            .padding(.horizontal, 18)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.bottom, 16)
@@ -1052,7 +1046,7 @@ struct MeetingDetailView: View {
                                     .frame(height: 2)
                                     .id("chat_bottom")
                             }
-                            .padding(16)
+                            .padding(.vertical, 14)
                         }
                         .onChange(of: appState.activeChatMessages.count) { _, _ in
                             withAnimation(.easeOut(duration: 0.15)) {
@@ -1103,7 +1097,7 @@ struct MeetingDetailView: View {
                         .padding(.vertical, 9)
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(Color.white.opacity(0.04))
+                                .fill(Color.white.opacity(0.03))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                                         .stroke(MeMeetTheme.strongBorder, lineWidth: 1)
@@ -1128,18 +1122,8 @@ struct MeetingDetailView: View {
                     .disabled(!canSend)
                     .help("Отправить (Enter)")
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
+                .padding(.top, 10)
             }
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color(hex: 0x1A1B1E))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(MeMeetTheme.border, lineWidth: 1)
-                    )
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
     }
 
