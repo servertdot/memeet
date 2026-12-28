@@ -63,8 +63,17 @@ cat > "$CONTENTS/Info.plist" << 'EOF'
 </plist>
 EOF
 
-echo "Ad-hoc codesigning $BUNDLE_DIR..."
-codesign --force --deep --sign - "$BUNDLE_DIR"
+SIGN_ID="${MEMEET_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_ID" ]; then
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development/ {print $2; exit}')"
+fi
+if [ -n "$SIGN_ID" ]; then
+  echo "Signing $BUNDLE_DIR with: $SIGN_ID"
+  codesign --force --deep --sign "$SIGN_ID" "$BUNDLE_DIR"
+else
+  echo "No Apple Development identity found; ad-hoc codesigning $BUNDLE_DIR..."
+  codesign --force --deep --sign - "$BUNDLE_DIR"
+fi
 
 echo "Built app bundle: $BUNDLE_DIR"
 echo "Run with: open \"$BUNDLE_DIR\""
