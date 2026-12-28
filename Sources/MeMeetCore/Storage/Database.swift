@@ -1,0 +1,597 @@
+import Foundation
+import SQLite3
+
+private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+public enum DatabaseError: LocalizedError {
+    case openFailed(String)
+    case execFailed(String)
+    case prepareFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .openFailed(let m): return "SQLite open error: \(m)"
+        case .execFailed(let m): return "SQLite exec error: \(m)"
+        case .prepareFailed(let m): return "SQLite prepare error: \(m)"
+        }
+    }
+}
+
+public final class MeMeetDatabase: @unchecked Sendable {
+    private var db: OpaquePointer?
+    private let queue = DispatchQueue(label: "com.memeet.database")
+
+    public static var defaultPath: String {
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = appSupport.appendingPathComponent("MeMeet", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("memeet.sqlite").path
+    }
+
+    public init(path: String = MeMeetDatabase.defaultPath) throws {
+        var handle: OpaquePointer?
+        if sqlite3_open_v2(path, &handle, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) != SQLITE_OK {
+            let msg = handle.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "unknown"
+            if let handle { sqlite3_close(handle) }
+            throw DatabaseError.openFailed(msg)
+        }
+        self.db = handle
+        try migrate()
+    }
+
+    deinit {
+        if let db {
+            sqlite3_close(db)
+        }
+    }
+
+    private func migrate() throws {
+        try exec("""
+        PRAGMA journal_mode = WAL;
+        PRAGMA foreign_keys = ON;
+
+        CREATE TABLE IF NOT EXISTS dictionary_terms (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            phrase TEXT NOT NULL,
+            phrase_norm TEXT NOT NULL,
+            app_bundle_id TEXT,
+            boost_score REAL NOT NULL DEFAULT 1.45,
+            usage_count INTEGER NOT NULL DEFAULT 1,
+            source TEXT NOT NULL DEFAULT 'manual',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            UNIQUE(phrase_norm, app_bundle_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_dict_usage ON dictionary_terms(usage_count DESC, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS correction_pairs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            wrong_text TEXT NOT NULL,
+            wrong_norm TEXT NOT NULL,
+            right_text TEXT NOT NULL,
+            app_bundle_id TEXT,
+            confirm_count INTEGER NOT NULL DEFAULT 1,
+            auto_apply INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            UNIQUE(wrong_norm, app_bundle_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_corr_norm ON correction_pairs(wrong_norm);
+
+        CREATE TABLE IF NOT EXISTS dictations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            raw_text TEXT NOT NULL,
+            final_text TEXT NOT NULL,
+            edited_text TEXT,
+            app_name TEXT,
+            app_bundle_id TEXT,
+            window_title TEXT,
+            language TEXT NOT NULL DEFAULT 'ru',
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            context_phrases_count INTEGER NOT NULL DEFAULT 0,
+            applied_corrections_count INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_dictations_created ON dictations(created_at DESC);
+        """)
+    }
+
+    private func exec(_ sql: String) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            var errMsg: UnsafeMutablePointer<CChar>?
+            if sqlite3_exec(db, sql, nil, nil, &errMsg) != SQLITE_OK {
+                let msg = errMsg.map { String(cString: $0) } ?? String(cString: sqlite3_errmsg(db))
+                sqlite3_free(errMsg)
+                throw DatabaseError.execFailed(msg)
+            }
+        }
+    }
+
+    // MARK: - Dictionary Terms
+
+    @discardableResult
+    public func upsertTerm(
+        phrase: String,
+        appBundleId: String? = nil,
+        boostScore: Double = 1.45,
+        source: TermSource = .manual
+    ) throws -> DictionaryTerm {
+        let trimmed = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        let norm = trimmed.lowercased()
+        let bundle = appBundleId?.isEmpty == true ? nil : appBundleId
+        let now = Date().timeIntervalSince1970
+
+        return try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+
+            // Handle NULL uniqueness cleanly by checking existing row first.
+            let selectSQL = bundle == nil
+                ? "SELECT id, usage_count, created_at FROM dictionary_terms WHERE phrase_norm = ? AND app_bundle_id IS NULL LIMIT 1;"
+                : "SELECT id, usage_count, created_at FROM dictionary_terms WHERE phrase_norm = ? AND app_bundle_id = ? LIMIT 1;"
+            var existingId: Int64?
+            var existingCount = 0
+            var existingCreated = now
+
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, selectSQL, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, norm, -1, SQLITE_TRANSIENT)
+            if let bundle {
+                sqlite3_bind_text(stmt, 2, bundle, -1, SQLITE_TRANSIENT)
+            }
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                existingId = sqlite3_column_int64(stmt, 0)
+                existingCount = Int(sqlite3_column_int(stmt, 1))
+                existingCreated = sqlite3_column_double(stmt, 2)
+            }
+
+            if let id = existingId {
+                let upd = "UPDATE dictionary_terms SET phrase = ?, boost_score = ?, usage_count = ?, updated_at = ? WHERE id = ?;"
+                var uStmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, upd, -1, &uStmt, nil) == SQLITE_OK else {
+                    throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                defer { sqlite3_finalize(uStmt) }
+                sqlite3_bind_text(uStmt, 1, trimmed, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_double(uStmt, 2, boostScore)
+                sqlite3_bind_int(uStmt, 3, Int32(existingCount + 1))
+                sqlite3_bind_double(uStmt, 4, now)
+                sqlite3_bind_int64(uStmt, 5, id)
+                guard sqlite3_step(uStmt) == SQLITE_DONE else {
+                    throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                return DictionaryTerm(
+                    id: id,
+                    phrase: trimmed,
+                    appBundleId: bundle,
+                    boostScore: boostScore,
+                    usageCount: existingCount + 1,
+                    source: source,
+                    createdAt: Date(timeIntervalSince1970: existingCreated),
+                    updatedAt: Date(timeIntervalSince1970: now)
+                )
+            } else {
+                let ins = """
+                INSERT INTO dictionary_terms (phrase, phrase_norm, app_bundle_id, boost_score, usage_count, source, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 1, ?, ?, ?);
+                """
+                var iStmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, ins, -1, &iStmt, nil) == SQLITE_OK else {
+                    throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                defer { sqlite3_finalize(iStmt) }
+                sqlite3_bind_text(iStmt, 1, trimmed, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(iStmt, 2, norm, -1, SQLITE_TRANSIENT)
+                if let bundle {
+                    sqlite3_bind_text(iStmt, 3, bundle, -1, SQLITE_TRANSIENT)
+                } else {
+                    sqlite3_bind_null(iStmt, 3)
+                }
+                sqlite3_bind_double(iStmt, 4, boostScore)
+                sqlite3_bind_text(iStmt, 5, source.rawValue, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_double(iStmt, 6, now)
+                sqlite3_bind_double(iStmt, 7, now)
+                guard sqlite3_step(iStmt) == SQLITE_DONE else {
+                    throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                let newId = sqlite3_last_insert_rowid(db)
+                return DictionaryTerm(
+                    id: newId,
+                    phrase: trimmed,
+                    appBundleId: bundle,
+                    boostScore: boostScore,
+                    usageCount: 1,
+                    source: source,
+                    createdAt: Date(timeIntervalSince1970: now),
+                    updatedAt: Date(timeIntervalSince1970: now)
+                )
+            }
+        }
+    }
+
+    public func fetchTerms(forAppBundleId bundleId: String? = nil, limit: Int = 500) throws -> [DictionaryTerm] {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql: String
+            if bundleId != nil {
+                sql = """
+                SELECT id, phrase, app_bundle_id, boost_score, usage_count, source, created_at, updated_at
+                FROM dictionary_terms
+                WHERE app_bundle_id = ? OR app_bundle_id IS NULL
+                ORDER BY (CASE WHEN app_bundle_id = ? THEN 1 ELSE 0 END) DESC, usage_count DESC, updated_at DESC
+                LIMIT ?;
+                """
+            } else {
+                sql = """
+                SELECT id, phrase, app_bundle_id, boost_score, usage_count, source, created_at, updated_at
+                FROM dictionary_terms
+                ORDER BY usage_count DESC, updated_at DESC
+                LIMIT ?;
+                """
+            }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            if let bundleId {
+                sqlite3_bind_text(stmt, 1, bundleId, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 2, bundleId, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int(stmt, 3, Int32(limit))
+            } else {
+                sqlite3_bind_int(stmt, 1, Int32(limit))
+            }
+
+            var out: [DictionaryTerm] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                out.append(DictionaryTerm(
+                    id: sqlite3_column_int64(stmt, 0),
+                    phrase: columnString(stmt, 1),
+                    appBundleId: columnOptionalString(stmt, 2),
+                    boostScore: sqlite3_column_double(stmt, 3),
+                    usageCount: Int(sqlite3_column_int(stmt, 4)),
+                    source: TermSource(rawValue: columnString(stmt, 5)) ?? .manual,
+                    createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 6)),
+                    updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 7))
+                ))
+            }
+            return out
+        }
+    }
+
+    public func deleteTerm(id: Int64) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "DELETE FROM dictionary_terms WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, id)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    // MARK: - Correction Pairs
+
+    @discardableResult
+    public func upsertCorrection(
+        wrongText: String,
+        rightText: String,
+        appBundleId: String? = nil,
+        autoApply: Bool = true
+    ) throws -> CorrectionPair {
+        let wrong = wrongText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let right = rightText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let norm = wrong.lowercased()
+        let bundle = appBundleId?.isEmpty == true ? nil : appBundleId
+        let now = Date().timeIntervalSince1970
+
+        return try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+
+            let selectSQL = bundle == nil
+                ? "SELECT id, confirm_count, created_at FROM correction_pairs WHERE wrong_norm = ? AND app_bundle_id IS NULL LIMIT 1;"
+                : "SELECT id, confirm_count, created_at FROM correction_pairs WHERE wrong_norm = ? AND app_bundle_id = ? LIMIT 1;"
+            var existingId: Int64?
+            var existingCount = 0
+            var existingCreated = now
+
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, selectSQL, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, norm, -1, SQLITE_TRANSIENT)
+            if let bundle {
+                sqlite3_bind_text(stmt, 2, bundle, -1, SQLITE_TRANSIENT)
+            }
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                existingId = sqlite3_column_int64(stmt, 0)
+                existingCount = Int(sqlite3_column_int(stmt, 1))
+                existingCreated = sqlite3_column_double(stmt, 2)
+            }
+
+            if let id = existingId {
+                let upd = "UPDATE correction_pairs SET wrong_text = ?, right_text = ?, confirm_count = ?, auto_apply = ?, updated_at = ? WHERE id = ?;"
+                var uStmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, upd, -1, &uStmt, nil) == SQLITE_OK else {
+                    throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                defer { sqlite3_finalize(uStmt) }
+                sqlite3_bind_text(uStmt, 1, wrong, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(uStmt, 2, right, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int(uStmt, 3, Int32(existingCount + 1))
+                sqlite3_bind_int(uStmt, 4, autoApply ? 1 : 0)
+                sqlite3_bind_double(uStmt, 5, now)
+                sqlite3_bind_int64(uStmt, 6, id)
+                guard sqlite3_step(uStmt) == SQLITE_DONE else {
+                    throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                return CorrectionPair(
+                    id: id,
+                    wrongText: wrong,
+                    rightText: right,
+                    appBundleId: bundle,
+                    confirmCount: existingCount + 1,
+                    autoApply: autoApply,
+                    createdAt: Date(timeIntervalSince1970: existingCreated),
+                    updatedAt: Date(timeIntervalSince1970: now)
+                )
+            } else {
+                let ins = """
+                INSERT INTO correction_pairs (wrong_text, wrong_norm, right_text, app_bundle_id, confirm_count, auto_apply, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 1, ?, ?, ?);
+                """
+                var iStmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, ins, -1, &iStmt, nil) == SQLITE_OK else {
+                    throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                defer { sqlite3_finalize(iStmt) }
+                sqlite3_bind_text(iStmt, 1, wrong, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(iStmt, 2, norm, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(iStmt, 3, right, -1, SQLITE_TRANSIENT)
+                if let bundle {
+                    sqlite3_bind_text(iStmt, 4, bundle, -1, SQLITE_TRANSIENT)
+                } else {
+                    sqlite3_bind_null(iStmt, 4)
+                }
+                sqlite3_bind_int(iStmt, 5, autoApply ? 1 : 0)
+                sqlite3_bind_double(iStmt, 6, now)
+                sqlite3_bind_double(iStmt, 7, now)
+                guard sqlite3_step(iStmt) == SQLITE_DONE else {
+                    throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                return CorrectionPair(
+                    id: sqlite3_last_insert_rowid(db),
+                    wrongText: wrong,
+                    rightText: right,
+                    appBundleId: bundle,
+                    confirmCount: 1,
+                    autoApply: autoApply,
+                    createdAt: Date(timeIntervalSince1970: now),
+                    updatedAt: Date(timeIntervalSince1970: now)
+                )
+            }
+        }
+    }
+
+    public func fetchCorrections(forAppBundleId bundleId: String? = nil, onlyAutoApply: Bool = false) throws -> [CorrectionPair] {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            var clauses: [String] = []
+            if onlyAutoApply { clauses.append("auto_apply = 1") }
+            if bundleId != nil { clauses.append("(app_bundle_id = ? OR app_bundle_id IS NULL)") }
+            let whereClause = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
+            let orderClause = bundleId != nil
+                ? "ORDER BY (CASE WHEN app_bundle_id = ? THEN 1 ELSE 0 END) DESC, LENGTH(wrong_text) DESC, confirm_count DESC"
+                : "ORDER BY confirm_count DESC, updated_at DESC"
+            let sql = """
+            SELECT id, wrong_text, right_text, app_bundle_id, confirm_count, auto_apply, created_at, updated_at
+            FROM correction_pairs
+            \(whereClause)
+            \(orderClause);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            if let bundleId {
+                sqlite3_bind_text(stmt, 1, bundleId, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 2, bundleId, -1, SQLITE_TRANSIENT)
+            }
+            var out: [CorrectionPair] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                out.append(CorrectionPair(
+                    id: sqlite3_column_int64(stmt, 0),
+                    wrongText: columnString(stmt, 1),
+                    rightText: columnString(stmt, 2),
+                    appBundleId: columnOptionalString(stmt, 3),
+                    confirmCount: Int(sqlite3_column_int(stmt, 4)),
+                    autoApply: sqlite3_column_int(stmt, 5) != 0,
+                    createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 6)),
+                    updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 7))
+                ))
+            }
+            return out
+        }
+    }
+
+    public func setCorrectionAutoApply(id: Int64, enabled: Bool) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "UPDATE correction_pairs SET auto_apply = ?, updated_at = ? WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int(stmt, 1, enabled ? 1 : 0)
+            sqlite3_bind_double(stmt, 2, Date().timeIntervalSince1970)
+            sqlite3_bind_int64(stmt, 3, id)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    public func deleteCorrection(id: Int64) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "DELETE FROM correction_pairs WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, id)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    // MARK: - Dictation History
+
+    @discardableResult
+    public func insertDictation(_ record: DictationRecord) throws -> DictationRecord {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql = """
+            INSERT INTO dictations (
+                title, raw_text, final_text, edited_text, app_name, app_bundle_id, window_title,
+                language, duration_ms, context_phrases_count, applied_corrections_count, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, record.title, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, record.rawText, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 3, record.finalText, -1, SQLITE_TRANSIENT)
+            bindOptionalText(stmt, 4, record.editedText)
+            bindOptionalText(stmt, 5, record.appName)
+            bindOptionalText(stmt, 6, record.appBundleId)
+            bindOptionalText(stmt, 7, record.windowTitle)
+            sqlite3_bind_text(stmt, 8, record.language, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int(stmt, 9, Int32(record.durationMs))
+            sqlite3_bind_int(stmt, 10, Int32(record.contextPhrasesCount))
+            sqlite3_bind_int(stmt, 11, Int32(record.appliedCorrectionsCount))
+            sqlite3_bind_double(stmt, 12, record.createdAt.timeIntervalSince1970)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            var saved = record
+            saved.id = sqlite3_last_insert_rowid(db)
+            return saved
+        }
+    }
+
+    public func updateDictationEdit(id: Int64, editedText: String) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "UPDATE dictations SET edited_text = ? WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, editedText, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int64(stmt, 2, id)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    public func deleteDictation(id: Int64) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "DELETE FROM dictations WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, id)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    public func fetchDictations(search: String = "", limit: Int = 200) throws -> [DictationRecord] {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let trimmed = search.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sql: String
+            if trimmed.isEmpty {
+                sql = """
+                SELECT id, title, raw_text, final_text, edited_text, app_name, app_bundle_id, window_title,
+                       language, duration_ms, context_phrases_count, applied_corrections_count, created_at
+                FROM dictations
+                ORDER BY created_at DESC
+                LIMIT ?;
+                """
+            } else {
+                sql = """
+                SELECT id, title, raw_text, final_text, edited_text, app_name, app_bundle_id, window_title,
+                       language, duration_ms, context_phrases_count, applied_corrections_count, created_at
+                FROM dictations
+                WHERE title LIKE ? OR raw_text LIKE ? OR final_text LIKE ? OR edited_text LIKE ? OR app_name LIKE ?
+                ORDER BY created_at DESC
+                LIMIT ?;
+                """
+            }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            if trimmed.isEmpty {
+                sqlite3_bind_int(stmt, 1, Int32(limit))
+            } else {
+                let pattern = "%\(trimmed)%"
+                for i in 1...5 {
+                    sqlite3_bind_text(stmt, Int32(i), pattern, -1, SQLITE_TRANSIENT)
+                }
+                sqlite3_bind_int(stmt, 6, Int32(limit))
+            }
+            var out: [DictationRecord] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                out.append(DictationRecord(
+                    id: sqlite3_column_int64(stmt, 0),
+                    title: columnString(stmt, 1),
+                    rawText: columnString(stmt, 2),
+                    finalText: columnString(stmt, 3),
+                    editedText: columnOptionalString(stmt, 4),
+                    appName: columnOptionalString(stmt, 5),
+                    appBundleId: columnOptionalString(stmt, 6),
+                    windowTitle: columnOptionalString(stmt, 7),
+                    language: columnString(stmt, 8),
+                    durationMs: Int(sqlite3_column_int(stmt, 9)),
+                    contextPhrasesCount: Int(sqlite3_column_int(stmt, 10)),
+                    appliedCorrectionsCount: Int(sqlite3_column_int(stmt, 11)),
+                    createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 12))
+                ))
+            }
+            return out
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func bindOptionalText(_ stmt: OpaquePointer?, _ index: Int32, _ value: String?) {
+        if let value {
+            sqlite3_bind_text(stmt, index, value, -1, SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(stmt, index)
+        }
+    }
+
+    private func columnString(_ stmt: OpaquePointer?, _ index: Int32) -> String {
+        guard let c = sqlite3_column_text(stmt, index) else { return "" }
+        return String(cString: c)
+    }
+
+    private func columnOptionalString(_ stmt: OpaquePointer?, _ index: Int32) -> String? {
+        guard let c = sqlite3_column_text(stmt, index) else { return nil }
+        return String(cString: c)
+    }
+}

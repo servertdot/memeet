@@ -1,0 +1,75 @@
+import SwiftUI
+import AppKit
+import MeMeetCore
+
+@main
+struct MeMeetApp: App {
+    @StateObject private var appState = AppState()
+
+    var body: some Scene {
+        Window("MeMeet", id: "main") {
+            MainWindowView(appState: appState)
+                .preferredColorScheme(.dark)
+                .frame(minWidth: 920, minHeight: 600)
+                .onAppear {
+                    NSApp.setActivationPolicy(.regular)
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+        }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1120, height: 700)
+
+        MenuBarExtra {
+            MenuBarContentView(appState: appState)
+        } label: {
+            Image(systemName: appState.dictationPhase == .recording ? "waveform.circle.fill" : "waveform")
+                .symbolRenderingMode(.hierarchical)
+        }
+    }
+}
+
+struct MenuBarContentView: View {
+    @ObservedObject var appState: AppState
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button(appState.dictationPhase == .recording ? "Остановить диктовку" : "Начать диктовку (\(appState.hotkeyPreset.displayName))") {
+            appState.toggleDictation()
+        }
+        .keyboardShortcut("d", modifiers: [.command, .shift])
+
+        Divider()
+
+        Menu("Язык: \(appState.languageMode.displayName)") {
+            ForEach(LanguageMode.allCases) { mode in
+                Button {
+                    appState.languageMode = mode
+                } label: {
+                    if appState.languageMode == mode {
+                        Label(mode.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(mode.displayName)
+                    }
+                }
+            }
+        }
+
+        Button("Открыть MeMeet") {
+            openWindow(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
+        }
+
+        Divider()
+
+        Text("Словарь: \(appState.dictionaryTerms.count) · Авто-замен: \(appState.correctionPairs.count)")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+        Divider()
+
+        Button("Выйти из MeMeet") {
+            NSApp.terminate(nil)
+        }
+        .keyboardShortcut("q")
+    }
+}

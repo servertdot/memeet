@@ -24,9 +24,10 @@ DerivedData/
 *.dSYM
 build/
 
-# Rust (tinyasr build artifacts)
+# Rust (tinyasr build artifacts & vendored clone)
 target/
-vendor/tinyasr/target/
+vendor/
+lib/
 *.a
 
 # Downloaded ASR / VAD / Diarization models (large binaries)

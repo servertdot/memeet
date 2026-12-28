@@ -161,21 +161,21 @@ memeet/
 
 ## 4. Поэтапный план реализации
 
-### Этап 1 — Фундамент и «умная» диктовка (MVP)
+### Этап 1 — Фундамент и «умная» диктовка (MVP) ✅
 **Цель:** получить рабочее нативное macOS-приложение, которым уже можно пользоваться каждый день вместо Granola Voice Typing.
 
-- [ ] **1.1. Сборка ядра `tinyasr`:**
+- [x] **1.1. Сборка ядра `tinyasr`:**
   - Подключить `dkaraush/tinyasr` в `vendor/tinyasr`, написать `scripts/build-tinyasr.sh` и `scripts/download-models.sh` (`en-ru-uk.tzf`, `silero_vad.onnx`, `tinypar.tpar`, `tinylid.bin`).
   - Расширить лимит фраз в `src/context.rs` и добавить C-обёртку для `set_context_phrases`.
   - Создать SwiftPM/Xcode проект с `CTinyASR` и Swift-обёрткой `TinyASREngine` (с GCD `dispatch_apply_f`).
   - Прогнать smoke-тест распознавания WAV-файла и микрофона на Apple Silicon.
-- [ ] **1.2. Нативная оболочка и диктовка:**
+- [x] **1.2. Нативная оболочка и диктовка:**
   - MenuBarExtra + основное окно + Floating HUD во время диктовки.
   - Экран онбординга/проверки прав (Microphone, Accessibility).
   - Глобальный хоткей (Push-to-Talk и Toggle) + захват микрофона (`AVAudioEngine` → 16 kHz mono f32).
   - Стриминг текста в HUD + финальная вставка текста в активное окно (clipboard-restore / Accessibility insert).
   - Быстрый выбор языка (`ru`, `en`, `auto` через `tinylid`).
-- [ ] **1.3. Самообучение v1 (SQLite + Context Biasing + Auto-Learn):**
+- [x] **1.3. Самообучение v1 (SQLite + Context Biasing + Auto-Learn):**
   - SQLite-хранилище (`dictionary_terms`, `correction_pairs`, `dictations`).
   - `SmartContextReader`: чтение bundle ID, заголовка окна и контекста вокруг курсора (с blacklist для парольных менеджеров).
   - Подмешивание словаря + Smart Context в `tinyasr` перед каждой сессией.

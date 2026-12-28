@@ -4,6 +4,32 @@
 
 Подробная архитектура и поэтапный план разработки описаны в [PLAN.md](PLAN.md).
 
+## Быстрый старт (Этап 1 — Диктовка + Самообучение)
+
+Требования: macOS 14+, Apple Silicon (или x86_64), Xcode / Swift 6+, Rust (`cargo`).
+
+```bash
+# 1. Собрать libtinyasr.a (с расширенным лимитом контекстных фраз)
+./scripts/build-tinyasr.sh
+
+# 2. Скачать модели en-ru-uk, silero_vad, tinypar, tinylid (~40 МБ)
+./scripts/download-models.sh
+
+# 3. Запустить тесты ядра
+swift test
+
+# 4. Собрать готовый MeMeet.app и запустить
+./scripts/bundle-app.sh
+open build/MeMeet.app
+```
+
+## Что работает на Этапе 1
+
+- **Плавающий HUD-индикатор** внизу экрана (анимированный зелёный эквалайзер, кнопки отмены `×` и вставки `✓`, живой стриминг текста над плашкой).
+- **Трёхколоночный тёмный UI** + **MenuBarExtra**: кнопка `Record`, импорт аудиофайлов (`.wav` / `.m4a` / `.mp3`), лента диктовок по датам, редактирование текста с кнопкой `Save & Learn`, вкладки `Dictionary`, `Corrections` и `Settings`.
+- **Локальное распознавание через `tinyasr`** (`en-ru-uk`, `beam=4`, GCD-параллелизация на P-ядрах, `tinylid` для режима `AUTO`, `tinypar` для абзацев).
+- **Самообучение**: Smart Context активного окна + личный словарь в Aho-Corasick Context Biasing `tinyasr`, автоматическое отслеживание правок после вставки (`EditWatcher`) и мгновенный пост-корректор выученных замен в SQLite.
+
 ## Лицензия
 
 Проект использует [tinyasr](https://github.com/dkaraush/tinyasr) (GPLv3), поэтому распространяется под совместимой лицензией GNU GPL v3.0 or later.
