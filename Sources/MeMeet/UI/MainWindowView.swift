@@ -52,10 +52,10 @@ struct MainWindowView: View {
             // Primary Record button + Import Audio button (matching reference layout)
             HStack(spacing: 8) {
                 Button {
-                    if appState.selectedSection == .meetings || appState.isMeetingRecording {
-                        appState.toggleMeetingRecording()
-                    } else {
+                    if appState.selectedSection == .dictations && !appState.isMeetingRecording {
                         appState.toggleDictation()
+                    } else {
+                        appState.toggleMeetingRecording()
                     }
                 } label: {
                     HStack(spacing: 7) {
@@ -78,42 +78,20 @@ struct MainWindowView: View {
                 Button {
                     appState.importAndTranscribeAudioFile()
                 } label: {
-                    Image(systemName: "square.and.arrow.down")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(MeMeetTheme.textPrimary)
-                        .frame(width: 36, height: 36)
-                        .background(
-                            Circle()
-                                .fill(Color.white.opacity(0.06))
-                                .overlay(Circle().stroke(MeMeetTheme.border, lineWidth: 1))
-                        )
+                    ZStack {
+                        Circle()
+                            .fill(Color.white.opacity(0.06))
+                            .overlay(Circle().stroke(MeMeetTheme.border, lineWidth: 1))
+                        Image(systemName: "arrow.down.to.line")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(MeMeetTheme.textPrimary)
+                    }
+                    .frame(width: 36, height: 36)
                 }
                 .buttonStyle(.plain)
                 .help("Импортировать аудиофайл (.wav / .m4a / .mp3)")
             }
             .padding(.top, 6)
-
-            // Compact dual-hotkey pill (clickable -> Settings)
-            Button {
-                appState.selectedSection = .settings
-            } label: {
-                VStack(spacing: 4) {
-                    hotkeySummaryRow(label: "Hold", key: appState.pushToTalkHotkey?.displayString ?? "—")
-                    hotkeySummaryRow(label: "Toggle", key: appState.toggleHotkey?.displayString ?? "—")
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color.white.opacity(0.04))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(MeMeetTheme.border, lineWidth: 1)
-                        )
-                )
-            }
-            .buttonStyle(.plain)
-            .help("Настроить горячие клавиши")
 
             // Main Navigation
             VStack(spacing: 3) {
@@ -121,29 +99,14 @@ struct MainWindowView: View {
                     sidebarItem(section)
                 }
             }
-            .padding(.top, 6)
+            .padding(.top, 4)
 
             Spacer()
-
-            // Bottom Engine Status Card
-            engineStatusCard
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(MeMeetTheme.sidebarBg)
-    }
-
-    private func hotkeySummaryRow(label: String, key: String) -> some View {
-        HStack {
-            Text(label)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(MeMeetTheme.textMuted)
-            Spacer()
-            Text(key)
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .foregroundStyle(MeMeetTheme.textSecondary)
-        }
     }
 
     private var isPrimaryRecording: Bool {
@@ -154,7 +117,7 @@ struct MainWindowView: View {
         if appState.isMeetingRecording { return "Stop Meeting" }
         switch appState.dictationPhase {
         case .idle:
-            return appState.selectedSection == .meetings ? "Record Call" : "Record"
+            return appState.selectedSection == .dictations ? "Record" : "Record Call"
         case .recording:
             return "Stop"
         case .finalizing:
@@ -210,62 +173,6 @@ struct MainWindowView: View {
         case .dictionary: return appState.dictionaryTerms.count
         case .corrections: return appState.correctionPairs.count
         default: return nil
-        }
-    }
-
-    private var engineStatusCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 7) {
-                Circle()
-                    .fill(statusDotColor)
-                    .frame(width: 7, height: 7)
-                Text(statusTitle)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(MeMeetTheme.textPrimary)
-                    .lineLimit(1)
-            }
-            Text(statusSubtitle)
-                .font(.system(size: 10.5))
-                .foregroundStyle(MeMeetTheme.textMuted)
-                .lineLimit(2)
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.white.opacity(0.04))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(MeMeetTheme.border, lineWidth: 1)
-                )
-        )
-    }
-
-    private var statusDotColor: Color {
-        switch appState.engineStatus {
-        case .ready: return MeMeetTheme.recordGreen
-        case .loading: return MeMeetTheme.warningAmber
-        case .missingModels, .error: return MeMeetTheme.recordRed
-        }
-    }
-
-    private var statusTitle: String {
-        switch appState.engineStatus {
-        case .loading: return "Loading tinyasr…"
-        case .ready(let model, _, _): return "tinyasr · \(model.replacingOccurrences(of: ".tzf", with: ""))"
-        case .missingModels: return "Models missing"
-        case .error: return "Engine error"
-        }
-    }
-
-    private var statusSubtitle: String {
-        switch appState.engineStatus {
-        case .loading: return "Initializing INT4 engine"
-        case .ready(_, let threads, _):
-            let diar = appState.isDiarizationReady ? " · ANE Diarization" : ""
-            return "Offline · \(threads)P · \(appState.languageMode.shortLabel)\(diar)"
-        case .missingModels(let msg): return msg
-        case .error(let msg): return msg
         }
     }
 

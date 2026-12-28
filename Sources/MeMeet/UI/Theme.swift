@@ -55,8 +55,8 @@ extension Color {
 }
 
 enum SidebarSection: String, CaseIterable, Identifiable {
-    case dictations = "Dictations"
     case meetings = "Meetings"
+    case dictations = "Dictations"
     case people = "People"
     case dictionary = "Dictionary"
     case corrections = "Corrections"
@@ -66,8 +66,8 @@ enum SidebarSection: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .dictations: return "Dictations"
         case .meetings: return "Meetings"
+        case .dictations: return "Dictations"
         case .people: return "People"
         case .dictionary: return "Dictionary"
         case .corrections: return "Corrections"
@@ -77,8 +77,8 @@ enum SidebarSection: String, CaseIterable, Identifiable {
 
     var icon: String {
         switch self {
-        case .dictations: return "waveform"
         case .meetings: return "person.2.wave.2"
+        case .dictations: return "waveform"
         case .people: return "person.crop.circle"
         case .dictionary: return "character.book.closed"
         case .corrections: return "wand.and.stars"

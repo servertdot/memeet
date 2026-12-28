@@ -46,6 +46,57 @@ public enum SmartContextReader {
         )
     }
 
+    /// Returns true if the frontmost macOS application currently has focus inside an editable text input
+    /// (native text field/area, search box, or Chromium/Electron contenteditable/input).
+    public static func hasEditableFocusedInput() -> Bool {
+        guard isAccessibilityTrusted(prompt: false) else { return false }
+
+        let systemWide = AXUIElementCreateSystemWide()
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focusedRef else {
+            return false
+        }
+        let element = focusedRef as! AXUIElement
+
+        // 1. Check standard editable roles
+        var roleRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
+           let role = roleRef as? String {
+            let editableRoles: Set<String> = [
+                kAXTextFieldRole as String,
+                kAXTextAreaRole as String,
+                kAXComboBoxRole as String,
+                "AXSearchField"
+            ]
+            if editableRoles.contains(role) {
+                return true
+            }
+        }
+
+        // 2. Check Chromium/Electron/WebKit "AXEditable" attribute
+        var editableRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editableRef) == .success,
+           let isEditable = editableRef as? Bool, isEditable {
+            return true
+        }
+
+        // 3. Check if AXValue or AXSelectedText is directly settable on the focused element
+        var valueSettable = DarwinBoolean(false)
+        if AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &valueSettable) == .success,
+           valueSettable.boolValue {
+            return true
+        }
+
+        var selectedSettable = DarwinBoolean(false)
+        if AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &selectedSettable) == .success,
+           selectedSettable.boolValue {
+            return true
+        }
+
+        return false
+    }
+
     /// Returns the currently focused AXUIElement and its string value (skipping password fields).
     public static func readFocusedElementAndValue() -> (element: AXUIElement, text: String)? {
         guard isAccessibilityTrusted(prompt: false) else { return nil }

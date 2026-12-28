@@ -266,7 +266,7 @@ final class AppState: ObservableObject {
     }
 
     // Navigation & selection
-    @Published var selectedSection: SidebarSection = .dictations
+    @Published var selectedSection: SidebarSection = .meetings
     @Published var selectedDictationId: Int64?
     @Published var searchQuery: String = ""
     @Published var isSidebarVisible: Bool = true
@@ -965,21 +965,28 @@ final class AppState: ObservableObject {
         hudController.hide()
 
         let isSelfFrontmost = snapshot.appBundleId == Bundle.main.bundleIdentifier
-        if autoPasteEnabled && !isSelfFrontmost {
+        let canPasteIntoInput = autoPasteEnabled && !isSelfFrontmost && SmartContextReader.hasEditableFocusedInput()
+
+        if canPasteIntoInput {
             let outcome = TextInjector.inject(finalText, restoreClipboard: true)
-            if outcome == .copiedOnly {
-                showHUDToast("Скопировано в буфер (включите Accessibility для автовставки)")
-            } else if autoLearnEnabled {
-                editWatcher.beginWatching(
-                    dictationId: savedRecord.id,
-                    insertedText: finalText,
-                    appBundleId: bundleId
-                )
+            if outcome == .pasted {
+                // Silent success when pasted directly into an active input (no HUD toast!)
+                if autoLearnEnabled {
+                    editWatcher.beginWatching(
+                        dictationId: savedRecord.id,
+                        insertedText: finalText,
+                        appBundleId: bundleId
+                    )
+                }
+            } else {
+                // Fallback: copied to clipboard -> notify in the HUD spot
+                showHUDToast("Текст скопирован в буфер")
             }
-        } else if !isSelfFrontmost {
+        } else {
+            // No editable input focused (or auto-paste disabled) -> copy to clipboard and show compact HUD pill
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(finalText, forType: .string)
-            showHUDToast("Скопировано в буфер обмена")
+            showHUDToast("Текст скопирован в буфер")
         }
     }
 
