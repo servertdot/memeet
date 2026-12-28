@@ -251,4 +251,80 @@ final class MeMeetCoreTests: XCTestCase {
         let simDiff = SpeakerEmbedder.cosineSimilarity(embA1, embB)
         XCTAssertGreaterThan(simSame, simDiff, "Expected same-pitch voice similarity (\(simSame)) > different-pitch (\(simDiff))")
     }
+
+    func testCoreMLWeSpeakerDurationInvarianceOnRealMacOSVoices() throws {
+        let repoModels = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("models")
+            .path
+        let paths = ModelPaths(directory: repoModels)
+        try XCTSkipUnless(paths.hasDiarizationModels, "CoreML diarization models not downloaded")
+        guard let embedder = SpeakerEmbedder(paths: paths) else {
+            XCTFail("Failed to load SpeakerEmbedder")
+            return
+        }
+
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("memeet-voice-cal-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        func synth16k(voice: String, text: String, name: String) throws -> [Float] {
+            let aiff = tmp.appendingPathComponent("\(name).aiff")
+            let wav = tmp.appendingPathComponent("\(name).wav")
+            let say = Process()
+            say.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+            say.arguments = ["-v", voice, "-o", aiff.path, text]
+            try say.run(); say.waitUntilExit()
+            guard say.terminationStatus == 0 else { throw NSError(domain: "say", code: Int(say.terminationStatus)) }
+
+            let conv = Process()
+            conv.executableURL = URL(fileURLWithPath: "/usr/bin/afconvert")
+            conv.arguments = ["-f", "WAVE", "-d", "LEF32@16000", "-c", "1", aiff.path, wav.path]
+            try conv.run(); conv.waitUntilExit()
+            guard conv.terminationStatus == 0 else { throw NSError(domain: "afconvert", code: Int(conv.terminationStatus)) }
+
+            let data = try Data(contentsOf: wav)
+            // Parse WAV 'data' chunk offset safely
+            var offset = 12
+            while offset + 8 <= data.count {
+                let id = String(bytes: data[offset..<(offset + 4)], encoding: .ascii) ?? ""
+                let size = Int(data.subdata(in: (offset + 4)..<(offset + 8)).withUnsafeBytes { $0.load(as: UInt32.self) })
+                if id == "data" {
+                    let start = offset + 8
+                    let end = min(data.count, start + size)
+                    let count = (end - start) / 4
+                    return data[start..<end].withUnsafeBytes { Array($0.bindMemory(to: Float.self).prefix(count)) }
+                }
+                offset += 8 + size + (size % 2)
+            }
+            return []
+        }
+
+        // Voice A short (~1.5s) vs Voice A long (~6.5s) vs Voice B short (~1.5s) vs Voice B long (~6.5s)
+        guard let aShort = try? synth16k(voice: "Samantha", text: "Hello there, testing short clip.", name: "a_short"),
+              let aLong = try? synth16k(voice: "Samantha", text: "Hello there, today we are testing speaker diarization with a much longer sentence to verify that clip length does not change the voice embedding at all.", name: "a_long"),
+              let bShort = try? synth16k(voice: "Daniel", text: "Good evening, testing another voice.", name: "b_short"),
+              let bLong = try? synth16k(voice: "Daniel", text: "Good evening everyone, I am speaking a much longer paragraph right now so we can compare my voiceprint across both short and long turns cleanly.", name: "b_long"),
+              !aShort.isEmpty, !bShort.isEmpty else {
+            throw XCTSkip("macOS voices Samantha/Daniel not installed")
+        }
+
+        let eAS = try XCTUnwrap(embedder.extractEmbedding(samples: aShort))
+        let eAL = try XCTUnwrap(embedder.extractEmbedding(samples: aLong))
+        let eBS = try XCTUnwrap(embedder.extractEmbedding(samples: bShort))
+        let eBL = try XCTUnwrap(embedder.extractEmbedding(samples: bLong))
+
+        let simAA = SpeakerEmbedder.cosineSimilarity(eAS, eAL)
+        let simBB = SpeakerEmbedder.cosineSimilarity(eBS, eBL)
+        let simAB1 = SpeakerEmbedder.cosineSimilarity(eAS, eBS)
+        let simAB2 = SpeakerEmbedder.cosineSimilarity(eAL, eBL)
+        print(String(format: "CALIBRATION: AA=%.3f BB=%.3f AB_short=%.3f AB_long=%.3f", simAA, simBB, simAB1, simAB2))
+
+        XCTAssertGreaterThan(simAA, 0.50, "Same speaker short vs long should be high (got \(simAA))")
+        XCTAssertGreaterThan(simBB, 0.50, "Same speaker short vs long should be high (got \(simBB))")
+        XCTAssertLessThan(simAB1, simAA - 0.15, "Different speakers should separate clearly (AB=\(simAB1) vs AA=\(simAA))")
+        XCTAssertLessThan(simAB2, simBB - 0.15, "Different speakers should separate clearly (AB=\(simAB2) vs BB=\(simBB))")
+    }
 }

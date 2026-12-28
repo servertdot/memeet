@@ -554,29 +554,38 @@ struct MeetingDetailView: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(MeMeetTheme.textSecondary)
 
-            HStack(spacing: 6) {
-                ForEach(unnamedRemoteClusters) { cluster in
-                    let color = MeMeetTheme.speakerColor(clusterId: cluster.id, channel: cluster.channel)
-                    Button {
-                        if let firstSeg = appState.activeMeetingSegments.first(where: { $0.speakerClusterId == cluster.id }) {
-                            selectedTab = .transcript
-                            speakerNameDraft = cluster.label
-                            rememberVoiceToggle = cluster.hasEmbeddings
-                            activeSpeakerPopoverSegmentId = firstSeg.id
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(unnamedRemoteClusters) { cluster in
+                        let color = MeMeetTheme.speakerColor(clusterId: cluster.id, channel: cluster.channel)
+                        Button {
+                            if let firstSeg = appState.activeMeetingSegments.first(where: { $0.speakerClusterId == cluster.id }) {
+                                selectedTab = .transcript
+                                speakerNameDraft = cluster.label
+                                rememberVoiceToggle = cluster.hasEmbeddings
+                                activeSpeakerPopoverSegmentId = firstSeg.id
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle().fill(color).frame(width: 6, height: 6)
+                                Text(cluster.label)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule()
+                                    .fill(Color.white.opacity(0.08))
+                                    .overlay(Capsule().stroke(color.opacity(0.55), lineWidth: 1))
+                            )
                         }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Circle().fill(color).frame(width: 6, height: 6)
-                            Text(cluster.label)
-                                .font(.system(size: 11.5, weight: .semibold))
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(MeMeetTheme.accentBlue))
+                        .buttonStyle(.plain)
+                        .fixedSize()
                     }
-                    .buttonStyle(.plain)
                 }
+                .padding(.vertical, 1)
             }
         }
         .padding(12)

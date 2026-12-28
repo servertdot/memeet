@@ -43,10 +43,10 @@ public final class SpeakerDiarizer: @unchecked Sendable {
     private var lastAssignment: SpeakerAssignment?
 
     public init(
-        profileMatchThreshold: Float = 0.60,
-        onlineClusterThreshold: Float = 0.50,
-        postMergeThreshold: Float = 0.56,
-        minDurationForNewClusterSec: Double = 0.90
+        profileMatchThreshold: Float = 0.52,
+        onlineClusterThreshold: Float = 0.45,
+        postMergeThreshold: Float = 0.48,
+        minDurationForNewClusterSec: Double = 1.20
     ) {
         self.profileMatchThreshold = profileMatchThreshold
         self.onlineClusterThreshold = onlineClusterThreshold
