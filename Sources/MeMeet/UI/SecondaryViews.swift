@@ -413,7 +413,7 @@ struct SettingsView: View {
 
                     settingsRow(
                         "Свободные руки (Toggle)",
-                        subtitle: "Нажмите один раз и уберите руки — нажмите снова или ✓ на HUD"
+                        subtitle: "Нажмите один раз — завершить можно повторно, одиночным тапом модификатора или ✓"
                     ) {
                         HotkeyRecorderButton(
                             binding: $appState.toggleHotkey,
@@ -421,6 +421,18 @@ struct SettingsView: View {
                         ) { recording in
                             appState.isRecordingShortcut = recording
                         }
+                    }
+
+                    Divider().overlay(MeMeetTheme.border)
+
+                    settingsRow(
+                        "Отмена диктовки по Esc",
+                        subtitle: "Нажатие Esc во время речи отменяет диктовку без вставки текста"
+                    ) {
+                        Toggle("", isOn: $appState.cancelDictationWithEscape)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .fixedSize()
                     }
                 }
 

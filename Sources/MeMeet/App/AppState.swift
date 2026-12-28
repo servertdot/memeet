@@ -278,8 +278,17 @@ final class AppState: ObservableObject {
 
     // Engine & live dictation state
     @Published var engineStatus: EngineStatus = .loading
-    @Published var dictationPhase: DictationPhase = .idle
-    @Published var activeDictationTrigger: DictationTrigger = .handsFree
+    @Published var dictationPhase: DictationPhase = .idle {
+        didSet {
+            hotkeyManager.isDictationActive = (dictationPhase == .recording)
+            hotkeyManager.isHandsFreeActive = (dictationPhase == .recording && activeDictationTrigger == .handsFree)
+        }
+    }
+    @Published var activeDictationTrigger: DictationTrigger = .handsFree {
+        didSet {
+            hotkeyManager.isHandsFreeActive = (dictationPhase == .recording && activeDictationTrigger == .handsFree)
+        }
+    }
     @Published var waveformBars: [Float] = Array(repeating: 0.14, count: 9)
     @Published var liveCommittedText: String = ""
     @Published var livePartialText: String = ""
@@ -367,6 +376,12 @@ final class AppState: ObservableObject {
     @Published var dictationDuckVolumePercent: Double {
         didSet { UserDefaults.standard.set(dictationDuckVolumePercent, forKey: "memeet.duckVolumePercent") }
     }
+    @Published var cancelDictationWithEscape: Bool {
+        didSet {
+            UserDefaults.standard.set(cancelDictationWithEscape, forKey: "memeet.cancelWithEscape")
+            hotkeyManager.cancelWithEscapeEnabled = cancelDictationWithEscape
+        }
+    }
 
     private let asrWorker = ASRSessionWorker()
     private let database: MeMeetDatabase?
@@ -398,6 +413,7 @@ final class AppState: ObservableObject {
         self.autoPasteEnabled = ud.object(forKey: "memeet.autoPaste") as? Bool ?? true
         self.showLiveCaptionAboveHUD = ud.object(forKey: "memeet.showLiveCaption") as? Bool ?? true
         self.dictationDuckVolumePercent = ud.object(forKey: "memeet.duckVolumePercent") as? Double ?? 5.0
+        self.cancelDictationWithEscape = ud.object(forKey: "memeet.cancelWithEscape") as? Bool ?? true
 
         let loadedLLM: LLMConfiguration
         if let data = ud.data(forKey: "memeet.llmConfig"),
@@ -643,15 +659,31 @@ final class AppState: ObservableObject {
         hudController.attach(appState: self)
 
         hotkeyManager.onToggle = { [weak self] in
-            Task { @MainActor in self?.toggleDictation() }
+            Task { @MainActor in self?.handleToggleShortcut() }
         }
         hotkeyManager.onPushToTalkStart = { [weak self] in
             Task { @MainActor in self?.startDictation(trigger: .pushToTalk) }
         }
         hotkeyManager.onPushToTalkStop = { [weak self] in
-            Task { @MainActor in self?.finishDictation() }
+            Task { @MainActor in
+                guard let self, self.activeDictationTrigger == .pushToTalk else { return }
+                self.finishDictation()
+            }
         }
-        hotkeyManager.configure(pushToTalk: pushToTalkHotkey, toggle: toggleHotkey)
+        hotkeyManager.onHandsFreeQuickFinish = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.dictationPhase == .recording, self.activeDictationTrigger == .handsFree else { return }
+                self.finishDictation()
+            }
+        }
+        hotkeyManager.onCancel = { [weak self] in
+            Task { @MainActor in self?.cancelDictation() }
+        }
+        hotkeyManager.configure(
+            pushToTalk: pushToTalkHotkey,
+            toggle: toggleHotkey,
+            cancelWithEscape: cancelDictationWithEscape
+        )
 
         micCapture.onWaveformBars = { [weak self] bars in
             DispatchQueue.main.async {
@@ -769,6 +801,22 @@ final class AppState: ObservableObject {
     }
 
     // MARK: - Dictation Lifecycle
+
+    func handleToggleShortcut() {
+        switch dictationPhase {
+        case .idle:
+            startDictation(trigger: .handsFree)
+        case .recording:
+            if activeDictationTrigger == .pushToTalk {
+                // Holding Push-to-Talk and pressing Toggle (e.g. Right ⌥ + Space) smoothly locks into Hands-Free!
+                activeDictationTrigger = .handsFree
+            } else {
+                finishDictation()
+            }
+        case .finalizing:
+            break
+        }
+    }
 
     func toggleDictation() {
         switch dictationPhase {

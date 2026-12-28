@@ -2,12 +2,12 @@ import Foundation
 import AppKit
 import Carbon
 
-/// Supports TWO simultaneous customizable global shortcuts:
+/// Supports TWO simultaneous customizable global shortcuts + Granola-style ergonomics:
 /// 1. `pushToTalkBinding`: Hold to dictate, release to finish & paste.
-/// 2. `toggleBinding`: Press once to start hands-free dictation, press again (or click ✓) to finish & paste.
-///
-/// Works for both key combinations (via Carbon RegisterEventHotKey so keystrokes don't leak into active apps)
-/// and standalone modifier keys like Right Option / Right Command (via NSEvent flagsChanged monitors).
+/// 2. `toggleBinding`: Press once to start hands-free dictation; press again OR tap the shortcut's
+///    modifier key / Push-to-Talk key cleanly once to finish & paste!
+/// 3. Dynamic `Esc` cancel hotkey registered ONLY while dictation is active (so Escape is cleanly
+///    swallowed during dictation without closing dialogs in other apps, and untouched when idle).
 public final class GlobalHotkeyManager: @unchecked Sendable {
     public var pushToTalkBinding: HotkeyBinding? {
         didSet { reconfigure() }
@@ -15,15 +15,41 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     public var toggleBinding: HotkeyBinding? {
         didSet { reconfigure() }
     }
+    public var cancelWithEscapeEnabled: Bool = true {
+        didSet { updateEscapeHotKey() }
+    }
     /// Set true while the user is recording a new shortcut in Settings so hotkeys don't trigger mid-bind.
     public var isSuspended: Bool = false
+
+    /// Updated by AppState as dictation enters/leaves active states.
+    public var isDictationActive: Bool = false {
+        didSet {
+            if isDictationActive != oldValue {
+                updateEscapeHotKey()
+            }
+        }
+    }
+    public var isHandsFreeActive: Bool = false {
+        didSet {
+            if isHandsFreeActive && !oldValue {
+                handsFreeStartedUptime = ProcessInfo.processInfo.systemUptime
+                pendingHandsFreeQuickStopKeyCode = nil
+                modifierInterruptedByOtherKey = false
+            } else if !isHandsFreeActive {
+                pendingHandsFreeQuickStopKeyCode = nil
+            }
+        }
+    }
 
     public var onPushToTalkStart: (() -> Void)?
     public var onPushToTalkStop: (() -> Void)?
     public var onToggle: (() -> Void)?
+    public var onHandsFreeQuickFinish: (() -> Void)?
+    public var onCancel: (() -> Void)?
 
     private var pttHotKeyRef: EventHotKeyRef?
     private var toggleHotKeyRef: EventHotKeyRef?
+    private var escHotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
 
     private var globalFlagsMonitor: Any?
@@ -35,11 +61,14 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     private var isPTTModifierHeld = false
     private var isToggleModifierHeld = false
     private var modifierInterruptedByOtherKey = false
+    private var handsFreeStartedUptime: TimeInterval = 0
+    private var pendingHandsFreeQuickStopKeyCode: UInt16?
 
     private static weak var activeInstance: GlobalHotkeyManager?
     private static let signature: OSType = 0x4D4D4554 // 'MMET'
     private static let pttHotKeyID: UInt32 = 1
     private static let toggleHotKeyID: UInt32 = 2
+    private static let escHotKeyID: UInt32 = 3
 
     public init() {
         Self.activeInstance = self
@@ -49,15 +78,17 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         tearDown()
     }
 
-    public func configure(pushToTalk: HotkeyBinding?, toggle: HotkeyBinding?) {
+    public func configure(pushToTalk: HotkeyBinding?, toggle: HotkeyBinding?, cancelWithEscape: Bool = true) {
         self.pushToTalkBinding = pushToTalk
         self.toggleBinding = toggle
+        self.cancelWithEscapeEnabled = cancelWithEscape
         reconfigure()
     }
 
     public func tearDown() {
         if let ref = pttHotKeyRef { UnregisterEventHotKey(ref); pttHotKeyRef = nil }
         if let ref = toggleHotKeyRef { UnregisterEventHotKey(ref); toggleHotKeyRef = nil }
+        if let ref = escHotKeyRef { UnregisterEventHotKey(ref); escHotKeyRef = nil }
         if let handler = eventHandlerRef { RemoveEventHandler(handler); eventHandlerRef = nil }
         if let m = globalFlagsMonitor { NSEvent.removeMonitor(m); globalFlagsMonitor = nil }
         if let m = localFlagsMonitor { NSEvent.removeMonitor(m); localFlagsMonitor = nil }
@@ -67,28 +98,37 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         isPTTModifierHeld = false
         isToggleModifierHeld = false
         modifierInterruptedByOtherKey = false
+        pendingHandsFreeQuickStopKeyCode = nil
     }
 
     private func reconfigure() {
         tearDown()
         Self.activeInstance = self
 
-        let needsCarbon = (pushToTalkBinding?.isModifierOnly == false) || (toggleBinding?.isModifierOnly == false)
-        if needsCarbon {
-            installCarbonHandler()
-            if let ptt = pushToTalkBinding, !ptt.isModifierOnly {
-                let id = EventHotKeyID(signature: Self.signature, id: Self.pttHotKeyID)
-                RegisterEventHotKey(UInt32(ptt.keyCode), ptt.carbonModifiers, id, GetApplicationEventTarget(), 0, &pttHotKeyRef)
-            }
-            if let tog = toggleBinding, !tog.isModifierOnly, tog != pushToTalkBinding {
-                let id = EventHotKeyID(signature: Self.signature, id: Self.toggleHotKeyID)
-                RegisterEventHotKey(UInt32(tog.keyCode), tog.carbonModifiers, id, GetApplicationEventTarget(), 0, &toggleHotKeyRef)
-            }
+        installCarbonHandler()
+        if let ptt = pushToTalkBinding, !ptt.isModifierOnly {
+            let id = EventHotKeyID(signature: Self.signature, id: Self.pttHotKeyID)
+            RegisterEventHotKey(UInt32(ptt.keyCode), ptt.carbonModifiers, id, GetApplicationEventTarget(), 0, &pttHotKeyRef)
         }
+        if let tog = toggleBinding, !tog.isModifierOnly, tog != pushToTalkBinding {
+            let id = EventHotKeyID(signature: Self.signature, id: Self.toggleHotKeyID)
+            RegisterEventHotKey(UInt32(tog.keyCode), tog.carbonModifiers, id, GetApplicationEventTarget(), 0, &toggleHotKeyRef)
+        }
+        updateEscapeHotKey()
 
-        let needsModifierMonitor = (pushToTalkBinding?.isModifierOnly == true) || (toggleBinding?.isModifierOnly == true)
-        if needsModifierMonitor {
-            installModifierMonitors()
+        // Always install modifier monitors so both modifier-only shortcuts AND Granola-style single-modifier
+        // finish in Hands-Free mode work seamlessly.
+        installModifierMonitors()
+    }
+
+    private func updateEscapeHotKey() {
+        if let ref = escHotKeyRef {
+            UnregisterEventHotKey(ref)
+            escHotKeyRef = nil
+        }
+        if isDictationActive && cancelWithEscapeEnabled && !isSuspended {
+            let id = EventHotKeyID(signature: Self.signature, id: Self.escHotKeyID)
+            RegisterEventHotKey(UInt32(kVK_Escape), 0, id, GetApplicationEventTarget(), 0, &escHotKeyRef)
         }
     }
 
@@ -126,6 +166,10 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
                     if kind == UInt32(kEventHotKeyPressed) {
                         DispatchQueue.main.async { mgr.onToggle?() }
                     }
+                } else if hkID.id == GlobalHotkeyManager.escHotKeyID {
+                    if kind == UInt32(kEventHotKeyPressed) {
+                        DispatchQueue.main.async { mgr.onCancel?() }
+                    }
                 }
                 return noErr
             },
@@ -147,11 +191,12 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
             return event
         }
 
-        // Track if another regular key was pressed while holding a modifier (so Right ⌥ + A doesn't fire toggle)
+        // Track if another regular key was pressed while holding a modifier (so ⌘+C / ⌥+A never falsely triggers stop)
         let keyDownHandler: (NSEvent) -> Void = { [weak self] _ in
             guard let self else { return }
-            if self.isToggleModifierHeld {
+            if self.isToggleModifierHeld || self.pendingHandsFreeQuickStopKeyCode != nil {
                 self.modifierInterruptedByOtherKey = true
+                self.pendingHandsFreeQuickStopKeyCode = nil
             }
         }
         globalKeyDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: keyDownHandler)
@@ -180,6 +225,28 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     private func handleFlagsChanged(_ event: NSEvent) {
         let code = event.keyCode
         let isPressed = Self.isModifierKeyPressed(keyCode: code, flags: event.modifierFlags)
+
+        // 0. Granola-style quick single-modifier tap to finish Hands-Free dictation!
+        //    e.g., started Hands-Free with ⌘+Space or ⌥+Space -> later tap ⌘ or ⌥ (or PTT modifier) once to finish.
+        if isHandsFreeActive && isHandsFreeQuickStopModifier(keyCode: code) {
+            let now = ProcessInfo.processInfo.systemUptime
+            if isPressed {
+                // Only arm on a fresh press at least 0.35s after Hands-Free began (ignoring release of start chord)
+                if now - handsFreeStartedUptime >= 0.35 {
+                    pendingHandsFreeQuickStopKeyCode = code
+                    modifierInterruptedByOtherKey = false
+                }
+            } else if pendingHandsFreeQuickStopKeyCode == code {
+                pendingHandsFreeQuickStopKeyCode = nil
+                if !modifierInterruptedByOtherKey {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onHandsFreeQuickFinish?()
+                    }
+                }
+                modifierInterruptedByOtherKey = false
+            }
+            return
+        }
 
         // 1. Push-to-Talk standalone modifier
         if let ptt = pushToTalkBinding, ptt.isModifierOnly, ptt.keyCode == code {
@@ -211,6 +278,26 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
                     self.modifierInterruptedByOtherKey = false
                 }
             }
+        }
+    }
+
+    /// Returns true if `keyCode` is either the Push-to-Talk modifier OR a modifier used in `toggleBinding`
+    /// (for example, tapping `⌘` finishes a `⌘ Space` hands-free session, tapping `⌥` finishes `⌥ Space`).
+    private func isHandsFreeQuickStopModifier(keyCode: UInt16) -> Bool {
+        if let ptt = pushToTalkBinding, ptt.isModifierOnly, ptt.keyCode == keyCode {
+            return true
+        }
+        guard let tog = toggleBinding else { return false }
+        if tog.isModifierOnly && tog.keyCode == keyCode {
+            return true
+        }
+        let mods = tog.modifierFlagsRaw
+        switch keyCode {
+        case 54, 55: return (mods & (1 << 20)) != 0 // Command
+        case 58, 61: return (mods & (1 << 19)) != 0 // Option
+        case 59, 62: return (mods & (1 << 18)) != 0 // Control
+        case 56, 60: return (mods & (1 << 17)) != 0 // Shift
+        default: return false
         }
     }
 
