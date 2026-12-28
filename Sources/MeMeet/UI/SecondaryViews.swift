@@ -533,6 +533,18 @@ struct SettingsView: View {
                     .toggleStyle(.switch)
                     .fixedSize()
             }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                "Show meeting overlay",
+                subtitle: "Плавающая панель поверх всех окон во время созвона с паузой, стопом и живым транскриптом"
+            ) {
+                Toggle("", isOn: $appState.showMeetingOverlay)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .fixedSize()
+            }
         }
 
         settingsSection("Самообучение и вставка") {

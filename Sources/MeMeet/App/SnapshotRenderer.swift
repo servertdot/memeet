@@ -87,6 +87,28 @@ enum SnapshotRenderer {
         )
         state.hudToast = nil
 
+        // 5. Floating Meeting Overlay (expanded upward live transcript + control pill)
+        state.isMeetingRecording = true
+        state.activeRecordingMeetingId = 1
+        state.meetingElapsedSeconds = 252
+        state.liveMeetingMeLevel = 0.72
+        state.liveMeetingRemoteLevel = 0.45
+        state.liveRecordingSegments = state.activeMeetingSegments
+        state.liveMeetingRemotePartial = "Да, и очень удобно, что окно открывается вверх прямо над панелью..."
+        state.meetingOverlayMode = .expanded
+        let overlayView = ZStack {
+            Color(hex: 0x0E0F18)
+            MeetingOverlayRootView(appState: state)
+        }
+        .preferredColorScheme(.dark)
+        .frame(width: 410, height: 430)
+        renderToPNG(
+            view: overlayView,
+            size: NSSize(width: 410, height: 430),
+            to: outDir.appendingPathComponent("memeet-meeting-overlay.png")
+        )
+        state.isMeetingRecording = false
+
         return true
     }
 

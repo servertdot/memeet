@@ -55,6 +55,16 @@ struct MenuBarContentView: View {
             NSApp.activate(ignoringOtherApps: true)
         }
 
+        if appState.isMeetingRecording {
+            Button(appState.isMeetingPaused ? "Продолжить запись созвона" : "Пауза записи созвона") {
+                appState.toggleMeetingPause()
+            }
+
+            Button(appState.showMeetingOverlay ? "Скрыть плавающий оверлей" : "Показать плавающий оверлей") {
+                appState.showMeetingOverlay.toggle()
+            }
+        }
+
         Divider()
 
         Menu("Язык: \(appState.languageMode.displayName)") {

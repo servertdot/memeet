@@ -315,10 +315,19 @@ final class AppState: ObservableObject {
     @Published var meetings: [MeetingRecord] = []
     @Published var selectedMeetingId: Int64?
     @Published var activeMeetingSegments: [MeetingSegment] = []
+    @Published var liveRecordingSegments: [MeetingSegment] = []
     @Published var speakerProfiles: [SpeakerProfile] = []
     @Published var isDiarizationReady: Bool = false
     @Published var isMeetingRecording: Bool = false
+    @Published var isMeetingPaused: Bool = false
     @Published var activeRecordingMeetingId: Int64?
+    @Published var meetingOverlayMode: MeetingOverlayMode = .pill {
+        didSet {
+            if isMeetingRecording && showMeetingOverlay {
+                meetingOverlayController.updateSize(for: meetingOverlayMode, animated: true)
+            }
+        }
+    }
     @Published var liveMeetingMePartial: String = ""
     @Published var liveMeetingRemotePartial: String = ""
     @Published var liveMeetingMeLevel: Float = 0
@@ -393,6 +402,18 @@ final class AppState: ObservableObject {
     @Published var dictationDuckVolumePercent: Double {
         didSet { UserDefaults.standard.set(dictationDuckVolumePercent, forKey: "memeet.duckVolumePercent") }
     }
+    @Published var showMeetingOverlay: Bool {
+        didSet {
+            UserDefaults.standard.set(showMeetingOverlay, forKey: "memeet.showMeetingOverlay")
+            if isMeetingRecording {
+                if showMeetingOverlay {
+                    meetingOverlayController.show()
+                } else {
+                    meetingOverlayController.hide()
+                }
+            }
+        }
+    }
 
     private let asrWorker = ASRSessionWorker()
     private let database: MeMeetDatabase?
@@ -411,6 +432,7 @@ final class AppState: ObservableObject {
     private var activeSessionGeneration: UInt64 = 0
 
     let hudController = FloatingHUDController()
+    let meetingOverlayController = MeetingOverlayController()
     private var permissionTimer: Timer?
     private var toastDismissWorkItem: DispatchWorkItem?
 
@@ -425,6 +447,7 @@ final class AppState: ObservableObject {
         self.autoPasteEnabled = ud.object(forKey: "memeet.autoPaste") as? Bool ?? true
         self.showLiveCaptionAboveHUD = ud.object(forKey: "memeet.showLiveCaption") as? Bool ?? true
         self.dictationDuckVolumePercent = ud.object(forKey: "memeet.duckVolumePercent") as? Double ?? 5.0
+        self.showMeetingOverlay = ud.object(forKey: "memeet.showMeetingOverlay") as? Bool ?? true
 
         let loadedLLM: LLMConfiguration
         if let data = ud.data(forKey: "memeet.llmConfig"),
@@ -609,6 +632,11 @@ final class AppState: ObservableObject {
         return meetings.first(where: { $0.id == id }) ?? filteredMeetings.first
     }
 
+    var activeRecordingMeeting: MeetingRecord? {
+        guard let id = activeRecordingMeetingId else { return nil }
+        return meetings.first(where: { $0.id == id })
+    }
+
     // MARK: - Setup & Permissions
 
     func refreshPermissions() {
@@ -668,6 +696,7 @@ final class AppState: ObservableObject {
 
     private func configureCallbacks() {
         hudController.attach(appState: self)
+        meetingOverlayController.attach(appState: self)
 
         hotkeyManager.onToggle = { [weak self] in
             Task { @MainActor in self?.handleToggleShortcut() }
@@ -1149,23 +1178,41 @@ final class AppState: ObservableObject {
             selectedMeetingId = saved.id
             selectedSection = .meetings
             isMeetingRecording = true
+            isMeetingPaused = false
+            liveRecordingSegments = []
             meetingStartedAt = Date()
             meetingElapsedSeconds = 0
             liveMeetingMePartial = ""
             liveMeetingRemotePartial = ""
             summaryError = nil
+            meetingOverlayMode = .pill
+            if showMeetingOverlay {
+                meetingOverlayController.show()
+            }
             reloadData()
 
             meetingTimer?.invalidate()
             meetingTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, let start = self.meetingStartedAt else { return }
-                    self.meetingElapsedSeconds = Int(Date().timeIntervalSince(start))
+                    guard let self, self.isMeetingRecording, !self.isMeetingPaused else { return }
+                    self.meetingElapsedSeconds += 1
                 }
             }
         } catch {
             try? database.deleteMeeting(id: saved.id)
             showHUDToast("Не удалось начать запись созвона: \(error.localizedDescription)")
+        }
+    }
+
+    func toggleMeetingPause() {
+        guard isMeetingRecording else { return }
+        isMeetingPaused.toggle()
+        meetingRecorder.setPaused(isMeetingPaused)
+        if isMeetingPaused {
+            liveMeetingMePartial = ""
+            liveMeetingRemotePartial = ""
+            liveMeetingMeLevel = 0
+            liveMeetingRemoteLevel = 0
         }
     }
 
@@ -1175,14 +1222,15 @@ final class AppState: ObservableObject {
         meetingTimer = nil
 
         let meetingId = activeRecordingMeetingId
-        let started = meetingStartedAt ?? Date()
-        let durationMs = max(1000, Int(Date().timeIntervalSince(started) * 1000))
+        let durationMs = max(1000, meetingElapsedSeconds * 1000)
 
         isMeetingRecording = false
+        isMeetingPaused = false
         liveMeetingMePartial = ""
         liveMeetingRemotePartial = ""
         liveMeetingMeLevel = 0
         liveMeetingRemoteLevel = 0
+        meetingOverlayController.hide()
 
         let recorder = meetingRecorder
         let db = database
@@ -1217,6 +1265,13 @@ final class AppState: ObservableObject {
     private func handleCommittedMeetingSegment(_ segment: MeetingSegment) {
         guard let database else { return }
         if let saved = try? database.insertMeetingSegment(segment) {
+            if activeRecordingMeetingId == saved.meetingId {
+                liveRecordingSegments.append(saved)
+                liveRecordingSegments.sort {
+                    if $0.startSec != $1.startSec { return $0.startSec < $1.startSec }
+                    return $0.id < $1.id
+                }
+            }
             if selectedMeeting?.id == saved.meetingId {
                 activeMeetingSegments.append(saved)
                 activeMeetingSegments.sort {

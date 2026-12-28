@@ -360,11 +360,11 @@ struct MeetingDetailView: View {
         HStack(spacing: 12) {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(MeMeetTheme.recordRed)
+                    .fill(appState.isMeetingPaused ? MeMeetTheme.warningAmber : MeMeetTheme.recordRed)
                     .frame(width: 7, height: 7)
-                Text("REC \(LLMService.formatTimestamp(Double(appState.meetingElapsedSeconds)))")
+                Text("\(appState.isMeetingPaused ? "PAUSED" : "REC") \(LLMService.formatTimestamp(Double(appState.meetingElapsedSeconds)))")
                     .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(appState.isMeetingPaused ? MeMeetTheme.warningAmber : .white)
                     .lineLimit(1)
             }
             .fixedSize()
@@ -388,6 +388,18 @@ struct MeetingDetailView: View {
             )
 
             Spacer(minLength: 8)
+
+            Button {
+                appState.toggleMeetingPause()
+            } label: {
+                Image(systemName: appState.isMeetingPaused ? "play.fill" : "pause.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(appState.isMeetingPaused ? MeMeetTheme.recordGreen : MeMeetTheme.textPrimary)
+                    .frame(width: 26, height: 26)
+                    .background(Circle().fill(Color.white.opacity(0.08)))
+            }
+            .buttonStyle(.plain)
+            .help(appState.isMeetingPaused ? "Продолжить" : "Пауза")
 
             Button {
                 appState.stopMeeting()
@@ -414,7 +426,7 @@ struct MeetingDetailView: View {
                 .fill(MeMeetTheme.cardBg)
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(MeMeetTheme.recordRed.opacity(0.4), lineWidth: 1)
+                        .stroke((appState.isMeetingPaused ? MeMeetTheme.warningAmber : MeMeetTheme.recordRed).opacity(0.4), lineWidth: 1)
                 )
         )
     }

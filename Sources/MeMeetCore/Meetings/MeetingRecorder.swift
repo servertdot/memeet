@@ -116,6 +116,9 @@ public final class MeetingRecorder: @unchecked Sendable {
     private var savedProfiles: [SpeakerProfile] = []
     private var speakerEmbedder: SpeakerEmbedder?
     private var isRecording = false
+    private var paused = false
+    private var pausedAccumulatedSec: TimeInterval = 0
+    private var pauseStartedUptime: TimeInterval?
 
     // Rolling audio ring buffer for remote channel (~45 s @ 16 kHz) so we can slice exact speech clips for WeSpeaker
     private var remoteAudioBuffer: [Float] = []
@@ -144,6 +147,9 @@ public final class MeetingRecorder: @unchecked Sendable {
         self.remoteCommittedWordCount = 0
         self.echoDeduplicator.reset()
         self.diarizer.reset()
+        self.paused = false
+        self.pausedAccumulatedSec = 0
+        self.pauseStartedUptime = nil
         remoteQueue.sync {
             self.remoteAudioBuffer.removeAll(keepingCapacity: true)
             self.remoteAudioBaseSample = 0
@@ -164,19 +170,23 @@ public final class MeetingRecorder: @unchecked Sendable {
 
         // Wire Microphone -> Channel A ("Я")
         micCapture.onWaveformBars = { [weak self] bars in
+            guard let self, !self.paused else { return }
             let avg = bars.isEmpty ? 0 : bars.reduce(0, +) / Float(bars.count)
-            self?.onAudioLevel?(.me, avg)
+            self.onAudioLevel?(.me, avg)
         }
         micCapture.onAudioChunk = { [weak self] samples in
-            self?.handleAudio(channel: .me, samples: samples)
+            guard let self, !self.paused else { return }
+            self.handleAudio(channel: .me, samples: samples)
         }
 
         // Wire System Audio Process Tap -> Channel B ("Собеседник")
         systemTap.onLevel = { [weak self] level in
-            self?.onAudioLevel?(.remote, level)
+            guard let self, !self.paused else { return }
+            self.onAudioLevel?(.remote, level)
         }
         systemTap.onAudioChunk = { [weak self] samples in
-            self?.handleAudio(channel: .remote, samples: samples)
+            guard let self, !self.paused else { return }
+            self.handleAudio(channel: .remote, samples: samples)
         }
 
         try micCapture.start()
@@ -190,6 +200,21 @@ public final class MeetingRecorder: @unchecked Sendable {
         }
 
         isRecording = true
+    }
+
+    public func setPaused(_ pause: Bool) {
+        guard isRecording, pause != paused else { return }
+        paused = pause
+        if pause {
+            pauseStartedUptime = ProcessInfo.processInfo.systemUptime
+            onPartialText?(.me, "")
+            onPartialText?(.remote, "")
+            onAudioLevel?(.me, 0)
+            onAudioLevel?(.remote, 0)
+        } else if let pStart = pauseStartedUptime {
+            pausedAccumulatedSec += max(0, ProcessInfo.processInfo.systemUptime - pStart)
+            pauseStartedUptime = nil
+        }
     }
 
     public func stop(discardPending: Bool = false) {
