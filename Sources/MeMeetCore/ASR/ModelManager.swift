@@ -6,6 +6,8 @@ public struct ModelPaths: Sendable, Equatable {
     public let vadPath: String
     public let paraPath: String?
     public let lidPath: String?
+    public let fbankModelPath: String?
+    public let embeddingModelPath: String?
 
     public init(directory: String, asrFile: String = "en-ru-uk.tzf") {
         self.directory = directory
@@ -16,11 +18,22 @@ public struct ModelPaths: Sendable, Equatable {
         self.paraPath = FileManager.default.fileExists(atPath: para) ? para : nil
         let lid = base.appendingPathComponent("tinylid.bin").path
         self.lidPath = FileManager.default.fileExists(atPath: lid) ? lid : nil
+
+        let diarDir = base.appendingPathComponent("diarization")
+        let fbank = diarDir.appendingPathComponent("FBank.mlmodelc").path
+        let emb = diarDir.appendingPathComponent("Embedding.mlmodelc").path
+        let fm = FileManager.default
+        self.fbankModelPath = fm.fileExists(atPath: fbank) ? fbank : nil
+        self.embeddingModelPath = fm.fileExists(atPath: emb) ? emb : nil
     }
 
     public var isReady: Bool {
         let fm = FileManager.default
         return fm.fileExists(atPath: asrPath) && fm.fileExists(atPath: vadPath)
+    }
+
+    public var hasDiarizationModels: Bool {
+        fbankModelPath != nil && embeddingModelPath != nil
     }
 }
 

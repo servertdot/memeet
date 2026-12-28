@@ -159,4 +159,96 @@ final class MeMeetCoreTests: XCTestCase {
         XCTAssertEqual(LLMService.formatTimestamp(125), "02:05")
         XCTAssertEqual(LLMService.formatTimestamp(3665), "1:01:05")
     }
+
+    func testSpeakerDiarizerClusteringAndVoiceProfiles() throws {
+        // Synthetic orthogonal 256-dim speaker clusters for deterministic clustering + profile matching
+        var spkA = [Float](repeating: 0, count: 256)
+        spkA[0] = 0.95; spkA[1] = 0.31
+        spkA = SpeakerEmbedder.l2Normalize(spkA)
+
+        var spkA2 = [Float](repeating: 0, count: 256)
+        spkA2[0] = 0.92; spkA2[1] = 0.39
+        spkA2 = SpeakerEmbedder.l2Normalize(spkA2)
+
+        var spkB = [Float](repeating: 0, count: 256)
+        spkB[10] = 0.96; spkB[11] = 0.28
+        spkB = SpeakerEmbedder.l2Normalize(spkB)
+
+        let diarizer = SpeakerDiarizer()
+        let a1 = diarizer.assignOnline(embedding: spkA, durationSec: 3.0, savedProfiles: [])
+        let b1 = diarizer.assignOnline(embedding: spkB, durationSec: 3.0, savedProfiles: [])
+        let a2 = diarizer.assignOnline(embedding: spkA2, durationSec: 2.5, savedProfiles: [])
+        let shortInterjection = diarizer.assignOnline(embedding: nil, durationSec: 0.4, savedProfiles: [])
+
+        XCTAssertEqual(a1.clusterId, a2.clusterId)
+        XCTAssertNotEqual(a1.clusterId, b1.clusterId)
+        XCTAssertEqual(shortInterjection.clusterId, a2.clusterId)
+
+        // Save Speaker A as "Саша" in SQLite and verify automatic recognition in post-meeting refinement
+        let tmpPath = NSTemporaryDirectory() + "memeet-profiles-\(UUID().uuidString).sqlite"
+        defer { try? FileManager.default.removeItem(atPath: tmpPath) }
+        let db = try MeMeetDatabase(path: tmpPath)
+        let profile = try db.upsertSpeakerProfile(name: "Саша", newEmbeddings: [spkA])
+        XCTAssertEqual(profile.name, "Саша")
+
+        let segs = [
+            MeetingSegment(id: 1, meetingId: 1, channel: .remote, startSec: 1.0, endSec: 4.0, rawText: "Привет", embedding: spkA2),
+            MeetingSegment(id: 2, meetingId: 1, channel: .remote, startSec: 5.0, endSec: 8.0, rawText: "Добрый день", embedding: spkB)
+        ]
+        let refined = diarizer.refinePostMeeting(segments: segs, savedProfiles: [profile])
+        XCTAssertEqual(refined.count, 2)
+        XCTAssertEqual(refined[0].label, "Саша")
+        XCTAssertEqual(refined[0].profileId, profile.id)
+        XCTAssertEqual(refined[1].label, "Собеседник 1")
+    }
+
+    func testCoreMLWeSpeakerEmbedderRunsOnTwoDistinctSynthesizedSignals() throws {
+        let repoModels = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("models")
+            .path
+
+        let paths = ModelPaths(directory: repoModels)
+        try XCTSkipUnless(paths.hasDiarizationModels, "CoreML diarization models not downloaded")
+
+        guard let embedder = SpeakerEmbedder(paths: paths) else {
+            XCTFail("Failed to initialize SpeakerEmbedder")
+            return
+        }
+
+        // Generate two distinct harmonic voice-like waveforms (low fundamental ~115Hz vs high ~245Hz)
+        func makeVoiceLikeSignal(f0: Float, phaseOffset: Float, durationSec: Double) -> [Float] {
+            let n = Int(durationSec * 16_000)
+            var out = [Float](repeating: 0, count: n)
+            for i in 0..<n {
+                let t = Float(i) / 16_000.0
+                let env: Float = 0.25 * (0.7 + 0.3 * sin(2 * .pi * 3.0 * t))
+                let s = sin(2 * .pi * f0 * t + phaseOffset)
+                    + 0.5 * sin(2 * .pi * f0 * 2.0 * t)
+                    + 0.25 * sin(2 * .pi * f0 * 3.0 * t)
+                out[i] = env * s
+            }
+            return out
+        }
+
+        let clipA1 = makeVoiceLikeSignal(f0: 115, phaseOffset: 0.0, durationSec: 2.0)
+        let clipA2 = makeVoiceLikeSignal(f0: 118, phaseOffset: 0.7, durationSec: 2.0)
+        let clipB = makeVoiceLikeSignal(f0: 255, phaseOffset: 0.3, durationSec: 2.0)
+
+        guard let embA1 = embedder.extractEmbedding(samples: clipA1),
+              let embA2 = embedder.extractEmbedding(samples: clipA2),
+              let embB = embedder.extractEmbedding(samples: clipB) else {
+            XCTFail("CoreML SpeakerEmbedder returned nil embedding")
+            return
+        }
+
+        XCTAssertEqual(embA1.count, 256)
+        XCTAssertEqual(embB.count, 256)
+
+        let simSame = SpeakerEmbedder.cosineSimilarity(embA1, embA2)
+        let simDiff = SpeakerEmbedder.cosineSimilarity(embA1, embB)
+        XCTAssertGreaterThan(simSame, simDiff, "Expected same-pitch voice similarity (\(simSame)) > different-pitch (\(simDiff))")
+    }
 }

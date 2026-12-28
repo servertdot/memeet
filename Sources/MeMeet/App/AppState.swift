@@ -10,6 +10,7 @@ private final class ASRSessionWorker: @unchecked Sendable {
     let queue = DispatchQueue(label: "com.memeet.asr", qos: .userInteractive)
 
     private var engine: TinyASREngine?
+    private var speakerEmbedder: SpeakerEmbedder?
     private var session: TinyASRSession?
     private var autoLangBuffer: [Float] = []
     private var contextPhrases: [String] = []
@@ -28,7 +29,11 @@ private final class ASRSessionWorker: @unchecked Sendable {
         queue.sync { self.engine }
     }
 
-    func loadModels(completion: @escaping @Sendable (Result<(TinyASREngine, String), Error>) -> Void) {
+    func currentEmbedder() -> SpeakerEmbedder? {
+        queue.sync { self.speakerEmbedder }
+    }
+
+    func loadModels(completion: @escaping @Sendable (Result<(TinyASREngine, String, Bool), Error>) -> Void) {
         queue.async {
             guard let paths = ModelManager.locateModels() else {
                 completion(.failure(TinyASRError.modelNotFound("Запустите scripts/download-models.sh для загрузки en-ru-uk.tzf и silero_vad.onnx")))
@@ -37,8 +42,9 @@ private final class ASRSessionWorker: @unchecked Sendable {
             do {
                 let loaded = try TinyASREngine(paths: paths)
                 self.engine = loaded
+                self.speakerEmbedder = SpeakerEmbedder(paths: paths)
                 let modelFile = (paths.asrPath as NSString).lastPathComponent
-                completion(.success((loaded, modelFile)))
+                completion(.success((loaded, modelFile, self.speakerEmbedder != nil)))
             } catch {
                 completion(.failure(error))
             }
@@ -279,10 +285,12 @@ final class AppState: ObservableObject {
     @Published var correctionPairs: [CorrectionPair] = []
     @Published var lastLearningBanner: String?
 
-    // Stage 2: Meetings state
+    // Stage 2 & 3: Meetings & Diarization state
     @Published var meetings: [MeetingRecord] = []
     @Published var selectedMeetingId: Int64?
     @Published var activeMeetingSegments: [MeetingSegment] = []
+    @Published var speakerProfiles: [SpeakerProfile] = []
+    @Published var isDiarizationReady: Bool = false
     @Published var isMeetingRecording: Bool = false
     @Published var activeRecordingMeetingId: Int64?
     @Published var liveMeetingMePartial: String = ""
@@ -477,11 +485,16 @@ final class AppState: ObservableObject {
                 )
             ]
             self.selectedMeetingId = 1
+            self.isDiarizationReady = true
+            self.speakerProfiles = [
+                SpeakerProfile(id: 1, name: "Саша", centroid: [Float](repeating: 0.06, count: 256), sampleCount: 12, notes: "Product / Tech Lead"),
+                SpeakerProfile(id: 2, name: "Дима", centroid: [Float](repeating: -0.06, count: 256), sampleCount: 7, notes: "iOS / Audio")
+            ]
             self.activeMeetingSegments = [
-                MeetingSegment(id: 1, meetingId: 1, channel: .me, speakerLabel: "Я", startSec: 3.2, endSec: 9.8, rawText: "Привет! Давай протестируем двухканальную запись в MeMeet — слышно ли меня нормально?"),
-                MeetingSegment(id: 2, meetingId: 1, channel: .remote, speakerLabel: "Саша", startSec: 10.4, endSec: 18.9, rawText: "Да, отлично слышно! Круто, что системный звук захватывается нативно через Core Audio Process Tap без BlackHole."),
-                MeetingSegment(id: 3, meetingId: 1, channel: .me, speakerLabel: "Я", startSec: 19.6, endSec: 27.1, rawText: "Ага, и правки любого слова прямо в этом транскрипте сразу обучают личный словарь TinyASR."),
-                MeetingSegment(id: 4, meetingId: 1, channel: .remote, speakerLabel: "Саша", startSec: 28.0, endSec: 36.5, rawText: "Супер, тогда после созвона прогоним саммари через локальную Ollama или Gemini API.")
+                MeetingSegment(id: 1, meetingId: 1, channel: .me, speakerClusterId: "me", speakerLabel: "Я", startSec: 3.2, endSec: 9.8, rawText: "Привет! Давай протестируем двухканальную запись и диаризацию в MeMeet."),
+                MeetingSegment(id: 2, meetingId: 1, channel: .remote, speakerClusterId: "profile_1", speakerProfileId: 1, speakerLabel: "Саша", startSec: 10.4, endSec: 18.9, rawText: "Да, отлично слышно! Круто, что системный звук захватывается через Core Audio Process Tap без BlackHole."),
+                MeetingSegment(id: 3, meetingId: 1, channel: .remote, speakerClusterId: "spk_2", speakerLabel: "Собеседник 2", startSec: 19.6, endSec: 27.1, rawText: "А я подключился вторым — проверь, выделит ли WeSpeaker меня отдельным цветом и даст запомнить голос."),
+                MeetingSegment(id: 4, meetingId: 1, channel: .me, speakerClusterId: "me", speakerLabel: "Я", startSec: 28.0, endSec: 35.4, rawText: "Ага, всё разделилось! Сейчас кликну по «Собеседник 2», подпишу «Дима» и нажму «Запомнить голос».")
             ]
             self.dictionaryTerms = [
                 DictionaryTerm(id: 1, phrase: "TinyASR", usageCount: 6, source: .autoEdit),
@@ -693,7 +706,8 @@ final class AppState: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 switch result {
-                case .success(let (loaded, modelFile)):
+                case .success(let (loaded, modelFile, hasDiarization)):
+                    self.isDiarizationReady = hasDiarization
                     self.engineStatus = .ready(
                         modelName: modelFile,
                         threads: loaded.gcdThreads,
@@ -716,6 +730,7 @@ final class AppState: ObservableObject {
         dictionaryTerms = (try? database.fetchTerms(limit: 500)) ?? []
         correctionPairs = (try? database.fetchCorrections()) ?? []
         meetings = (try? database.fetchMeetings(limit: 200)) ?? []
+        speakerProfiles = (try? database.fetchSpeakerProfiles()) ?? []
         if selectedDictationId == nil {
             selectedDictationId = dictations.first?.id
         }
@@ -1025,7 +1040,9 @@ final class AppState: ObservableObject {
         guard let saved = try? database.insertMeeting(newMeeting) else { return }
 
         let terms = (try? database.fetchTerms(limit: 200)) ?? []
-        let hintSnapshot = hint.isEmpty ? nil : SmartContextSnapshot(windowTitle: hint, nearbyText: hint)
+        let profiles = (try? database.fetchSpeakerProfiles()) ?? []
+        let combinedHint = ([hint] + profiles.map(\.name)).filter { !$0.isEmpty }.joined(separator: ", ")
+        let hintSnapshot = combinedHint.isEmpty ? nil : SmartContextSnapshot(windowTitle: combinedHint, nearbyText: combinedHint)
         let phrases = DiffLearningEngine.buildContextPhrases(terms: terms, smartContext: hintSnapshot, maxPhrases: 220)
         let corrections = (try? database.fetchCorrections(onlyAutoApply: true)) ?? []
 
@@ -1035,7 +1052,9 @@ final class AppState: ObservableObject {
                 engine: engine,
                 language: lang,
                 contextPhrases: phrases,
-                corrections: corrections
+                corrections: corrections,
+                speakerEmbedder: asrWorker.currentEmbedder(),
+                savedProfiles: profiles
             )
             activeRecordingMeetingId = saved.id
             selectedMeetingId = saved.id
@@ -1077,13 +1096,29 @@ final class AppState: ObservableObject {
         liveMeetingRemoteLevel = 0
 
         let recorder = meetingRecorder
+        let db = database
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             recorder.stop(discardPending: false)
+
+            // Post-meeting agglomerative clustering refinement over all remote segment embeddings
+            if let meetingId, let db {
+                try? db.finishMeeting(id: meetingId, endedAt: Date(), durationMs: durationMs)
+                if let segments = try? db.fetchMeetingSegments(meetingId: meetingId),
+                   let profiles = try? db.fetchSpeakerProfiles() {
+                    let refined = SpeakerDiarizer().refinePostMeeting(segments: segments, savedProfiles: profiles)
+                    for item in refined {
+                        try? db.updateSegmentSpeaker(
+                            id: item.segmentId,
+                            clusterId: item.clusterId,
+                            label: item.label,
+                            profileId: item.profileId
+                        )
+                    }
+                }
+            }
+
             DispatchQueue.main.async {
                 guard let self else { return }
-                if let meetingId {
-                    try? self.database?.finishMeeting(id: meetingId, endedAt: Date(), durationMs: durationMs)
-                }
                 self.activeRecordingMeetingId = nil
                 self.reloadData()
             }
@@ -1127,10 +1162,92 @@ final class AppState: ObservableObject {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let database else { return }
         try? database.renameMeetingChannelSpeaker(meetingId: meetingId, channel: channel, newLabel: trimmed)
-        // Also learn the person's name into the personal dictionary for future Context Biasing
         if trimmed != "Я" && trimmed != "Собеседник" {
             _ = try? database.upsertTerm(phrase: trimmed, source: .manual)
         }
+        reloadData()
+    }
+
+    func renameSpeakerCluster(meetingId: Int64, clusterId: String, newName: String, rememberVoice: Bool) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let database else { return }
+
+        var savedProfileId: Int64? = nil
+        if rememberVoice {
+            let segments = (try? database.fetchMeetingSegments(meetingId: meetingId)) ?? activeMeetingSegments
+            let clusterEmbeddings = segments
+                .filter { $0.speakerClusterId == clusterId }
+                .compactMap(\.embedding)
+            if !clusterEmbeddings.isEmpty,
+               let profile = try? database.upsertSpeakerProfile(name: trimmed, newEmbeddings: clusterEmbeddings) {
+                savedProfileId = profile.id
+            }
+        }
+
+        if let pid = savedProfileId {
+            try? database.mergeSpeakerClusters(
+                meetingId: meetingId,
+                sourceClusterId: clusterId,
+                targetClusterId: "profile_\(pid)",
+                targetLabel: trimmed,
+                targetProfileId: pid
+            )
+            showHUDToast("Голос «\(trimmed)» сохранён в People")
+        } else {
+            try? database.renameSpeakerCluster(meetingId: meetingId, clusterId: clusterId, newLabel: trimmed)
+        }
+
+        if trimmed != "Я" && !trimmed.hasPrefix("Собеседник") {
+            _ = try? database.upsertTerm(phrase: trimmed, source: .manual)
+        }
+        reloadData()
+    }
+
+    func mergeSpeakerClusters(meetingId: Int64, sourceClusterId: String, targetClusterId: String) {
+        guard sourceClusterId != targetClusterId, let database else { return }
+        let segments = (try? database.fetchMeetingSegments(meetingId: meetingId)) ?? activeMeetingSegments
+        guard let targetSeg = segments.first(where: { $0.speakerClusterId == targetClusterId }) else { return }
+
+        // If target is already linked to a voice profile, enrich that profile with the merged cluster's embeddings
+        if let pid = targetSeg.speakerProfileId {
+            let extraEmbeddings = segments
+                .filter { $0.speakerClusterId == sourceClusterId }
+                .compactMap(\.embedding)
+            if !extraEmbeddings.isEmpty {
+                _ = try? database.upsertSpeakerProfile(name: targetSeg.speakerLabel, newEmbeddings: extraEmbeddings)
+            }
+            try? database.mergeSpeakerClusters(
+                meetingId: meetingId,
+                sourceClusterId: sourceClusterId,
+                targetClusterId: targetClusterId,
+                targetLabel: targetSeg.speakerLabel,
+                targetProfileId: pid
+            )
+        } else {
+            try? database.mergeSpeakerClusters(
+                meetingId: meetingId,
+                sourceClusterId: sourceClusterId,
+                targetClusterId: targetClusterId,
+                targetLabel: targetSeg.speakerLabel,
+                targetProfileId: nil
+            )
+        }
+        reloadData()
+    }
+
+    func reassignSegmentSpeaker(segment: MeetingSegment, targetClusterId: String, targetLabel: String, targetProfileId: Int64?) {
+        guard let database else { return }
+        try? database.updateSegmentSpeaker(
+            id: segment.id,
+            clusterId: targetClusterId,
+            label: targetLabel,
+            profileId: targetProfileId
+        )
+        reloadData()
+    }
+
+    func deleteSpeakerProfile(_ profile: SpeakerProfile) {
+        try? database?.deleteSpeakerProfile(id: profile.id)
         reloadData()
     }
 

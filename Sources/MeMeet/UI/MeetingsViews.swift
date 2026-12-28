@@ -235,6 +235,10 @@ struct MeetingDetailView: View {
     @State private var showRenamePopover: Bool = false
     @State private var speakerFilter: String = "ALL"
     @State private var transcriptSearch: String = ""
+    @State private var activeSpeakerPopoverSegmentId: Int64?
+    @State private var speakerNameDraft: String = ""
+    @State private var rememberVoiceToggle: Bool = true
+    @State private var showUnnamedBanner: Bool = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -254,6 +258,10 @@ struct MeetingDetailView: View {
 
                         if let banner = appState.lastLearningBanner {
                             learnedBanner(banner)
+                        }
+
+                        if showUnnamedBanner, !unnamedRemoteClusters.isEmpty {
+                            unnamedSpeakersBanner(meeting: meeting)
                         }
 
                         tabBar
@@ -485,6 +493,98 @@ struct MeetingDetailView: View {
             RoundedRectangle(cornerRadius: 9)
                 .fill(MeMeetTheme.infoBg)
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(MeMeetTheme.accentBlue.opacity(0.3)))
+        )
+    }
+
+    // MARK: - Speaker Clusters & Unnamed Speakers Banner
+
+    private struct ClusterSummary: Identifiable {
+        let id: String
+        let label: String
+        let channel: MeetingChannel
+        let profileId: Int64?
+        let segmentCount: Int
+        let hasEmbeddings: Bool
+    }
+
+    private var speakerClusters: [ClusterSummary] {
+        var order: [String] = []
+        var grouped: [String: [MeetingSegment]] = [:]
+        for seg in appState.activeMeetingSegments {
+            if grouped[seg.speakerClusterId] == nil { order.append(seg.speakerClusterId) }
+            grouped[seg.speakerClusterId, default: []].append(seg)
+        }
+        return order.compactMap { cid in
+            guard let list = grouped[cid], let first = list.first else { return nil }
+            return ClusterSummary(
+                id: cid,
+                label: first.speakerLabel,
+                channel: first.channel,
+                profileId: first.speakerProfileId,
+                segmentCount: list.count,
+                hasEmbeddings: list.contains(where: { $0.embedding?.isEmpty == false })
+            )
+        }
+    }
+
+    private var unnamedRemoteClusters: [ClusterSummary] {
+        speakerClusters.filter {
+            $0.channel == .remote && $0.profileId == nil && $0.label.hasPrefix("Собеседник")
+        }
+    }
+
+    private func unnamedSpeakersBanner(meeting: MeetingRecord) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "person.wave.2.fill")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(MeMeetTheme.warningAmber)
+                Text("Найдены безымянные спикеры (\(unnamedRemoteClusters.count))")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(MeMeetTheme.warningAmber)
+                Spacer()
+                Button { showUnnamedBanner = false } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                }
+                .buttonStyle(.plain)
+            }
+            Text("Кликните по имени спикера в транскрипте, чтобы подписать его, объединить кластеры или сохранить голос для будущих созвонов.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(MeMeetTheme.textSecondary)
+
+            HStack(spacing: 6) {
+                ForEach(unnamedRemoteClusters) { cluster in
+                    let color = MeMeetTheme.speakerColor(clusterId: cluster.id, channel: cluster.channel)
+                    Button {
+                        if let firstSeg = appState.activeMeetingSegments.first(where: { $0.speakerClusterId == cluster.id }) {
+                            selectedTab = .transcript
+                            speakerNameDraft = cluster.label
+                            rememberVoiceToggle = cluster.hasEmbeddings
+                            activeSpeakerPopoverSegmentId = firstSeg.id
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle().fill(color).frame(width: 6, height: 6)
+                            Text(cluster.label)
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(MeMeetTheme.accentBlue))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(MeMeetTheme.warningBg)
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(MeMeetTheme.warningAmber.opacity(0.32)))
         )
     }
 
@@ -788,9 +888,9 @@ struct MeetingDetailView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 44)
             } else {
-                LazyVStack(alignment: .leading, spacing: 16) {
+                LazyVStack(alignment: .leading, spacing: 11) {
                     ForEach(filteredSegments) { segment in
-                        segmentRow(segment)
+                        segmentRow(segment, meeting: meeting)
                     }
 
                     // Live streaming partials during active meeting
@@ -803,48 +903,73 @@ struct MeetingDetailView: View {
                         }
                     }
                 }
-                .padding(.top, 4)
+                .padding(.top, 2)
             }
         }
     }
 
-    private func segmentRow(_ segment: MeetingSegment) -> some View {
+    private func segmentRow(_ segment: MeetingSegment, meeting: MeetingRecord) -> some View {
         let isEditing = editingSegmentId == segment.id
-        let barColor = segment.channel == .me ? MeMeetTheme.recordGreen : MeMeetTheme.accentBlue
+        let barColor = MeMeetTheme.speakerColor(clusterId: segment.speakerClusterId, channel: segment.channel)
+        let isSpeakerPopoverOpen = Binding<Bool>(
+            get: { activeSpeakerPopoverSegmentId == segment.id },
+            set: { if !$0 { activeSpeakerPopoverSegmentId = nil } }
+        )
 
-        return VStack(alignment: .leading, spacing: 6) {
-            // Subtle timestamp · speaker line (matching Screenshot 2)
-            HStack(spacing: 6) {
+        return VStack(alignment: .leading, spacing: 4) {
+            // Compact timestamp · clickable speaker label line
+            HStack(spacing: 5) {
                 Text(LLMService.formatTimestamp(segment.startSec))
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(MeMeetTheme.textMuted)
                 Text("·")
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 11))
                     .foregroundStyle(MeMeetTheme.textMuted)
-                Text(segment.speakerLabel)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(MeMeetTheme.textSecondary)
+
+                Button {
+                    speakerNameDraft = segment.speakerLabel
+                    let clusterHasEmb = appState.activeMeetingSegments
+                        .contains { $0.speakerClusterId == segment.speakerClusterId && ($0.embedding?.isEmpty == false) }
+                    rememberVoiceToggle = segment.channel == .remote && clusterHasEmb
+                    activeSpeakerPopoverSegmentId = segment.id
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(segment.speakerLabel)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(MeMeetTheme.textSecondary)
+                        if segment.speakerProfileId != nil {
+                            Image(systemName: "checkmark.seal.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(barColor)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .help("Нажмите, чтобы переименовать, объединить или запомнить голос")
+                .popover(isPresented: isSpeakerPopoverOpen, arrowEdge: .bottom) {
+                    speakerManagementPopover(segment: segment, meeting: meeting)
+                }
 
                 if segment.editedText != nil {
                     Text("· Edited")
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(MeMeetTheme.accentBlue)
                 }
                 Spacer()
             }
 
-            // Left vertical accent bar + clean text (no heavy card border)
-            HStack(alignment: .top, spacing: 12) {
+            // Left vertical accent bar + compact 12.5pt transcript text
+            HStack(alignment: .top, spacing: 10) {
                 Capsule()
-                    .fill(barColor.opacity(0.85))
+                    .fill(barColor.opacity(0.88))
                     .frame(width: 2.5)
                     .padding(.vertical, 2)
 
                 if isEditing {
-                    VStack(alignment: .trailing, spacing: 8) {
+                    VStack(alignment: .trailing, spacing: 7) {
                         TextField("", text: $segmentDraftText, axis: .vertical)
                             .textFieldStyle(.plain)
-                            .font(.system(size: 14))
+                            .font(.system(size: 12.5))
                             .foregroundStyle(MeMeetTheme.textPrimary)
                             .padding(8)
                             .background(
@@ -857,7 +982,7 @@ struct MeetingDetailView: View {
                                 editingSegmentId = nil
                             }
                             .buttonStyle(.plain)
-                            .font(.system(size: 12))
+                            .font(.system(size: 11.5))
                             .foregroundStyle(MeMeetTheme.textSecondary)
 
                             Button {
@@ -865,10 +990,10 @@ struct MeetingDetailView: View {
                                 editingSegmentId = nil
                             } label: {
                                 HStack(spacing: 4) {
-                                    Image(systemName: "sparkles").font(.system(size: 10.5))
+                                    Image(systemName: "sparkles").font(.system(size: 10))
                                     Text("Save & Learn")
                                 }
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 4)
@@ -879,8 +1004,8 @@ struct MeetingDetailView: View {
                     }
                 } else {
                     Text(segment.displayText)
-                        .font(.system(size: 14, weight: .regular))
-                        .lineSpacing(3)
+                        .font(.system(size: 12.5, weight: .regular))
+                        .lineSpacing(2.5)
                         .foregroundStyle(MeMeetTheme.textPrimary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
@@ -895,23 +1020,115 @@ struct MeetingDetailView: View {
         }
     }
 
+    private func speakerManagementPopover(segment: MeetingSegment, meeting: MeetingRecord) -> some View {
+        let clusterHasEmb = appState.activeMeetingSegments
+            .contains { $0.speakerClusterId == segment.speakerClusterId && ($0.embedding?.isEmpty == false) }
+        let otherClusters = speakerClusters.filter { $0.id != segment.speakerClusterId }
+
+        return VStack(alignment: .leading, spacing: 11) {
+            Text("Спикер: \(segment.speakerLabel)")
+                .font(.system(size: 12.5, weight: .semibold))
+
+            TextField("Имя спикера (напр. Саша)", text: $speakerNameDraft)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 220)
+                .onSubmit {
+                    appState.renameSpeakerCluster(
+                        meetingId: meeting.id,
+                        clusterId: segment.speakerClusterId,
+                        newName: speakerNameDraft,
+                        rememberVoice: rememberVoiceToggle && clusterHasEmb
+                    )
+                    speakerFilter = "ALL"
+                    activeSpeakerPopoverSegmentId = nil
+                }
+
+            if segment.channel == .remote {
+                Toggle("Запомнить голос (узнавать в будущем)", isOn: $rememberVoiceToggle)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11.5))
+                    .disabled(!clusterHasEmb)
+                if !clusterHasEmb {
+                    Text("Недостаточно длинных фраз (>0.6 с) для голосового профиля.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 220, alignment: .leading)
+                }
+            }
+
+            if !otherClusters.isEmpty {
+                Divider()
+
+                Menu("Объединить «\(segment.speakerLabel)» с…") {
+                    ForEach(otherClusters) { target in
+                        Button(target.label) {
+                            appState.mergeSpeakerClusters(
+                                meetingId: meeting.id,
+                                sourceClusterId: segment.speakerClusterId,
+                                targetClusterId: target.id
+                            )
+                            speakerFilter = "ALL"
+                            activeSpeakerPopoverSegmentId = nil
+                        }
+                    }
+                }
+                .controlSize(.small)
+
+                Menu("Переназначить только эту реплику →") {
+                    ForEach(otherClusters) { target in
+                        Button(target.label) {
+                            appState.reassignSegmentSpeaker(
+                                segment: segment,
+                                targetClusterId: target.id,
+                                targetLabel: target.label,
+                                targetProfileId: target.profileId
+                            )
+                            activeSpeakerPopoverSegmentId = nil
+                        }
+                    }
+                }
+                .controlSize(.small)
+            }
+
+            HStack {
+                Spacer()
+                Button("Отмена") { activeSpeakerPopoverSegmentId = nil }
+                    .controlSize(.small)
+                Button("Сохранить") {
+                    appState.renameSpeakerCluster(
+                        meetingId: meeting.id,
+                        clusterId: segment.speakerClusterId,
+                        newName: speakerNameDraft,
+                        rememberVoice: rememberVoiceToggle && clusterHasEmb
+                    )
+                    speakerFilter = "ALL"
+                    activeSpeakerPopoverSegmentId = nil
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(speakerNameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(14)
+    }
+
     private func livePartialRow(channel: MeetingChannel, text: String) -> some View {
         let barColor = channel == .me ? MeMeetTheme.recordGreen : MeMeetTheme.accentBlue
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Circle().fill(barColor).frame(width: 6, height: 6)
                 Text("\(channel.defaultSpeakerLabel) · говорит…")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(barColor.opacity(0.9))
             }
-            HStack(alignment: .top, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
                 Capsule()
                     .fill(barColor.opacity(0.45))
                     .frame(width: 2.5)
                     .padding(.vertical, 2)
                 Text(text)
-                    .font(.system(size: 14))
-                    .lineSpacing(3)
+                    .font(.system(size: 12.5))
+                    .lineSpacing(2.5)
                     .foregroundStyle(MeMeetTheme.textSecondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

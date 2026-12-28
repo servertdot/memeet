@@ -32,6 +32,7 @@ let package = Package(
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("AudioToolbox"),
+                .linkedFramework("CoreML"),
                 .linkedFramework("Security"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),

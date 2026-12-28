@@ -1,4 +1,5 @@
 import SwiftUI
+import MeMeetCore
 
 enum MeMeetTheme {
     static let sidebarBg = Color(hex: 0x151517)
@@ -21,6 +22,27 @@ enum MeMeetTheme {
     static let textPrimary = Color.white.opacity(0.94)
     static let textSecondary = Color.white.opacity(0.58)
     static let textMuted = Color.white.opacity(0.38)
+
+    static let remoteSpeakerPalette: [Color] = [
+        Color(hex: 0x3B82F6), // Blue
+        Color(hex: 0xA855F7), // Purple
+        Color(hex: 0xF59E0B), // Amber
+        Color(hex: 0x14B8A6), // Teal
+        Color(hex: 0xF43F5E), // Rose
+        Color(hex: 0x6366F1)  // Indigo
+    ]
+
+    static func speakerColor(clusterId: String, channel: MeetingChannel) -> Color {
+        if channel == .me || clusterId == "me" {
+            return recordGreen
+        }
+        // Extract trailing integer if present (spk_1, spk_2, profile_3) for stable distinct colors
+        if let numStr = clusterId.split(separator: "_").last, let num = Int(numStr), num > 0 {
+            return remoteSpeakerPalette[(num - 1) % remoteSpeakerPalette.count]
+        }
+        let hash = abs(clusterId.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) })
+        return remoteSpeakerPalette[hash % remoteSpeakerPalette.count]
+    }
 }
 
 extension Color {
@@ -35,6 +57,7 @@ extension Color {
 enum SidebarSection: String, CaseIterable, Identifiable {
     case dictations = "Dictations"
     case meetings = "Meetings"
+    case people = "People"
     case dictionary = "Dictionary"
     case corrections = "Corrections"
     case settings = "Settings"
@@ -45,6 +68,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         switch self {
         case .dictations: return "Dictations"
         case .meetings: return "Meetings"
+        case .people: return "People"
         case .dictionary: return "Dictionary"
         case .corrections: return "Corrections"
         case .settings: return "Settings"
@@ -55,6 +79,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         switch self {
         case .dictations: return "waveform"
         case .meetings: return "person.2.wave.2"
+        case .people: return "person.crop.circle"
         case .dictionary: return "character.book.closed"
         case .corrections: return "wand.and.stars"
         case .settings: return "gearshape"

@@ -101,6 +101,7 @@ public final class MeetingRecorder: @unchecked Sendable {
     private let micCapture = MicCapture()
     private let systemTap = SystemAudioTap()
     private let echoDeduplicator = EchoDeduplicator()
+    private let diarizer = SpeakerDiarizer()
 
     private let meQueue = DispatchQueue(label: "com.memeet.meeting.me", qos: .userInteractive)
     private let remoteQueue = DispatchQueue(label: "com.memeet.meeting.remote", qos: .userInteractive)
@@ -112,7 +113,14 @@ public final class MeetingRecorder: @unchecked Sendable {
     private var meCommittedWordCount = 0
     private var remoteCommittedWordCount = 0
     private var activeCorrections: [CorrectionPair] = []
+    private var savedProfiles: [SpeakerProfile] = []
+    private var speakerEmbedder: SpeakerEmbedder?
     private var isRecording = false
+
+    // Rolling audio ring buffer for remote channel (~45 s @ 16 kHz) so we can slice exact speech clips for WeSpeaker
+    private var remoteAudioBuffer: [Float] = []
+    private var remoteAudioBaseSample: Int = 0
+    private let maxRemoteRingSamples: Int = 16_000 * 45
 
     public init() {}
 
@@ -121,16 +129,25 @@ public final class MeetingRecorder: @unchecked Sendable {
         engine: TinyASREngine,
         language: String,
         contextPhrases: [String],
-        corrections: [CorrectionPair]
+        corrections: [CorrectionPair],
+        speakerEmbedder: SpeakerEmbedder? = nil,
+        savedProfiles: [SpeakerProfile] = []
     ) throws {
         stop(discardPending: true)
 
         self.meetingId = meetingId
         self.startedUptime = ProcessInfo.processInfo.systemUptime
         self.activeCorrections = corrections
+        self.speakerEmbedder = speakerEmbedder
+        self.savedProfiles = savedProfiles
         self.meCommittedWordCount = 0
         self.remoteCommittedWordCount = 0
         self.echoDeduplicator.reset()
+        self.diarizer.reset()
+        remoteQueue.sync {
+            self.remoteAudioBuffer.removeAll(keepingCapacity: true)
+            self.remoteAudioBaseSample = 0
+        }
 
         let resolvedLang = (language == "auto" || !engine.languages.contains(language)) ? "ru" : language
 
@@ -219,6 +236,14 @@ public final class MeetingRecorder: @unchecked Sendable {
         let queue = channel == .me ? meQueue : remoteQueue
         queue.async { [weak self] in
             guard let self else { return }
+            if channel == .remote {
+                self.remoteAudioBuffer.append(contentsOf: samples)
+                if self.remoteAudioBuffer.count > self.maxRemoteRingSamples {
+                    let drop = self.remoteAudioBuffer.count - self.maxRemoteRingSamples
+                    self.remoteAudioBuffer.removeFirst(drop)
+                    self.remoteAudioBaseSample += drop
+                }
+            }
             let sess = channel == .me ? self.meSession : self.remoteSession
             guard let sess else { return }
 
@@ -226,6 +251,15 @@ public final class MeetingRecorder: @unchecked Sendable {
             self.drainCommitted(channel: channel, update: update)
             self.onPartialText?(channel, update.partialText)
         }
+    }
+
+    private func sliceRemoteAudio(startSec: Double, endSec: Double) -> [Float]? {
+        let startSample = max(0, Int(startSec * 16_000.0))
+        let endSample = max(startSample, Int(endSec * 16_000.0))
+        let localStart = max(0, startSample - remoteAudioBaseSample)
+        let localEnd = min(remoteAudioBuffer.count, endSample - remoteAudioBaseSample)
+        guard localEnd > localStart else { return nil }
+        return Array(remoteAudioBuffer[localStart..<localEnd])
     }
 
     private func drainCommitted(channel: MeetingChannel, update: TranscriptUpdate) {
@@ -248,8 +282,26 @@ public final class MeetingRecorder: @unchecked Sendable {
         let startSec = newWords.first?.start ?? max(0, nowRel - 1.0)
         let endSec = newWords.last?.end ?? nowRel
 
+        var clusterId = "me"
+        var speakerLabel = channel.defaultSpeakerLabel
+        var profileId: Int64? = nil
+        var embedding: [Float]? = nil
+
         if channel == .remote {
             echoDeduplicator.recordRemote(text: corrected.text, startSec: startSec, endSec: endSec)
+
+            if let embedder = speakerEmbedder,
+               let clip = sliceRemoteAudio(startSec: startSec, endSec: endSec) {
+                embedding = embedder.extractEmbedding(samples: clip)
+            }
+            let assigned = diarizer.assignOnline(
+                embedding: embedding,
+                durationSec: max(0, endSec - startSec),
+                savedProfiles: savedProfiles
+            )
+            clusterId = assigned.clusterId
+            speakerLabel = assigned.label
+            profileId = assigned.profileId
         } else if echoDeduplicator.isLikelyEchoOfRemote(text: corrected.text, startSec: startSec, endSec: endSec) {
             return
         }
@@ -257,10 +309,13 @@ public final class MeetingRecorder: @unchecked Sendable {
         let segment = MeetingSegment(
             meetingId: meetingId,
             channel: channel,
-            speakerLabel: channel.defaultSpeakerLabel,
+            speakerClusterId: clusterId,
+            speakerProfileId: profileId,
+            speakerLabel: speakerLabel,
             startSec: startSec,
             endSec: endSec,
-            rawText: corrected.text
+            rawText: corrected.text,
+            embedding: embedding
         )
         onCommittedSegment?(segment)
     }

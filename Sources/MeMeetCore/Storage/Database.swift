@@ -113,15 +113,54 @@ public final class MeMeetDatabase: @unchecked Sendable {
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
             channel TEXT NOT NULL,
+            speaker_cluster_id TEXT NOT NULL DEFAULT 'spk_1',
+            speaker_profile_id INTEGER,
             speaker_label TEXT NOT NULL,
             start_sec REAL NOT NULL,
             end_sec REAL NOT NULL,
             raw_text TEXT NOT NULL,
             edited_text TEXT,
+            embedding_blob BLOB,
             created_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_segments_meeting_time ON meeting_segments(meeting_id, start_sec ASC, id ASC);
+
+        CREATE TABLE IF NOT EXISTS speaker_profiles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            name_norm TEXT NOT NULL UNIQUE,
+            centroid_blob BLOB NOT NULL,
+            sample_count INTEGER NOT NULL DEFAULT 1,
+            notes TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_speaker_profiles_name ON speaker_profiles(name_norm);
         """)
+
+        // Idempotent column migrations for existing Stage 2 databases
+        addColumnIfMissing(table: "meeting_segments", column: "speaker_cluster_id", definition: "TEXT NOT NULL DEFAULT 'spk_1'")
+        addColumnIfMissing(table: "meeting_segments", column: "speaker_profile_id", definition: "INTEGER")
+        addColumnIfMissing(table: "meeting_segments", column: "embedding_blob", definition: "BLOB")
+    }
+
+    private func addColumnIfMissing(table: String, column: String, definition: String) {
+        queue.sync {
+            guard let db else { return }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "PRAGMA table_info(\(table));", -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            var found = false
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if columnString(stmt, 1) == column {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                _ = sqlite3_exec(db, "ALTER TABLE \(table) ADD COLUMN \(column) \(definition);", nil, nil, nil)
+            }
+        }
     }
 
     private func exec(_ sql: String) throws {
@@ -767,8 +806,10 @@ public final class MeMeetDatabase: @unchecked Sendable {
         try queue.sync {
             guard let db else { throw DatabaseError.execFailed("DB closed") }
             let sql = """
-            INSERT INTO meeting_segments (meeting_id, channel, speaker_label, start_sec, end_sec, raw_text, edited_text, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            INSERT INTO meeting_segments (
+                meeting_id, channel, speaker_cluster_id, speaker_profile_id, speaker_label,
+                start_sec, end_sec, raw_text, edited_text, embedding_blob, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -777,12 +818,19 @@ public final class MeMeetDatabase: @unchecked Sendable {
             defer { sqlite3_finalize(stmt) }
             sqlite3_bind_int64(stmt, 1, segment.meetingId)
             sqlite3_bind_text(stmt, 2, segment.channel.rawValue, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 3, segment.speakerLabel, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_double(stmt, 4, segment.startSec)
-            sqlite3_bind_double(stmt, 5, segment.endSec)
-            sqlite3_bind_text(stmt, 6, segment.rawText, -1, SQLITE_TRANSIENT)
-            bindOptionalText(stmt, 7, segment.editedText)
-            sqlite3_bind_double(stmt, 8, segment.createdAt.timeIntervalSince1970)
+            sqlite3_bind_text(stmt, 3, segment.speakerClusterId, -1, SQLITE_TRANSIENT)
+            if let pid = segment.speakerProfileId {
+                sqlite3_bind_int64(stmt, 4, pid)
+            } else {
+                sqlite3_bind_null(stmt, 4)
+            }
+            sqlite3_bind_text(stmt, 5, segment.speakerLabel, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(stmt, 6, segment.startSec)
+            sqlite3_bind_double(stmt, 7, segment.endSec)
+            sqlite3_bind_text(stmt, 8, segment.rawText, -1, SQLITE_TRANSIENT)
+            bindOptionalText(stmt, 9, segment.editedText)
+            bindOptionalBlob(stmt, 10, segment.embedding.map { SpeakerProfile.encodeEmbedding($0) })
+            sqlite3_bind_double(stmt, 11, segment.createdAt.timeIntervalSince1970)
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
             }
@@ -796,7 +844,8 @@ public final class MeMeetDatabase: @unchecked Sendable {
         try queue.sync {
             guard let db else { throw DatabaseError.execFailed("DB closed") }
             let sql = """
-            SELECT id, meeting_id, channel, speaker_label, start_sec, end_sec, raw_text, edited_text, created_at
+            SELECT id, meeting_id, channel, speaker_cluster_id, speaker_profile_id, speaker_label,
+                   start_sec, end_sec, raw_text, edited_text, embedding_blob, created_at
             FROM meeting_segments
             WHERE meeting_id = ?
             ORDER BY start_sec ASC, id ASC;
@@ -810,20 +859,247 @@ public final class MeMeetDatabase: @unchecked Sendable {
 
             var out: [MeetingSegment] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
+                let channel = MeetingChannel(rawValue: columnString(stmt, 2)) ?? .me
+                let rawCluster = columnString(stmt, 3)
+                let clusterId = rawCluster.isEmpty ? (channel == .me ? "me" : "spk_1") : rawCluster
+                let profileId: Int64? = sqlite3_column_type(stmt, 4) == SQLITE_NULL ? nil : sqlite3_column_int64(stmt, 4)
                 out.append(MeetingSegment(
                     id: sqlite3_column_int64(stmt, 0),
                     meetingId: sqlite3_column_int64(stmt, 1),
-                    channel: MeetingChannel(rawValue: columnString(stmt, 2)) ?? .me,
-                    speakerLabel: columnString(stmt, 3),
-                    startSec: sqlite3_column_double(stmt, 4),
-                    endSec: sqlite3_column_double(stmt, 5),
-                    rawText: columnString(stmt, 6),
-                    editedText: columnOptionalString(stmt, 7),
-                    createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 8))
+                    channel: channel,
+                    speakerClusterId: clusterId,
+                    speakerProfileId: profileId,
+                    speakerLabel: columnString(stmt, 5),
+                    startSec: sqlite3_column_double(stmt, 6),
+                    endSec: sqlite3_column_double(stmt, 7),
+                    rawText: columnString(stmt, 8),
+                    editedText: columnOptionalString(stmt, 9),
+                    embedding: SpeakerProfile.decodeEmbedding(columnOptionalBlob(stmt, 10)),
+                    createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 11))
                 ))
             }
             return out
         }
+    }
+
+    public func updateSegmentSpeaker(id: Int64, clusterId: String, label: String, profileId: Int64?) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql = "UPDATE meeting_segments SET speaker_cluster_id = ?, speaker_label = ?, speaker_profile_id = ? WHERE id = ?;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, clusterId, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, label, -1, SQLITE_TRANSIENT)
+            if let profileId {
+                sqlite3_bind_int64(stmt, 3, profileId)
+            } else {
+                sqlite3_bind_null(stmt, 3)
+            }
+            sqlite3_bind_int64(stmt, 4, id)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    public func renameSpeakerCluster(meetingId: Int64, clusterId: String, newLabel: String, profileId: Int64? = nil) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql = "UPDATE meeting_segments SET speaker_label = ?, speaker_profile_id = COALESCE(?, speaker_profile_id) WHERE meeting_id = ? AND speaker_cluster_id = ?;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, newLabel, -1, SQLITE_TRANSIENT)
+            if let profileId {
+                sqlite3_bind_int64(stmt, 2, profileId)
+            } else {
+                sqlite3_bind_null(stmt, 2)
+            }
+            sqlite3_bind_int64(stmt, 3, meetingId)
+            sqlite3_bind_text(stmt, 4, clusterId, -1, SQLITE_TRANSIENT)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    public func mergeSpeakerClusters(meetingId: Int64, sourceClusterId: String, targetClusterId: String, targetLabel: String, targetProfileId: Int64?) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql = "UPDATE meeting_segments SET speaker_cluster_id = ?, speaker_label = ?, speaker_profile_id = ? WHERE meeting_id = ? AND speaker_cluster_id = ?;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, targetClusterId, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, targetLabel, -1, SQLITE_TRANSIENT)
+            if let targetProfileId {
+                sqlite3_bind_int64(stmt, 3, targetProfileId)
+            } else {
+                sqlite3_bind_null(stmt, 3)
+            }
+            sqlite3_bind_int64(stmt, 4, meetingId)
+            sqlite3_bind_text(stmt, 5, sourceClusterId, -1, SQLITE_TRANSIENT)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    // MARK: - Speaker Voice Profiles
+
+    @discardableResult
+    public func upsertSpeakerProfile(name: String, newEmbeddings: [[Float]], notes: String = "") throws -> SpeakerProfile {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let norm = trimmed.lowercased()
+        let now = Date().timeIntervalSince1970
+
+        return try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+
+            var existing: (id: Int64, centroid: [Float], count: Int, notes: String, createdAt: Double)?
+            var selStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT id, centroid_blob, sample_count, notes, created_at FROM speaker_profiles WHERE name_norm = ? LIMIT 1;", -1, &selStmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(selStmt) }
+                sqlite3_bind_text(selStmt, 1, norm, -1, SQLITE_TRANSIENT)
+                if sqlite3_step(selStmt) == SQLITE_ROW,
+                   let vec = SpeakerProfile.decodeEmbedding(columnOptionalBlob(selStmt, 1)) {
+                    existing = (
+                        sqlite3_column_int64(selStmt, 0),
+                        vec,
+                        Int(sqlite3_column_int(selStmt, 2)),
+                        columnString(selStmt, 3),
+                        sqlite3_column_double(selStmt, 4)
+                    )
+                }
+            }
+
+            if let existing {
+                let merged = Self.blendCentroids(existing: existing.centroid, existingCount: existing.count, additions: newEmbeddings)
+                let newCount = existing.count + newEmbeddings.count
+                let mergedNotes = notes.isEmpty ? existing.notes : notes
+                let upd = "UPDATE speaker_profiles SET name = ?, centroid_blob = ?, sample_count = ?, notes = ?, updated_at = ? WHERE id = ?;"
+                var uStmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, upd, -1, &uStmt, nil) == SQLITE_OK else {
+                    throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                defer { sqlite3_finalize(uStmt) }
+                sqlite3_bind_text(uStmt, 1, trimmed, -1, SQLITE_TRANSIENT)
+                bindOptionalBlob(uStmt, 2, SpeakerProfile.encodeEmbedding(merged))
+                sqlite3_bind_int(uStmt, 3, Int32(newCount))
+                sqlite3_bind_text(uStmt, 4, mergedNotes, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_double(uStmt, 5, now)
+                sqlite3_bind_int64(uStmt, 6, existing.id)
+                guard sqlite3_step(uStmt) == SQLITE_DONE else {
+                    throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                return SpeakerProfile(
+                    id: existing.id,
+                    name: trimmed,
+                    centroid: merged,
+                    sampleCount: newCount,
+                    notes: mergedNotes,
+                    createdAt: Date(timeIntervalSince1970: existing.createdAt),
+                    updatedAt: Date(timeIntervalSince1970: now)
+                )
+            } else {
+                let centroid = Self.averageNormalized(newEmbeddings)
+                let ins = """
+                INSERT INTO speaker_profiles (name, name_norm, centroid_blob, sample_count, notes, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?);
+                """
+                var iStmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, ins, -1, &iStmt, nil) == SQLITE_OK else {
+                    throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                defer { sqlite3_finalize(iStmt) }
+                sqlite3_bind_text(iStmt, 1, trimmed, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(iStmt, 2, norm, -1, SQLITE_TRANSIENT)
+                bindOptionalBlob(iStmt, 3, SpeakerProfile.encodeEmbedding(centroid))
+                sqlite3_bind_int(iStmt, 4, Int32(max(1, newEmbeddings.count)))
+                sqlite3_bind_text(iStmt, 5, notes, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_double(iStmt, 6, now)
+                sqlite3_bind_double(iStmt, 7, now)
+                guard sqlite3_step(iStmt) == SQLITE_DONE else {
+                    throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                return SpeakerProfile(
+                    id: sqlite3_last_insert_rowid(db),
+                    name: trimmed,
+                    centroid: centroid,
+                    sampleCount: max(1, newEmbeddings.count),
+                    notes: notes,
+                    createdAt: Date(timeIntervalSince1970: now),
+                    updatedAt: Date(timeIntervalSince1970: now)
+                )
+            }
+        }
+    }
+
+    public func fetchSpeakerProfiles() throws -> [SpeakerProfile] {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql = "SELECT id, name, centroid_blob, sample_count, notes, created_at, updated_at FROM speaker_profiles ORDER BY updated_at DESC;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            var out: [SpeakerProfile] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let centroid = SpeakerProfile.decodeEmbedding(columnOptionalBlob(stmt, 2)) ?? []
+                out.append(SpeakerProfile(
+                    id: sqlite3_column_int64(stmt, 0),
+                    name: columnString(stmt, 1),
+                    centroid: centroid,
+                    sampleCount: Int(sqlite3_column_int(stmt, 3)),
+                    notes: columnString(stmt, 4),
+                    createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5)),
+                    updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 6))
+                ))
+            }
+            return out
+        }
+    }
+
+    public func deleteSpeakerProfile(id: Int64) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "DELETE FROM speaker_profiles WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, id)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    private static func averageNormalized(_ vectors: [[Float]]) -> [Float] {
+        guard let first = vectors.first, !first.isEmpty else { return [] }
+        let dim = first.count
+        var sum = [Float](repeating: 0, count: dim)
+        var valid = 0
+        for v in vectors where v.count == dim {
+            for i in 0..<dim { sum[i] += v[i] }
+            valid += 1
+        }
+        guard valid > 0 else { return first }
+        let norm = sqrt(sum.reduce(0) { $0 + $1 * $1 })
+        guard norm > 1e-6 else { return sum }
+        return sum.map { $0 / norm }
+    }
+
+    private static func blendCentroids(existing: [Float], existingCount: Int, additions: [[Float]]) -> [Float] {
+        guard !additions.isEmpty else { return existing }
+        let dim = existing.count
+        var sum = existing.map { $0 * Float(max(1, existingCount)) }
+        for v in additions where v.count == dim {
+            for i in 0..<dim { sum[i] += v[i] }
+        }
+        let norm = sqrt(sum.reduce(0) { $0 + $1 * $1 })
+        guard norm > 1e-6 else { return existing }
+        return sum.map { $0 / norm }
     }
 
     public func updateMeetingSegmentEdit(id: Int64, editedText: String) throws {
@@ -867,6 +1143,26 @@ public final class MeMeetDatabase: @unchecked Sendable {
         } else {
             sqlite3_bind_null(stmt, index)
         }
+    }
+
+    private func bindOptionalBlob(_ stmt: OpaquePointer?, _ index: Int32, _ data: Data?) {
+        if let data, !data.isEmpty {
+            _ = data.withUnsafeBytes { raw in
+                sqlite3_bind_blob(stmt, index, raw.baseAddress, Int32(data.count), SQLITE_TRANSIENT)
+            }
+        } else {
+            sqlite3_bind_null(stmt, index)
+        }
+    }
+
+    private func columnOptionalBlob(_ stmt: OpaquePointer?, _ index: Int32) -> Data? {
+        guard sqlite3_column_type(stmt, index) != SQLITE_NULL,
+              let ptr = sqlite3_column_blob(stmt, index) else {
+            return nil
+        }
+        let len = Int(sqlite3_column_bytes(stmt, index))
+        guard len > 0 else { return nil }
+        return Data(bytes: ptr, count: len)
     }
 
     private func columnString(_ stmt: OpaquePointer?, _ index: Int32) -> String {

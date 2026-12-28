@@ -397,32 +397,41 @@ public struct MeetingSegment: Identifiable, Equatable, Sendable {
     public var id: Int64
     public var meetingId: Int64
     public var channel: MeetingChannel
+    public var speakerClusterId: String
+    public var speakerProfileId: Int64?
     public var speakerLabel: String
     public var startSec: Double
     public var endSec: Double
     public var rawText: String
     public var editedText: String?
+    public var embedding: [Float]?
     public var createdAt: Date
 
     public init(
         id: Int64 = 0,
         meetingId: Int64,
         channel: MeetingChannel,
+        speakerClusterId: String? = nil,
+        speakerProfileId: Int64? = nil,
         speakerLabel: String? = nil,
         startSec: Double,
         endSec: Double,
         rawText: String,
         editedText: String? = nil,
+        embedding: [Float]? = nil,
         createdAt: Date = Date()
     ) {
         self.id = id
         self.meetingId = meetingId
         self.channel = channel
+        self.speakerClusterId = speakerClusterId ?? (channel == .me ? "me" : "spk_1")
+        self.speakerProfileId = speakerProfileId
         self.speakerLabel = speakerLabel ?? channel.defaultSpeakerLabel
         self.startSec = startSec
         self.endSec = endSec
         self.rawText = rawText
         self.editedText = editedText
+        self.embedding = embedding
         self.createdAt = createdAt
     }
 
@@ -431,6 +440,47 @@ public struct MeetingSegment: Identifiable, Equatable, Sendable {
             return edited
         }
         return rawText
+    }
+}
+
+public struct SpeakerProfile: Identifiable, Equatable, Sendable {
+    public var id: Int64
+    public var name: String
+    public var centroid: [Float]
+    public var sampleCount: Int
+    public var notes: String
+    public var createdAt: Date
+    public var updatedAt: Date
+
+    public init(
+        id: Int64 = 0,
+        name: String,
+        centroid: [Float],
+        sampleCount: Int = 1,
+        notes: String = "",
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.centroid = centroid
+        self.sampleCount = sampleCount
+        self.notes = notes
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public static func encodeEmbedding(_ vec: [Float]) -> Data {
+        vec.withUnsafeBufferPointer { Data(buffer: $0) }
+    }
+
+    public static func decodeEmbedding(_ data: Data?) -> [Float]? {
+        guard let data, !data.isEmpty, data.count % MemoryLayout<Float>.size == 0 else { return nil }
+        let count = data.count / MemoryLayout<Float>.size
+        return data.withUnsafeBytes { raw in
+            let ptr = raw.bindMemory(to: Float.self)
+            return Array(ptr.prefix(count))
+        }
     }
 }
 

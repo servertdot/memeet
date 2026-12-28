@@ -268,26 +268,119 @@ struct CorrectionsView: View {
     }
 }
 
-// MARK: - Meetings Placeholder (Stage 2 Preview)
+// MARK: - People View (Saved Colleague Voice Profiles)
 
-struct MeetingsPlaceholderView: View {
-    var body: some View {
-        VStack(spacing: 16) {
-            Spacer()
-            Image(systemName: "person.2.wave.2.fill")
-                .font(.system(size: 42))
-                .foregroundStyle(MeMeetTheme.accentBlue)
-            Text("Meetings & Diarization — Этап 2")
-                .font(.system(size: 20, weight: .bold))
-                .foregroundStyle(MeMeetTheme.textPrimary)
-            Text("На следующем этапе сюда добавится двухканальная запись созвонов (микрофон «Я» + системный звук через Core Audio Process Tap), разделение нескольких собеседников по голосу, профили коллег и генерация саммари (Offline / Hybrid LLM).")
-                .font(.system(size: 13))
-                .foregroundStyle(MeMeetTheme.textSecondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 480)
-            Spacer()
+struct PeopleView: View {
+    @ObservedObject var appState: AppState
+
+    private var filteredProfiles: [SpeakerProfile] {
+        let q = appState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return appState.speakerProfiles }
+        return appState.speakerProfiles.filter {
+            $0.name.lowercased().contains(q) || $0.notes.lowercased().contains(q)
         }
-        .padding(32)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("People & Voice Profiles")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(MeMeetTheme.textPrimary)
+                    Text("Локальные 256-мерные голосовые профили (CoreML WeSpeaker ResNet34). MeMeet автоматически узнаёт сохранённых собеседников на новых созвонах и добавляет их имена в Context Biasing.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(MeMeetTheme.textSecondary)
+                }
+                Spacer()
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(appState.isDiarizationReady ? MeMeetTheme.recordGreen : MeMeetTheme.warningAmber)
+                        .frame(width: 7, height: 7)
+                    Text(appState.isDiarizationReady ? "WeSpeaker ANE Ready" : "Модели диаризации не загружены")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.textSecondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule()
+                        .fill(Color.white.opacity(0.05))
+                        .overlay(Capsule().stroke(MeMeetTheme.border))
+                )
+            }
+
+            if filteredProfiles.isEmpty {
+                VStack(spacing: 10) {
+                    Spacer()
+                    Image(systemName: "person.wave.2")
+                        .font(.system(size: 32))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                    Text("Сохранённых голосов пока нет")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.textSecondary)
+                    Text("После созвона кликните по «Собеседник 1» в транскрипте, введите имя и отметьте «Запомнить голос» — профиль появится здесь.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 440)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(filteredProfiles) { profile in
+                            let color = MeMeetTheme.speakerColor(clusterId: "profile_\(profile.id)", channel: .remote)
+                            HStack(spacing: 12) {
+                                ZStack {
+                                    Circle()
+                                        .fill(color.opacity(0.18))
+                                        .frame(width: 34, height: 34)
+                                    Text(String(profile.name.prefix(1)).uppercased())
+                                        .font(.system(size: 14, weight: .bold))
+                                        .foregroundStyle(color)
+                                }
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(profile.name)
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .foregroundStyle(MeMeetTheme.textPrimary)
+                                        Image(systemName: "checkmark.seal.fill")
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(color)
+                                    }
+                                    Text("\(profile.sampleCount) голосовых фрагментов · \(profile.centroid.count)-dim WeSpeaker")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(MeMeetTheme.textMuted)
+                                }
+
+                                Spacer()
+
+                                Button {
+                                    appState.deleteSpeakerProfile(profile)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(MeMeetTheme.textMuted)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Удалить голосовой профиль")
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(MeMeetTheme.cardBg)
+                                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(MeMeetTheme.border))
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        .padding(24)
     }
 }
 

@@ -211,6 +211,7 @@ struct MainWindowView: View {
         switch section {
         case .dictations: return appState.dictations.count
         case .meetings: return appState.meetings.count
+        case .people: return appState.speakerProfiles.count
         case .dictionary: return appState.dictionaryTerms.count
         case .corrections: return appState.correctionPairs.count
         default: return nil
@@ -265,7 +266,9 @@ struct MainWindowView: View {
     private var statusSubtitle: String {
         switch appState.engineStatus {
         case .loading: return "Initializing INT4 engine"
-        case .ready(_, let threads, _): return "Offline · \(threads) P-cores · \(appState.languageMode.shortLabel)"
+        case .ready(_, let threads, _):
+            let diar = appState.isDiarizationReady ? " · ANE Diarization" : ""
+            return "Offline · \(threads)P · \(appState.languageMode.shortLabel)\(diar)"
         case .missingModels(let msg): return msg
         case .error(let msg): return msg
         }
@@ -292,6 +295,10 @@ struct MainWindowView: View {
             }
         case .meetings:
             MeetingsWorkspaceView(appState: appState)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(MeMeetTheme.detailBg)
+        case .people:
+            PeopleView(appState: appState)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(MeMeetTheme.detailBg)
         case .dictionary:

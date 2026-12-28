@@ -27,6 +27,9 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR/models"
 
 cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
 cp "$ROOT_DIR/models/"*.{tzf,onnx,tpar,bin} "$RESOURCES_DIR/models/" 2>/dev/null || true
+if [ -d "$ROOT_DIR/models/diarization" ]; then
+  cp -R "$ROOT_DIR/models/diarization" "$RESOURCES_DIR/models/"
+fi
 
 cat > "$CONTENTS/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
