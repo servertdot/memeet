@@ -916,4 +916,186 @@ final class MeMeetCoreTests: XCTestCase {
         XCTAssertEqual(deleteMatch?.plan.tool, "click_ui_element")
         XCTAssertEqual(deleteMatch?.plan.risk, .medium)
     }
+
+    func testMultiStepUIPrimitivesDirectivesAndHotkeys() throws {
+        // 1. Multi-step command detection (positive vs negative)
+        XCTAssertTrue(UIInspectorEngine.looksLikeMultiStepCommand("открой телеграм и напиши Саше привет"))
+        XCTAssertTrue(UIInspectorEngine.looksLikeMultiStepCommand("напиши в телеграм Саше что релиз в четверг"))
+        XCTAssertTrue(UIInspectorEngine.looksLikeMultiStepCommand("open chrome and search for swift concurrency"))
+        XCTAssertFalse(UIInspectorEngine.looksLikeMultiStepCommand("перепиши вежливо на английском"))
+        XCTAssertFalse(UIInspectorEngine.looksLikeMultiStepCommand("открой телеграм"))
+        XCTAssertFalse(UIInspectorEngine.looksLikeMultiStepCommand("нажми Отправить"))
+
+        // 2. Snapshot fingerprint stability & change detection + focused input formatting
+        let snap1 = UIInspectionSnapshot(
+            appName: "Telegram",
+            appBundleId: "ru.keepcoder.Telegram",
+            windowTitle: "Telegram",
+            elements: [
+                InspectableUIElement(id: 1, kind: .textField, label: "Search", isFocused: true),
+                InspectableUIElement(id: 2, kind: .row, label: "Саша Иванов")
+            ]
+        )
+        let snap2 = UIInspectionSnapshot(
+            appName: "Telegram",
+            appBundleId: "ru.keepcoder.Telegram",
+            windowTitle: "Саша Иванов",
+            elements: [
+                InspectableUIElement(id: 1, kind: .textField, label: "Message", isFocused: true)
+            ]
+        )
+        XCTAssertEqual(UIInspectorEngine.snapshotFingerprint(snap1), UIInspectorEngine.snapshotFingerprint(snap1))
+        XCTAssertNotEqual(UIInspectorEngine.snapshotFingerprint(snap1), UIInspectorEngine.snapshotFingerprint(snap2))
+        XCTAssertTrue(UIInspectorEngine.formatForPrompt(snap1).contains("#1 [input, focused] Search"))
+        XCTAssertTrue(UIInspectorEngine.formatForPrompt(snap1).contains("#2 [row] Саша Иванов"))
+
+        // 3. InputPrimitivesEngine hotkey parsing & sensitivity classification
+        XCTAssertNotNil(InputPrimitivesEngine.parseHotkeySpec("cmd+k"))
+        XCTAssertNotNil(InputPrimitivesEngine.parseHotkeySpec("cmd+shift+t"))
+        XCTAssertNotNil(InputPrimitivesEngine.parseHotkeySpec("return"))
+        XCTAssertNotNil(InputPrimitivesEngine.parseHotkeySpec("down"))
+        XCTAssertNotNil(InputPrimitivesEngine.parseHotkeySpec("escape"))
+        XCTAssertNil(InputPrimitivesEngine.parseHotkeySpec("not_a_real_key_xyz"))
+
+        XCTAssertFalse(InputPrimitivesEngine.isSensitiveHotkey("cmd+k"))
+        XCTAssertFalse(InputPrimitivesEngine.isSensitiveHotkey("cmd+l"))
+        XCTAssertFalse(InputPrimitivesEngine.isSensitiveHotkey("shift+return"))
+        XCTAssertTrue(InputPrimitivesEngine.isSensitiveHotkey("return"))
+        XCTAssertTrue(InputPrimitivesEngine.isSensitiveHotkey("cmd+return"))
+        XCTAssertTrue(InputPrimitivesEngine.isSensitiveHotkey("cmd+q"))
+
+        // 4. Multi-step [[ACTIONS]], [[DONE]], [[FETCH_MEETING]] parsing & risk assignment
+        let batchResponse = """
+        [[ACTIONS]]
+        [
+            {"tool": "open_app", "args": {"name": "Telegram"}, "summary": "Открыть Telegram"},
+            {"tool": "press_hotkey", "args": {"keys": "cmd+k"}, "summary": "Открыть поиск"},
+            {"tool": "type_text", "args": {"text": "Саша", "submit": false}, "summary": "Ввести Саша"}
+        ]
+        [[/ACTIONS]]
+        """
+        guard case .actions(let batch) = VoiceActionEngine.parseAgentDirective(from: batchResponse, commandText: "открой телеграм и найди Сашу", uiSnapshot: snap1) else {
+            XCTFail("Expected .actions batch")
+            return
+        }
+        XCTAssertEqual(batch.count, 3)
+        XCTAssertEqual(batch.map(\.tool), ["open_app", "press_hotkey", "type_text"])
+        XCTAssertTrue(batch.allSatisfy { $0.risk == .low })
+
+        let submitResponse = """
+        [[ACTIONS]]
+        [{"tool": "type_text", "args": {"text": "Привет!", "submit": true}, "summary": "Отправить сообщение"}]
+        [[/ACTIONS]]
+        """
+        guard case .actions(let submitBatch) = VoiceActionEngine.parseAgentDirective(from: submitResponse, commandText: "отправь привет", uiSnapshot: snap2) else {
+            XCTFail("Expected .actions for submit")
+            return
+        }
+        XCTAssertEqual(submitBatch.first?.risk, .medium)
+
+        guard case .done(let doneMsg) = VoiceActionEngine.parseAgentDirective(from: "[[DONE]] Сообщение отправлено Саше [[/DONE]]", commandText: "test") else {
+            XCTFail("Expected .done")
+            return
+        }
+        XCTAssertEqual(doneMsg, "Сообщение отправлено Саше")
+
+        guard case .needMeeting(let mId) = VoiceActionEngine.parseAgentDirective(from: "[[FETCH_MEETING: 19]]", commandText: "test") else {
+            XCTFail("Expected .needMeeting")
+            return
+        }
+        XCTAssertEqual(mId, 19)
+    }
+
+    func testMultiStepAgentRunnerBatchCheckpointApproveAndCancel() async throws {
+        final class TestBox: @unchecked Sendable {
+            let lock = NSLock()
+            var executedTools: [String] = []
+            var sawCheckpoint = false
+            var finishedMessage: String?
+            var didCancel = false
+            var runner: MultiStepAgentRunner?
+        }
+
+        // Test A: Turn 1 (2 low-risk batched actions) -> Turn 2 (medium-risk checkpoint -> approved) -> Turn 3 (done)
+        let boxA = TestBox()
+
+        let step1PlanA = VoiceActionPlan(tool: "open_app", rawArgumentsData: Data(#"{"name":"Telegram"}"#.utf8), argumentPreviews: [], summary: "Open Telegram", commandText: "goal", risk: .low)
+        let step1PlanB = VoiceActionPlan(tool: "press_hotkey", rawArgumentsData: Data(#"{"keys":"cmd+k"}"#.utf8), argumentPreviews: [], summary: "Cmd+K", commandText: "goal", risk: .low)
+        let step2Submit = VoiceActionPlan(tool: "type_text", rawArgumentsData: Data(#"{"text":"Привет","submit":true}"#.utf8), argumentPreviews: [], summary: "Send message", commandText: "goal", risk: .medium)
+
+        let runner = MultiStepAgentRunner(
+            observeUI: {
+                boxA.lock.lock()
+                let n = boxA.executedTools.count
+                boxA.lock.unlock()
+                return UIInspectionSnapshot(appName: "Telegram", windowTitle: "State-\(n)")
+            },
+            planTurn: { _, stepIndex, _, _, _, _ in
+                switch stepIndex {
+                case 1: return .actions([step1PlanA, step1PlanB])
+                case 2: return .actions([step2Submit])
+                default: return .done(message: "Отправлено")
+                }
+            },
+            executeAction: { plan, _ in
+                boxA.lock.lock()
+                boxA.executedTools.append(plan.tool)
+                boxA.lock.unlock()
+                return VoiceActionExecutionOutcome(toastMessage: "OK \(plan.tool)")
+            },
+            sleepMs: { _ in }
+        )
+        boxA.runner = runner
+
+        await runner.run(goal: "открой телеграм и напиши Саше", maxSteps: 5, confirmActions: true) { event in
+            switch event {
+            case .checkpointRequired(_, _, let plan):
+                boxA.lock.lock()
+                boxA.sawCheckpoint = (plan.tool == "type_text")
+                boxA.lock.unlock()
+                boxA.runner?.resumeCheckpoint(approved: true)
+            case .finished(let msg, _, _):
+                boxA.lock.lock()
+                boxA.finishedMessage = msg
+                boxA.lock.unlock()
+            default:
+                break
+            }
+        }
+
+        XCTAssertTrue(boxA.sawCheckpoint)
+        XCTAssertEqual(boxA.executedTools, ["open_app", "press_hotkey", "type_text"])
+        XCTAssertEqual(boxA.finishedMessage, "Отправлено")
+
+        // Test B: Cancelling at checkpoint must prevent the medium-risk action from executing
+        let boxB = TestBox()
+        let runnerB = MultiStepAgentRunner(
+            observeUI: { UIInspectionSnapshot(appName: "Telegram", windowTitle: "Chat") },
+            planTurn: { _, _, _, _, _, _ in .actions([step2Submit]) },
+            executeAction: { plan, _ in
+                boxB.lock.lock()
+                boxB.executedTools.append(plan.tool)
+                boxB.lock.unlock()
+                return VoiceActionExecutionOutcome(toastMessage: "Should not run")
+            },
+            sleepMs: { _ in }
+        )
+        boxB.runner = runnerB
+
+        await runnerB.run(goal: "отправь сообщение", maxSteps: 4, confirmActions: true) { event in
+            switch event {
+            case .checkpointRequired:
+                boxB.runner?.resumeCheckpoint(approved: false)
+            case .cancelled:
+                boxB.lock.lock()
+                boxB.didCancel = true
+                boxB.lock.unlock()
+            default:
+                break
+            }
+        }
+
+        XCTAssertTrue(boxB.didCancel)
+        XCTAssertTrue(boxB.executedTools.isEmpty)
+    }
 }

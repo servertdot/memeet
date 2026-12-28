@@ -729,6 +729,10 @@ public struct VoiceActionPlan: Equatable, Sendable {
         case "run_shortcut": return "Apple Shortcuts"
         case "click_ui_element": return L10n.tr("Click UI", ru: "Нажать элемент")
         case "trigger_menu_item": return L10n.tr("App Menu", ru: "Меню приложения")
+        case "type_text": return L10n.tr("Type Text", ru: "Ввод текста")
+        case "press_hotkey": return L10n.tr("Hotkey", ru: "Клавиша")
+        case "scroll": return L10n.tr("Scroll", ru: "Прокрутка")
+        case "wait": return L10n.tr("Wait", ru: "Пауза")
         default:
             if tool.hasPrefix("mcp::") {
                 let parts = tool.split(separator: ":", omittingEmptySubsequences: true)
@@ -750,6 +754,10 @@ public struct VoiceActionPlan: Equatable, Sendable {
         case "run_shortcut": return "bolt.fill"
         case "click_ui_element": return "cursorarrow.click.2"
         case "trigger_menu_item": return "menubar.rectangle"
+        case "type_text": return "keyboard"
+        case "press_hotkey": return "command"
+        case "scroll": return "arrow.up.arrow.down"
+        case "wait": return "clock"
         default:
             return tool.hasPrefix("mcp::") ? "puzzlepiece.extension.fill" : "sparkles"
         }
@@ -778,6 +786,59 @@ public struct VoiceCommandResult: Equatable, Sendable {
         self.referencedMeetings = referencedMeetings
         self.usedMeetingsContext = usedMeetingsContext
         self.actionPlan = actionPlan
+    }
+}
+
+public struct AgentStepRecord: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let stepNumber: Int
+    public let tool: String
+    public let summary: String
+    public let outcome: String
+    public let succeeded: Bool
+
+    public init(
+        id: UUID = UUID(),
+        stepNumber: Int,
+        tool: String,
+        summary: String,
+        outcome: String,
+        succeeded: Bool
+    ) {
+        self.id = id
+        self.stepNumber = stepNumber
+        self.tool = tool
+        self.summary = summary
+        self.outcome = outcome
+        self.succeeded = succeeded
+    }
+}
+
+public enum AgentTurnDirective: Equatable, Sendable {
+    case actions([VoiceActionPlan])
+    case done(message: String)
+    case needMeeting(id: Int64)
+}
+
+public struct AgentProgressState: Equatable, Sendable {
+    public let goal: String
+    public let currentStep: Int
+    public let maxSteps: Int
+    public let statusText: String
+    public let completedSteps: [AgentStepRecord]
+
+    public init(
+        goal: String,
+        currentStep: Int,
+        maxSteps: Int,
+        statusText: String,
+        completedSteps: [AgentStepRecord] = []
+    ) {
+        self.goal = goal
+        self.currentStep = currentStep
+        self.maxSteps = maxSteps
+        self.statusText = statusText
+        self.completedSteps = completedSteps
     }
 }
 

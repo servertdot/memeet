@@ -9,6 +9,8 @@ public enum UIElementKind: String, Codable, Sendable {
     case checkbox
     case popup
     case menuItem
+    case textField
+    case row
 
     public var promptTag: String {
         switch self {
@@ -18,6 +20,8 @@ public enum UIElementKind: String, Codable, Sendable {
         case .checkbox: return "checkbox"
         case .popup: return "popup"
         case .menuItem: return "menu"
+        case .textField: return "input"
+        case .row: return "row"
         }
     }
 }
@@ -29,6 +33,7 @@ public struct InspectableUIElement: Identifiable, Equatable, Sendable {
     public let menuPath: [String]
     public let frame: CGRect?
     public let isSensitive: Bool
+    public let isFocused: Bool
 
     public init(
         id: Int,
@@ -36,7 +41,8 @@ public struct InspectableUIElement: Identifiable, Equatable, Sendable {
         label: String,
         menuPath: [String] = [],
         frame: CGRect? = nil,
-        isSensitive: Bool = false
+        isSensitive: Bool = false,
+        isFocused: Bool = false
     ) {
         self.id = id
         self.kind = kind
@@ -44,6 +50,7 @@ public struct InspectableUIElement: Identifiable, Equatable, Sendable {
         self.menuPath = menuPath
         self.frame = frame
         self.isSensitive = isSensitive
+        self.isFocused = isFocused
     }
 }
 
@@ -122,14 +129,107 @@ public enum UIInspectorEngine {
         return uiCommandCues.contains { lower.contains($0) }
     }
 
+    private static let multiStepSequencePhrases: [String] = [
+        // Russian
+        " и напиши", " и отправь", " и найди", " и нажми", " и открой",
+        " и кликни", " и перейди", " и выбери", " и сохрани", " и создай",
+        " и введи", " потом ", " затем ", " после этого ",
+        // English
+        " and write", " and send", " and message", " and find", " and search",
+        " and click", " and open", " and type", " and then", " then "
+    ]
+
+    private static let crossAppMessagingPhrases: [String] = [
+        "напиши в телеграм", "напиши в телегу", "напиши в слэк", "напиши в слак",
+        "напиши в telegram", "напиши в slack",
+        "отправь в телеграм", "отправь в слэк", "отправь в слак",
+        "отправь в telegram", "отправь в slack",
+        "message on telegram", "message in telegram",
+        "message on slack", "message in slack",
+        "send in slack", "send on slack",
+        "send in telegram", "send on telegram"
+    ]
+
+    private static let multiStepOpenTokens: Set<String> = [
+        "открой", "открыть", "open"
+    ]
+
+    private static let multiStepOpenPhrases: [String] = [
+        "зайди в", "go to"
+    ]
+
+    private static let multiStepRussianActionPrefixes: [String] = [
+        "напиши", "написать", "сообщени", "чат", "найди", "найти",
+        "поищи", "поискать", "введи", "ввести", "вбей", "загугли"
+    ]
+
+    private static let multiStepEnglishActionTokens: Set<String> = [
+        "message", "messages", "chat", "chats", "search", "type", "find"
+    ]
+
+    /// Detects chained or cross-app multi-step intents (RU & EN) while staying `false`
+    /// for simple single-step rewrites, single app opens, or single clicks.
+    public static func looksLikeMultiStepCommand(_ command: String) -> Bool {
+        let lower = command.lowercased()
+        let cleaned = lower
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !cleaned.isEmpty else { return false }
+
+        let padded = " \(cleaned) "
+        if multiStepSequencePhrases.contains(where: { padded.contains($0) }) {
+            return true
+        }
+        if crossAppMessagingPhrases.contains(where: { cleaned.contains($0) }) {
+            return true
+        }
+
+        let tokens = cleaned.split(separator: " ").map(String.init)
+        let hasOpenVerb = tokens.contains(where: { multiStepOpenTokens.contains($0) })
+            || multiStepOpenPhrases.contains(where: { padded.contains(" \($0) ") })
+
+        if hasOpenVerb {
+            let hasFollowUpAction = tokens.contains { token in
+                if multiStepEnglishActionTokens.contains(token) {
+                    return true
+                }
+                return multiStepRussianActionPrefixes.contains { token.hasPrefix($0) }
+            }
+            if hasFollowUpAction {
+                return true
+            }
+        }
+
+        return false
+    }
+
     public static func isSensitiveLabel(_ label: String) -> Bool {
         let lower = label.lowercased()
         return sensitiveKeywords.contains { lower.contains($0) }
     }
 
+    /// Deterministic compact fingerprint of a UI snapshot so multi-step loops can detect UI changes vs stalls.
+    public static func snapshotFingerprint(_ snapshot: UIInspectionSnapshot) -> String {
+        let focusedLabel = snapshot.elements.first(where: { $0.isFocused })?.label ?? ""
+        let topLabels = snapshot.elements
+            .prefix(25)
+            .map { "\($0.kind.rawValue):\($0.label)" }
+            .joined(separator: "|")
+        let payload = "\(snapshot.appBundleId)\u{1F}\(snapshot.windowTitle)\u{1F}\(focusedLabel)\u{1F}\(topLabels)"
+
+        // FNV-1a 64-bit hash (deterministic across runs)
+        var hash: UInt64 = 14695981039346656037
+        for byte in payload.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return "\(snapshot.appBundleId)#\(String(hash, radix: 16))"
+    }
+
     // MARK: - Capture Active Window & Menu Bar
 
-    /// Inspects the frontmost application's visible window controls + menu bar items within a strict time budget (~45 ms).
+    /// Inspects the frontmost application's visible window controls + menu bar items within a strict time budget (~55 ms).
     public static func captureFrontmostWindow(
         maxWindowElements: Int = 55,
         maxMenuItems: Int = 35,
@@ -149,10 +249,23 @@ public enum UIInspectorEngine {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         enableAccessibilityForWebApps(appElement)
 
+        let systemWide = AXUIElementCreateSystemWide()
+        var focusedElement = copyAXElement(systemWide, attribute: kAXFocusedUIElementAttribute)
+        if let focused = focusedElement {
+            var pid: pid_t = 0
+            if AXUIElementGetPid(focused, &pid) != .success || pid != app.processIdentifier {
+                focusedElement = nil
+            }
+        }
+        if focusedElement == nil {
+            focusedElement = copyAXElement(appElement, attribute: kAXFocusedUIElementAttribute)
+        }
+
         var collected: [InspectableUIElement] = []
         var liveMap: [Int: AXUIElement] = [:]
         var nextId = 1
         var seenKeys = Set<String>()
+        var foundFocused = false
 
         var windowTitle = ""
         if let focusedWindow = copyAXElement(appElement, attribute: kAXFocusedWindowAttribute) {
@@ -162,14 +275,37 @@ public enum UIInspectorEngine {
             collectWindowElementsBFS(
                 root: focusedWindow,
                 windowFrame: windowFrame,
+                focusedElement: focusedElement,
                 maxElements: maxWindowElements,
                 maxVisitedNodes: 550,
                 deadline: deadline,
                 collected: &collected,
                 liveMap: &liveMap,
                 nextId: &nextId,
-                seenKeys: &seenKeys
+                seenKeys: &seenKeys,
+                foundFocused: &foundFocused
             )
+        }
+
+        // Ensure the currently focused editable input is always present (never secure password fields)
+        if let focused = focusedElement, !foundFocused {
+            let role = copyString(focused, attribute: kAXRoleAttribute) ?? ""
+            let subrole = copyString(focused, attribute: kAXSubroleAttribute) ?? ""
+            let isSecure = subrole == (kAXSecureTextFieldSubrole as String) || role == "AXSecureTextField"
+            if !isSecure && isEditableInputElement(focused, role: role) {
+                let label = extractInputLabel(of: focused, role: role, isFocused: true) ?? "Focused input"
+                let id = nextId
+                nextId += 1
+                collected.append(InspectableUIElement(
+                    id: id,
+                    kind: .textField,
+                    label: label,
+                    frame: readFrame(of: focused),
+                    isSensitive: false,
+                    isFocused: true
+                ))
+                liveMap[id] = focused
+            }
         }
 
         collectMenuBarItems(
@@ -202,12 +338,46 @@ public enum UIInspectorEngine {
         var lines = [header]
         for el in snapshot.elements.prefix(maxItems) {
             let cleanLabel = el.label.replacingOccurrences(of: "\n", with: " ")
-            lines.append("#\(el.id) [\(el.kind.promptTag)] \(cleanLabel)")
+            let tag = el.isFocused ? "\(el.kind.promptTag), focused" : el.kind.promptTag
+            lines.append("#\(el.id) [\(tag)] \(cleanLabel)")
         }
         return lines.joined(separator: "\n")
     }
 
-    // MARK: - Perform Press / Click Action
+    // MARK: - Perform Press / Focus / Click Actions
+
+    /// Focuses a captured UI element via `kAXFocusedAttribute = true`, falling back to a safe click at its center frame.
+    public static func focus(elementId: Int, in snapshot: UIInspectionSnapshot) -> Bool {
+        guard let meta = snapshot.element(withId: elementId),
+              let axElement = snapshot.liveAXElement(for: elementId) else {
+            return false
+        }
+
+        let setErr = AXUIElementSetAttributeValue(axElement, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        if setErr == .success {
+            var focusedRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axElement, kAXFocusedAttribute as CFString, &focusedRef) == .success,
+               let isNowFocused = focusedRef as? Bool,
+               isNowFocused {
+                return true
+            }
+            let systemWide = AXUIElementCreateSystemWide()
+            if let sysFocused = copyAXElement(systemWide, attribute: kAXFocusedUIElementAttribute),
+               CFEqual(axElement, sysFocused) {
+                return true
+            }
+        }
+
+        let liveFrame = readFrame(of: axElement) ?? meta.frame
+        if let frame = liveFrame, frame.width >= 2, frame.height >= 2 {
+            let clickPoint = CGPoint(x: frame.midX, y: frame.midY)
+            if performSafeClick(at: clickPoint) {
+                return true
+            }
+        }
+
+        return setErr == .success
+    }
 
     /// Presses a captured UI element via `kAXPressAction` (with `kAXConfirmAction` and cursor-restoring
     /// `CGEvent` click fallback for custom web buttons in Chrome/Electron).
@@ -289,17 +459,21 @@ public enum UIInspectorEngine {
     private static func collectWindowElementsBFS(
         root: AXUIElement,
         windowFrame: CGRect?,
+        focusedElement: AXUIElement?,
         maxElements: Int,
         maxVisitedNodes: Int,
         deadline: CFAbsoluteTime,
         collected: inout [InspectableUIElement],
         liveMap: inout [Int: AXUIElement],
         nextId: inout Int,
-        seenKeys: inout Set<String>
+        seenKeys: inout Set<String>,
+        foundFocused: inout Bool
     ) {
         var queue: [(element: AXUIElement, depth: Int, inTabGroup: Bool)] = [(root, 0, false)]
         var head = 0
         var visited = 0
+        var rowCount = 0
+        let maxRows = 20
         let maxDepth = 14
 
         while head < queue.count && visited < maxVisitedNodes && collected.count < maxElements {
@@ -312,6 +486,11 @@ public enum UIInspectorEngine {
 
             let role = copyString(current.element, attribute: kAXRoleAttribute) ?? ""
             let subrole = copyString(current.element, attribute: kAXSubroleAttribute) ?? ""
+
+            // Never inspect or collect secure password fields
+            if subrole == (kAXSecureTextFieldSubrole as String) || role == "AXSecureTextField" {
+                continue
+            }
 
             // Skip menus/scrollbars/splitters to stay focused on interactive controls
             if role == (kAXMenuBarRole as String) || role == (kAXScrollBarRole as String) || role == (kAXSplitterRole as String) {
@@ -328,30 +507,73 @@ public enum UIInspectorEngine {
                 continue
             }
 
+            let isFocused = isSameAXElement(current.element, focusedElement)
+
             if let kind = mapInteractiveKind(role: role, subrole: subrole, inTabGroup: isTabGroup) {
-                if isEnabled(current.element),
-                   let label = extractBestLabel(of: current.element, kind: kind),
-                   !label.isEmpty {
-                    let isVisibleSize = (frame == nil) || ((frame?.width ?? 0) >= 2 && (frame?.height ?? 0) >= 2)
-                    if isVisibleSize {
-                        let dedupKey = "\(kind.rawValue)|\(label.lowercased())"
-                        if seenKeys.insert(dedupKey).inserted {
-                            let id = nextId
-                            nextId += 1
-                            collected.append(InspectableUIElement(
-                                id: id,
-                                kind: kind,
-                                label: label,
-                                frame: frame,
-                                isSensitive: isSensitiveLabel(label)
-                            ))
-                            liveMap[id] = current.element
+                if kind == .row {
+                    // Cap visible rows so chat/mail/file lists appear clearly without crowding out buttons
+                    if rowCount >= maxRows {
+                        if role == (kAXRowRole as String) || role == "AXOutlineRow" {
+                            continue
+                        }
+                    } else if frame == nil || (frame?.height ?? 0) <= 220 {
+                        let isVisibleSize = (frame == nil) || ((frame?.width ?? 0) >= 2 && (frame?.height ?? 0) >= 2)
+                        if isVisibleSize, let label = collectRowStaticText(of: current.element), !label.isEmpty {
+                            let dedupKey = isFocused ? "row|\(label.lowercased())|focused" : "row|\(label.lowercased())"
+                            if seenKeys.insert(dedupKey).inserted {
+                                let id = nextId
+                                nextId += 1
+                                if isFocused { foundFocused = true }
+                                collected.append(InspectableUIElement(
+                                    id: id,
+                                    kind: .row,
+                                    label: label,
+                                    frame: frame,
+                                    isSensitive: false,
+                                    isFocused: isFocused
+                                ))
+                                liveMap[id] = current.element
+                                rowCount += 1
+                            }
+                            continue
                         }
                     }
-                }
-                // Don't descend into leaf buttons/links/checkboxes (saves huge time on web buttons with nested spans)
-                if kind == .button || kind == .link || kind == .checkbox || kind == .tab {
-                    continue
+                } else {
+                    let extractedLabel: String?
+                    if kind == .textField {
+                        extractedLabel = extractInputLabel(of: current.element, role: role, isFocused: isFocused)
+                    } else {
+                        extractedLabel = extractBestLabel(of: current.element, kind: kind)
+                    }
+
+                    if isEnabled(current.element),
+                       let label = extractedLabel,
+                       !label.isEmpty {
+                        let isVisibleSize = (frame == nil) || ((frame?.width ?? 0) >= 2 && (frame?.height ?? 0) >= 2)
+                        if isVisibleSize {
+                            let dedupKey = isFocused
+                                ? "\(kind.rawValue)|\(label.lowercased())|focused"
+                                : "\(kind.rawValue)|\(label.lowercased())"
+                            if seenKeys.insert(dedupKey).inserted {
+                                let id = nextId
+                                nextId += 1
+                                if isFocused { foundFocused = true }
+                                collected.append(InspectableUIElement(
+                                    id: id,
+                                    kind: kind,
+                                    label: label,
+                                    frame: frame,
+                                    isSensitive: kind == .textField ? false : isSensitiveLabel(label),
+                                    isFocused: isFocused
+                                ))
+                                liveMap[id] = current.element
+                            }
+                        }
+                    }
+                    // Don't descend into leaf controls (saves huge time on web buttons/inputs with nested spans)
+                    if kind == .button || kind == .link || kind == .checkbox || kind == .tab || kind == .textField {
+                        continue
+                    }
                 }
             }
 
@@ -366,6 +588,9 @@ public enum UIInspectorEngine {
     }
 
     private static func mapInteractiveKind(role: String, subrole: String, inTabGroup: Bool) -> UIElementKind? {
+        if subrole == (kAXSecureTextFieldSubrole as String) || role == "AXSecureTextField" {
+            return nil
+        }
         switch role {
         case kAXButtonRole:
             if subrole == "AXTabButton" { return .tab }
@@ -380,6 +605,10 @@ public enum UIInspectorEngine {
             return .checkbox
         case kAXPopUpButtonRole, kAXMenuButtonRole:
             return .popup
+        case kAXTextFieldRole, "AXSearchField", kAXTextAreaRole, kAXComboBoxRole:
+            return .textField
+        case kAXRowRole, "AXCell", "AXOutlineRow":
+            return .row
         default:
             return nil
         }
@@ -441,6 +670,117 @@ public enum UIInspectorEngine {
     }
 
     // MARK: - AX Attribute Helpers
+
+    private static func isSameAXElement(_ lhs: AXUIElement, _ rhs: AXUIElement?) -> Bool {
+        guard let rhs else { return false }
+        return CFEqual(lhs, rhs)
+    }
+
+    private static func isEditableInputElement(_ element: AXUIElement, role: String) -> Bool {
+        if role == (kAXTextFieldRole as String)
+            || role == "AXSearchField"
+            || role == (kAXTextAreaRole as String)
+            || role == (kAXComboBoxRole as String) {
+            return true
+        }
+        guard role != "AXWebArea" else { return false }
+        var editableRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editableRef) == .success,
+           let editable = editableRef as? Bool,
+           editable {
+            return true
+        }
+        return false
+    }
+
+    private static func extractInputLabel(of element: AXUIElement, role: String, isFocused: Bool) -> String? {
+        var baseName: String?
+        for attr in ["AXPlaceholderValue", kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute] {
+            if let s = copyString(element, attribute: attr)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !s.isEmpty {
+                baseName = s
+                break
+            }
+        }
+        if baseName == nil, let titleEl = copyAXElement(element, attribute: kAXTitleUIElementAttribute) {
+            if let s = copyString(titleEl, attribute: kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !s.isEmpty {
+                baseName = s
+            } else if let s = copyString(titleEl, attribute: kAXTitleAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !s.isEmpty {
+                baseName = s
+            }
+        }
+
+        let rawValue = copyString(element, attribute: kAXValueAttribute)?
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let valuePreview: String?
+        if let rawValue, !rawValue.isEmpty, rawValue != baseName {
+            if rawValue.count > 24 {
+                valuePreview = String(rawValue.prefix(24)) + "…"
+            } else {
+                valuePreview = rawValue
+            }
+        } else {
+            valuePreview = nil
+        }
+
+        if let base = baseName, !base.isEmpty {
+            if let preview = valuePreview {
+                return clampLabel("\(base) (typing: \(preview))")
+            }
+            return clampLabel(base)
+        }
+
+        if let preview = valuePreview {
+            let fallbackBase = role == "AXSearchField" ? "Search" : "Input"
+            return clampLabel("\(fallbackBase) (typing: \(preview))")
+        }
+
+        if role == "AXSearchField" {
+            return "Search"
+        }
+        if isFocused {
+            return "Focused input"
+        }
+        return nil
+    }
+
+    private static func collectRowStaticText(of element: AXUIElement) -> String? {
+        var parts: [String] = []
+        var seen = Set<String>()
+        collectStaticTextFragments(of: element, depth: 0, maxDepth: 4, limit: 3, into: &parts, seen: &seen)
+        guard !parts.isEmpty else { return nil }
+        return clampLabel(parts.joined(separator: " — "))
+    }
+
+    private static func collectStaticTextFragments(
+        of element: AXUIElement,
+        depth: Int,
+        maxDepth: Int,
+        limit: Int,
+        into parts: inout [String],
+        seen: inout Set<String>
+    ) {
+        guard depth < maxDepth, parts.count < limit, let children = copyChildren(of: element) else { return }
+        for child in children.prefix(12) {
+            if parts.count >= limit { break }
+            let role = copyString(child, attribute: kAXRoleAttribute) ?? ""
+            if role == (kAXStaticTextRole as String) {
+                let candidate = (copyString(child, attribute: kAXValueAttribute) ?? copyString(child, attribute: kAXTitleAttribute))?
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if let text = candidate, !text.isEmpty, seen.insert(text.lowercased()).inserted {
+                    parts.append(text)
+                }
+            } else {
+                collectStaticTextFragments(of: child, depth: depth + 1, maxDepth: maxDepth, limit: limit, into: &parts, seen: &seen)
+            }
+        }
+    }
 
     private static func extractBestLabel(of element: AXUIElement, kind: UIElementKind) -> String? {
         for attr in [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute] {

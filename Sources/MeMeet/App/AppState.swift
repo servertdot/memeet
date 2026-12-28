@@ -326,7 +326,7 @@ final class AppState: ObservableObject {
     @Published var engineStatus: EngineStatus = .loading
     @Published var dictationPhase: DictationPhase = .idle {
         didSet {
-            hotkeyManager.isDictationActive = (dictationPhase == .recording || voiceCommandCard != nil || pendingVoiceAction != nil)
+            syncHUDAndCancelHotkeyState()
             hotkeyManager.isHandsFreeActive = (dictationPhase == .recording && activeDictationTrigger == .handsFree)
         }
     }
@@ -339,16 +339,7 @@ final class AppState: ObservableObject {
     @Published var voiceCommandStatusText: String?
     @Published var voiceCommandSelectionChars: Int = 0
     @Published var voiceCommandCard: VoiceCommandResult? {
-        didSet {
-            hotkeyManager.isDictationActive = (dictationPhase == .recording || voiceCommandCard != nil || pendingVoiceAction != nil)
-            if voiceCommandCard != nil || pendingVoiceAction != nil {
-                hudController.showCard()
-            } else if dictationPhase == .idle && hudToast == nil {
-                hudController.hide()
-            } else {
-                hudController.restoreCompactSize()
-            }
-        }
+        didSet { syncHUDAndCancelHotkeyState() }
     }
     @Published var voiceCommandCardCopied: Bool = false
 
@@ -372,16 +363,10 @@ final class AppState: ObservableObject {
     @Published var mcpServerStatus: [String: String] = [:]
     @Published var isRefreshingMCPServerId: String?
     @Published var pendingVoiceAction: VoiceActionPlan? {
-        didSet {
-            hotkeyManager.isDictationActive = (dictationPhase == .recording || voiceCommandCard != nil || pendingVoiceAction != nil)
-            if pendingVoiceAction != nil || voiceCommandCard != nil {
-                hudController.showCard()
-            } else if dictationPhase == .idle && hudToast == nil {
-                hudController.hide()
-            } else {
-                hudController.restoreCompactSize()
-            }
-        }
+        didSet { syncHUDAndCancelHotkeyState() }
+    }
+    @Published var activeAgentProgress: AgentProgressState? {
+        didSet { syncHUDAndCancelHotkeyState() }
     }
     @Published var isExecutingVoiceAction: Bool = false
     @Published var isSemanticRouterReady: Bool = false
@@ -538,6 +523,8 @@ final class AppState: ObservableObject {
 
     private var activeContextSnapshot = SmartContextSnapshot()
     private var activeUIInspectionSnapshot: UIInspectionSnapshot?
+    private var activeAgentRunner: MultiStepAgentRunner?
+    private var activeAgentTask: Task<Void, Never>?
     private var activeContextPhrasesCount: Int = 0
     private var recordingStartedAt: Date?
     private var meetingStartedAt: Date?
@@ -1239,10 +1226,30 @@ final class AppState: ObservableObject {
     func handleCancelShortcut() {
         if dictationPhase != .idle {
             cancelDictation()
+        } else if activeAgentRunner != nil || activeAgentProgress != nil {
+            cancelActiveAgent()
         } else if pendingVoiceAction != nil {
             cancelPendingVoiceAction()
         } else if voiceCommandCard != nil {
             dismissVoiceCommandCard()
+        }
+    }
+
+    private func syncHUDAndCancelHotkeyState() {
+        hotkeyManager.isDictationActive = (
+            dictationPhase == .recording ||
+            voiceCommandCard != nil ||
+            pendingVoiceAction != nil ||
+            activeAgentProgress != nil
+        )
+        if pendingVoiceAction != nil || voiceCommandCard != nil {
+            hudController.showCard()
+        } else if dictationPhase != .idle || activeAgentProgress != nil {
+            hudController.show()
+        } else if hudToast != nil {
+            hudController.restoreCompactSize()
+        } else {
+            hudController.hide()
         }
     }
 
@@ -1520,6 +1527,43 @@ final class AppState: ObservableObject {
         let recentTitles = meetings.prefix(15).map(\.title)
         let semanticEmbedder = asrWorker.currentSemanticEmbedder()
 
+        // Multi-step macOS Agent loop ("открой телеграм и напиши Саше...", "open chrome and search...", etc.)
+        if cfg.voiceCommandEnableActions && UIInspectorEngine.looksLikeMultiStepCommand(correctedCommand) {
+            var preloadedMeetings: [RetrievedMeetingContext] = []
+            var meetingCatalog: [MeetingCatalogItem] = []
+            if cfg.voiceCommandUseMeetings, let db {
+                meetingCatalog = MeetingContextRetriever.recentCatalog(database: db, limit: 8)
+                if MeetingContextRetriever.shouldPreloadMeetings(
+                    command: correctedCommand,
+                    selectedText: snapshot.selectedText,
+                    knownSpeakers: knownSpeakers,
+                    recentMeetingTitles: recentTitles
+                ) {
+                    preloadedMeetings = MeetingContextRetriever.retrieve(
+                        query: correctedCommand,
+                        selectedText: snapshot.selectedText,
+                        database: db,
+                        embedder: semanticEmbedder
+                    )
+                }
+            }
+            let fetchById: (@Sendable (Int64) -> RetrievedMeetingContext?)?
+            if cfg.voiceCommandUseMeetings, let db {
+                fetchById = { meetingId in
+                    MeetingContextRetriever.fetchMeetingDetail(meetingId: meetingId, database: db)
+                }
+            } else {
+                fetchById = nil
+            }
+            runMultiStepAgent(
+                goal: correctedCommand,
+                preloadedMeetings: preloadedMeetings,
+                meetingCatalog: meetingCatalog,
+                fetchById: fetchById
+            )
+            return
+        }
+
         // Fast offline System-1 path (~2 ms on Apple Neural Engine):
         // Handles unambiguous Apple Shortcuts, open_app, and toggle_mute without any cloud round-trip!
         if cfg.voiceCommandEnableActions,
@@ -1698,17 +1742,217 @@ final class AppState: ObservableObject {
     }
 
     func confirmPendingVoiceAction() {
+        if let runner = activeAgentRunner {
+            pendingVoiceAction = nil
+            runner.resumeCheckpoint(approved: true)
+            return
+        }
         guard let plan = pendingVoiceAction, !isExecutingVoiceAction else { return }
         runVoiceAction(plan)
     }
 
     func cancelPendingVoiceAction() {
+        if let runner = activeAgentRunner {
+            pendingVoiceAction = nil
+            runner.resumeCheckpoint(approved: false)
+            return
+        }
         guard !isExecutingVoiceAction else { return }
         pendingVoiceAction = nil
         activeUIInspectionSnapshot = nil
         smartFallbackRawText = nil
         smartFallbackBundleId = nil
         lastVoiceActionWasOffline = false
+    }
+
+    func cancelActiveAgent() {
+        activeAgentRunner?.cancel()
+        activeAgentTask?.cancel()
+        activeAgentRunner = nil
+        activeAgentTask = nil
+        pendingVoiceAction = nil
+        activeAgentProgress = nil
+        activeUIInspectionSnapshot = nil
+        isExecutingVoiceAction = false
+    }
+
+    private func runMultiStepAgent(
+        goal: String,
+        preloadedMeetings: [RetrievedMeetingContext],
+        meetingCatalog: [MeetingCatalogItem],
+        fetchById: (@Sendable (Int64) -> RetrievedMeetingContext?)?
+    ) {
+        cancelActiveAgent()
+
+        dictationPhase = .idle
+        activeDictationIntent = .dictate
+        voiceCommandStatusText = nil
+        voiceCommandSelectionChars = 0
+        liveCommittedText = ""
+        livePartialText = ""
+        waveformBars = Array(repeating: 0.14, count: 9)
+        lastVoiceActionWasOffline = false
+
+        let cfg = llmConfig
+        let apiKey = cloudAPIKey
+        let service = llmService
+        let shortcutsSnapshot = availableShortcuts
+        let serversSnapshot = mcpServers
+        let enabledMCPIds = Set(serversSnapshot.filter(\.isEnabled).map(\.id))
+        let mcpToolsSnapshot = discoveredMCPTools.filter { enabledMCPIds.contains($0.serverId) }
+
+        let runner = MultiStepAgentRunner(
+            observeUI: {
+                await MainActor.run {
+                    UIInspectorEngine.captureFrontmostWindow()
+                }
+            },
+            planTurn: { goal, stepIndex, maxSteps, history, uiSnapshot, meetings in
+                try await service.planNextAgentTurn(
+                    goal: goal,
+                    stepIndex: stepIndex,
+                    maxSteps: maxSteps,
+                    history: history,
+                    uiSnapshot: uiSnapshot,
+                    meetingContexts: meetings,
+                    meetingCatalog: meetingCatalog,
+                    availableShortcuts: shortcutsSnapshot,
+                    availableMCPTools: mcpToolsSnapshot,
+                    config: cfg,
+                    apiKey: apiKey
+                )
+            },
+            executeAction: { plan, uiSnapshot in
+                try await VoiceActionEngine.execute(
+                    plan: plan,
+                    mcpServers: serversSnapshot,
+                    uiSnapshot: uiSnapshot
+                )
+            },
+            fetchMeetingById: fetchById
+        )
+
+        activeAgentRunner = runner
+        activeAgentProgress = AgentProgressState(
+            goal: goal,
+            currentStep: 1,
+            maxSteps: 6,
+            statusText: tr("Starting agent…", ru: "Запускаю агента…")
+        )
+
+        activeAgentTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await runner.run(
+                goal: goal,
+                maxSteps: 6,
+                confirmActions: cfg.voiceCommandConfirmActions,
+                initialMeetings: preloadedMeetings
+            ) { [weak self] event in
+                DispatchQueue.main.async {
+                    self?.handleAgentEvent(event)
+                }
+            }
+        }
+    }
+
+    private func handleAgentEvent(_ event: AgentStepEvent) {
+        switch event {
+        case .started(let goal, let maxSteps):
+            activeAgentProgress = AgentProgressState(
+                goal: goal,
+                currentStep: 1,
+                maxSteps: maxSteps,
+                statusText: tr("Starting…", ru: "Запускаю…"),
+                completedSteps: []
+            )
+
+        case .observing(let step, let maxSteps, let appName):
+            let prev = activeAgentProgress?.completedSteps ?? []
+            let goal = activeAgentProgress?.goal ?? ""
+            let label = appName.isEmpty
+                ? tr("Inspecting screen…", ru: "Смотрю экран…")
+                : tr("Inspecting \(appName)…", ru: "Смотрю \(appName)…")
+            activeAgentProgress = AgentProgressState(
+                goal: goal,
+                currentStep: step,
+                maxSteps: maxSteps,
+                statusText: label,
+                completedSteps: prev
+            )
+
+        case .executing(let step, let maxSteps, let plan):
+            pendingVoiceAction = nil
+            let prev = activeAgentProgress?.completedSteps ?? []
+            let goal = activeAgentProgress?.goal ?? ""
+            activeAgentProgress = AgentProgressState(
+                goal: goal,
+                currentStep: step,
+                maxSteps: maxSteps,
+                statusText: plan.summary,
+                completedSteps: prev
+            )
+
+        case .stepCompleted(let record):
+            if let cur = activeAgentProgress {
+                activeAgentProgress = AgentProgressState(
+                    goal: cur.goal,
+                    currentStep: cur.currentStep,
+                    maxSteps: cur.maxSteps,
+                    statusText: record.outcome,
+                    completedSteps: cur.completedSteps + [record]
+                )
+            }
+
+        case .checkpointRequired(let step, let maxSteps, let plan):
+            let prev = activeAgentProgress?.completedSteps ?? []
+            let goal = activeAgentProgress?.goal ?? plan.commandText
+            activeAgentProgress = AgentProgressState(
+                goal: goal,
+                currentStep: step,
+                maxSteps: maxSteps,
+                statusText: plan.summary,
+                completedSteps: prev
+            )
+            pendingVoiceAction = plan
+
+        case .finished(let message, _, let cardOutput):
+            let goal = activeAgentProgress?.goal ?? message
+            activeAgentRunner = nil
+            activeAgentTask = nil
+            pendingVoiceAction = nil
+            activeAgentProgress = nil
+            activeUIInspectionSnapshot = nil
+            smartFallbackRawText = nil
+            smartFallbackBundleId = nil
+            if let cardOutput, !cardOutput.isEmpty {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(cardOutput, forType: .string)
+                voiceCommandCardCopied = true
+                voiceCommandCard = VoiceCommandResult(
+                    commandText: goal,
+                    outputText: cardOutput,
+                    mode: .answerCard
+                )
+            } else {
+                showHUDToast(message, icon: "sparkles")
+            }
+
+        case .failed(let error, _):
+            activeAgentRunner = nil
+            activeAgentTask = nil
+            pendingVoiceAction = nil
+            activeAgentProgress = nil
+            activeUIInspectionSnapshot = nil
+            showHUDToast(error, icon: "exclamationmark.triangle.fill")
+
+        case .cancelled(_):
+            activeAgentRunner = nil
+            activeAgentTask = nil
+            pendingVoiceAction = nil
+            activeAgentProgress = nil
+            activeUIInspectionSnapshot = nil
+            showHUDToast(tr("Agent stopped", ru: "Агент остановлен"), icon: "xmark.circle")
+        }
     }
 
     /// UX Safety Rollback for Smart Single-Hotkey:

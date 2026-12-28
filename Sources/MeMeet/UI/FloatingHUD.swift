@@ -121,14 +121,20 @@ struct FloatingHUDView: View {
         VStack(spacing: 6) {
             Spacer(minLength: 0)
 
-            // Action Confirmation Card (Step 3: Apple Notes, Reminders, Shortcuts, MCP tools)
+            // Action Confirmation Card (Step 3 + Multi-Step Checkpoint)
             if let plan = appState.pendingVoiceAction, appState.dictationPhase == .idle {
                 actionConfirmationCardView(plan)
                     .transition(.opacity.combined(with: .move(edge: .bottom)).combined(with: .scale(scale: 0.96)))
             }
 
+            // Live Multi-Step Agent Progress Pill (shown between checkpoints while agent is observing/acting)
+            if let progress = appState.activeAgentProgress, appState.pendingVoiceAction == nil, appState.dictationPhase == .idle {
+                agentProgressPillView(progress)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            }
+
             // Expandable Voice Command Answer Card (shown when no editable field is focused, e.g. Q&A or read-only reply draft)
-            if let card = appState.voiceCommandCard, appState.pendingVoiceAction == nil, appState.dictationPhase == .idle {
+            if let card = appState.voiceCommandCard, appState.pendingVoiceAction == nil, appState.activeAgentProgress == nil, appState.dictationPhase == .idle {
                 voiceCommandCardView(card)
                     .transition(.opacity.combined(with: .move(edge: .bottom)).combined(with: .scale(scale: 0.96)))
             }
@@ -136,7 +142,7 @@ struct FloatingHUDView: View {
             // Compact toast pill in the exact same HUD spot:
             // - Learned edit diff: old word (gray) -> new word (green)
             // - Clipboard fallback / Voice Command confirmation
-            if let toast = appState.hudToast, appState.dictationPhase == .idle, appState.voiceCommandCard == nil, appState.pendingVoiceAction == nil {
+            if let toast = appState.hudToast, appState.dictationPhase == .idle, appState.voiceCommandCard == nil, appState.pendingVoiceAction == nil, appState.activeAgentProgress == nil {
                 toastPillView(toast)
                     .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
@@ -162,6 +168,48 @@ struct FloatingHUDView: View {
         .animation(.easeOut(duration: 0.16), value: appState.hudToast)
         .animation(.spring(response: 0.24, dampingFraction: 0.88), value: appState.voiceCommandCard)
         .animation(.spring(response: 0.24, dampingFraction: 0.88), value: appState.pendingVoiceAction)
+        .animation(.spring(response: 0.22, dampingFraction: 0.88), value: appState.activeAgentProgress)
+    }
+
+    private func agentProgressPillView(_ progress: AgentProgressState) -> some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.mini)
+                .tint(MeMeetTheme.accentBlue)
+
+            Text("\(progress.currentStep)/\(progress.maxSteps)")
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(MeMeetTheme.accentBlue)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(MeMeetTheme.accentBlue.opacity(0.16)))
+
+            Text(progress.statusText)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.92))
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Button {
+                appState.cancelActiveAgent()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(Color.white.opacity(0.65))
+                    .frame(width: 17, height: 17)
+                    .background(Circle().fill(Color.white.opacity(0.1)))
+            }
+            .buttonStyle(.plain)
+            .help(appState.tr("Stop agent (Esc)", ru: "Остановить агента (Esc)"))
+        }
+        .padding(.leading, 11)
+        .padding(.trailing, 7)
+        .padding(.vertical, 6)
+        .frame(maxWidth: 360)
+        .background(Capsule().fill(Color(hex: 0x1A1B1E, opacity: 0.96)))
+        .overlay(Capsule().stroke(MeMeetTheme.accentBlue.opacity(0.42), lineWidth: 1))
+        .compositingGroup()
+        .shadow(color: .black.opacity(0.5), radius: 14, y: 5)
     }
 
     private func actionConfirmationCardView(_ plan: VoiceActionPlan) -> some View {
@@ -176,6 +224,14 @@ struct FloatingHUDView: View {
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
                     .background(Capsule().fill(MeMeetTheme.accentBlue.opacity(0.15)))
+                if let progress = appState.activeAgentProgress {
+                    Text(appState.tr("Step \(progress.currentStep)/\(progress.maxSteps)", ru: "Шаг \(progress.currentStep)/\(progress.maxSteps)"))
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.7))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.white.opacity(0.08)))
+                }
                 if appState.lastVoiceActionWasOffline {
                     HStack(spacing: 3) {
                         Image(systemName: "bolt.fill")
@@ -207,6 +263,15 @@ struct FloatingHUDView: View {
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Color.white.opacity(0.95))
                 .lineLimit(3)
+
+            if let steps = appState.activeAgentProgress?.completedSteps, !steps.isEmpty {
+                let trail = steps.suffix(3).map { "✓ \($0.summary)" }.joined(separator: "  ·  ")
+                Text(trail)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(MeMeetTheme.waveformGreen.opacity(0.85))
+                    .lineLimit(1)
+                    .truncationMode(.head)
+            }
 
             if !plan.argumentPreviews.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {

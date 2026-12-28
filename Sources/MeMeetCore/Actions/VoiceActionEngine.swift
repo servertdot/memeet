@@ -47,14 +47,20 @@ public enum VoiceActionEngine {
         "toggle_mute",
         "run_shortcut",
         "click_ui_element",
-        "trigger_menu_item"
+        "trigger_menu_item",
+        "type_text",
+        "press_hotkey",
+        "scroll",
+        "wait"
     ]
 
     public static let lowRiskTools: Set<String> = [
         "open_app",
         "open_url",
         "set_volume",
-        "toggle_mute"
+        "toggle_mute",
+        "scroll",
+        "wait"
     ]
 
     // MARK: - Prompt Section & Directive Parsing
@@ -84,7 +90,11 @@ public enum VoiceActionEngine {
             "- create_note: {\"title\": \"Note Title\", \"body\": \"Plain text or bullet lines\"} — create a new note in Apple Notes.",
             "- create_reminder: {\"title\": \"Reminder title\", \"due_iso\": \"YYYY-MM-DDTHH:MM\" (optional), \"notes\": \"...\" (optional)} — create a reminder in Apple Reminders.",
             "- set_volume: {\"percent\": 0..100} — set macOS output volume.",
-            "- toggle_mute: {} — mute or unmute macOS output audio."
+            "- toggle_mute: {} — mute or unmute macOS output audio.",
+            "- type_text: {\"text\": \"...\", \"element_id\": <optional input id>, \"submit\": false} — paste text into the focused field (or focus element_id first); set submit: true only to also press Return/Send.",
+            "- press_hotkey: {\"keys\": \"cmd+k\" | \"cmd+l\" | \"cmd+f\" | \"cmd+t\" | \"return\" | \"down\" | \"up\" | \"tab\" | \"escape\"} — send a keyboard shortcut.",
+            "- scroll: {\"direction\": \"down\" | \"up\" | \"left\" | \"right\", \"amount\": 5} — scroll active view.",
+            "- wait: {\"ms\": 400} — brief wait for UI/page load."
         ]
 
         if let uiSnapshot, !uiSnapshot.isEmpty {
@@ -118,6 +128,75 @@ public enum VoiceActionEngine {
         return lines.joined(separator: "\n")
     }
 
+    /// Builds a structured `VoiceActionPlan` from a decoded JSON object dictionary.
+    static func buildPlan(
+        from obj: [String: Any],
+        commandText: String,
+        referencedMeetings: [String] = [],
+        uiSnapshot: UIInspectionSnapshot? = nil
+    ) -> VoiceActionPlan? {
+        guard let tool = (obj["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !tool.isEmpty else {
+            return nil
+        }
+
+        guard builtInTools.contains(tool) || tool.hasPrefix("mcp::") else {
+            return nil
+        }
+
+        let argsDict = (obj["args"] as? [String: Any]) ?? [:]
+        let rawArgsData = (try? JSONSerialization.data(withJSONObject: argsDict)) ?? Data("{}".utf8)
+        let summary = ((obj["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+            $0.isEmpty ? nil : $0
+        } ?? commandText
+
+        let previews = buildArgPreviews(argsDict)
+        let risk: VoiceActionRisk
+        switch tool {
+        case "click_ui_element", "trigger_menu_item":
+            let elId: Int? = (argsDict["id"] as? Int) ?? (argsDict["id"] as? String).flatMap(Int.init)
+            let labelStr = (argsDict["label"] as? String) ?? (argsDict["path"] as? String) ?? summary
+            let matchedEl = elId.flatMap { uiSnapshot?.element(withId: $0) }
+            let sensitive = (matchedEl?.isSensitive ?? false) || UIInspectorEngine.isSensitiveLabel(labelStr)
+            risk = sensitive ? .medium : .low
+        case "type_text":
+            risk = (argsDict["submit"] as? Bool) == true ? .medium : .low
+        case "press_hotkey":
+            let keys = (argsDict["keys"] as? String) ?? ""
+            let sensitive = InputPrimitivesEngine.isSensitiveHotkey(keys, appBundleId: uiSnapshot?.appBundleId ?? "")
+            risk = sensitive ? .medium : .low
+        case "scroll", "wait":
+            risk = .low
+        default:
+            risk = lowRiskTools.contains(tool) ? .low : .medium
+        }
+
+        return VoiceActionPlan(
+            tool: tool,
+            rawArgumentsData: rawArgsData,
+            argumentPreviews: previews,
+            summary: summary,
+            commandText: commandText,
+            risk: risk,
+            referencedMeetings: referencedMeetings
+        )
+    }
+
+    private static func stripMarkdownCodeFence(_ raw: String) -> String {
+        var str = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if str.hasPrefix("```") {
+            var lines = str.components(separatedBy: .newlines)
+            if lines.count >= 2 {
+                lines.removeFirst()
+                if let last = lines.last, last.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("```") {
+                    lines.removeLast()
+                }
+                str = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return str
+    }
+
     /// Parses an `[[ACTION]] { ... } [[/ACTION]]` block returned by the LLM into a structured `VoiceActionPlan`.
     public static func parseActionDirective(
         from response: String,
@@ -136,53 +215,104 @@ public enum VoiceActionEngine {
             return nil
         }
 
-        var jsonStr = String(trimmed[innerRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-        // Tolerate accidental ```json ... ``` wrapper inside [[ACTION]]
-        if jsonStr.hasPrefix("```") {
-            let lines = jsonStr.components(separatedBy: .newlines)
-            if lines.count >= 3 {
-                jsonStr = lines.dropFirst().dropLast().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        let jsonStr = stripMarkdownCodeFence(String(trimmed[innerRange]))
+        guard let data = jsonStr.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        return buildPlan(
+            from: obj,
+            commandText: commandText,
+            referencedMeetings: referencedMeetings,
+            uiSnapshot: uiSnapshot
+        )
+    }
+
+    /// Parses a multi-step agent turn response into a structured `AgentTurnDirective`.
+    /// Checks in priority order: `[[DONE]]`, `[[FETCH_MEETING: id]]`, `[[ACTIONS]]` batch (max 4), single `[[ACTION]]`.
+    public static func parseAgentDirective(
+        from response: String,
+        commandText: String,
+        referencedMeetings: [String] = [],
+        uiSnapshot: UIInspectionSnapshot? = nil
+    ) -> AgentTurnDirective? {
+        let trimmed = response.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let fullRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+
+        // 1. [[DONE]] ... [[/DONE]]
+        if let doneRegex = try? NSRegularExpression(pattern: #"(?s)\[\[DONE\]\]\s*(.*?)\s*\[\[/DONE\]\]"#),
+           let match = doneRegex.firstMatch(in: trimmed, range: fullRange),
+           match.numberOfRanges >= 2,
+           let innerRange = Range(match.range(at: 1), in: trimmed) {
+            let message = String(trimmed[innerRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return .done(message: message)
+        }
+
+        // 2. [[FETCH_MEETING: id]]
+        if let meetingId = MeetingContextRetriever.parseFetchMeetingDirective(from: trimmed) {
+            return .needMeeting(id: meetingId)
+        }
+
+        // 3. [[ACTIONS]] [ {...}, {...} ] [[/ACTIONS]] (capped to max 4 actions per batch)
+        if let batchRegex = try? NSRegularExpression(pattern: #"(?s)\[\[ACTIONS\]\]\s*(.*?)\s*\[\[/ACTIONS\]\]"#),
+           let match = batchRegex.firstMatch(in: trimmed, range: fullRange),
+           match.numberOfRanges >= 2,
+           let innerRange = Range(match.range(at: 1), in: trimmed) {
+            let jsonStr = stripMarkdownCodeFence(String(trimmed[innerRange]))
+            if let data = jsonStr.data(using: .utf8),
+               let parsed = try? JSONSerialization.jsonObject(with: data) {
+                if let array = parsed as? [[String: Any]] {
+                    let plans = array.compactMap {
+                        buildPlan(
+                            from: $0,
+                            commandText: commandText,
+                            referencedMeetings: referencedMeetings,
+                            uiSnapshot: uiSnapshot
+                        )
+                    }.prefix(4)
+                    if !plans.isEmpty {
+                        return .actions(Array(plans))
+                    }
+                } else if let singleObj = parsed as? [String: Any],
+                          let plan = buildPlan(
+                            from: singleObj,
+                            commandText: commandText,
+                            referencedMeetings: referencedMeetings,
+                            uiSnapshot: uiSnapshot
+                          ) {
+                    return .actions([plan])
+                }
             }
         }
 
-        guard let data = jsonStr.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let tool = (obj["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !tool.isEmpty else {
-            return nil
-        }
-
-        guard builtInTools.contains(tool) || tool.hasPrefix("mcp::") else {
-            return nil
-        }
-
-        let argsDict = (obj["args"] as? [String: Any]) ?? [:]
-        let rawArgsData = (try? JSONSerialization.data(withJSONObject: argsDict)) ?? Data("{}".utf8)
-        let summary = ((obj["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
-            $0.isEmpty ? nil : $0
-        } ?? commandText
-
-        let previews = buildArgPreviews(argsDict)
-        let risk: VoiceActionRisk
-        if tool == "click_ui_element" || tool == "trigger_menu_item" {
-            let elId: Int? = (argsDict["id"] as? Int) ?? (argsDict["id"] as? String).flatMap(Int.init)
-            let labelStr = (argsDict["label"] as? String) ?? (argsDict["path"] as? String) ?? summary
-            let matchedEl = elId.flatMap { uiSnapshot?.element(withId: $0) }
-            let sensitive = (matchedEl?.isSensitive ?? false) || UIInspectorEngine.isSensitiveLabel(labelStr)
-            risk = sensitive ? .medium : .low
-        } else {
-            risk = lowRiskTools.contains(tool) ? .low : .medium
-        }
-
-        return VoiceActionPlan(
-            tool: tool,
-            rawArgumentsData: rawArgsData,
-            argumentPreviews: previews,
-            summary: summary,
+        // 4. Single [[ACTION]] { ... } [[/ACTION]]
+        if let plan = parseActionDirective(
+            from: trimmed,
             commandText: commandText,
-            risk: risk,
-            referencedMeetings: referencedMeetings
-        )
+            referencedMeetings: referencedMeetings,
+            uiSnapshot: uiSnapshot
+        ) {
+            return .actions([plan])
+        }
+
+        return nil
+    }
+
+    /// Recommended settle delay (in milliseconds) after executing a tool before re-observing UI state.
+    public static func defaultPostActionDelayMs(for tool: String) -> UInt64 {
+        switch tool {
+        case "open_app": return 450
+        case "open_url": return 500
+        case "click_ui_element": return 260
+        case "trigger_menu_item": return 260
+        case "press_hotkey": return 220
+        case "type_text": return 200
+        case "scroll": return 200
+        case "wait": return 0
+        default: return 150
+        }
     }
 
     /// Validates that a URL is safe to open (only http, https, or mailto).
@@ -473,6 +603,81 @@ public enum VoiceActionEngine {
             }
             return VoiceActionExecutionOutcome(
                 toastMessage: L10n.tr("Menu: \(pressed.label)", ru: "Меню: \(pressed.label)")
+            )
+
+        case "type_text":
+            guard let text = args["text"] as? String, !text.isEmpty else {
+                throw VoiceActionError.invalidArguments("text")
+            }
+            let elementId: Int? = (args["element_id"] as? Int)
+                ?? (args["element_id"] as? String).flatMap(Int.init)
+            let submit = (args["submit"] as? Bool) ?? false
+            if let elId = elementId, let uiSnapshot {
+                await MainActor.run {
+                    _ = UIInspectorEngine.focus(elementId: elId, in: uiSnapshot)
+                }
+                try await Task.sleep(nanoseconds: 90_000_000)
+            }
+            try await InputPrimitivesEngine.typeText(text, submit: submit)
+            let preview = text
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let clipped = preview.count > 40 ? String(preview.prefix(40)) + "…" : preview
+            return VoiceActionExecutionOutcome(
+                toastMessage: submit
+                    ? L10n.tr("Typed & sent: \(clipped)", ru: "Введено и отправлено: \(clipped)")
+                    : L10n.tr("Typed: \(clipped)", ru: "Введено: \(clipped)")
+            )
+
+        case "press_hotkey":
+            guard let keys = (args["keys"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !keys.isEmpty else {
+                throw VoiceActionError.invalidArguments("keys")
+            }
+            let formatted = try await MainActor.run {
+                try InputPrimitivesEngine.pressHotkey(keys)
+            }
+            return VoiceActionExecutionOutcome(
+                toastMessage: L10n.tr("Pressed: \(formatted)", ru: "Нажато: \(formatted)")
+            )
+
+        case "scroll":
+            let rawDir = (args["direction"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let direction = (rawDir?.isEmpty == false) ? rawDir! : "down"
+            let amount: Int
+            if let i = args["amount"] as? Int {
+                amount = i
+            } else if let d = args["amount"] as? Double {
+                amount = Int(d.rounded())
+            } else if let s = args["amount"] as? String, let i = Int(s) {
+                amount = i
+            } else {
+                amount = 5
+            }
+            try await MainActor.run {
+                try InputPrimitivesEngine.scroll(direction: direction, amount: amount)
+            }
+            return VoiceActionExecutionOutcome(
+                toastMessage: L10n.tr("Scrolled \(direction)", ru: "Прокрутка: \(direction)")
+            )
+
+        case "wait":
+            let rawMs: Int
+            if let i = args["ms"] as? Int {
+                rawMs = i
+            } else if let d = args["ms"] as? Double {
+                rawMs = Int(d.rounded())
+            } else if let s = args["ms"] as? String, let i = Int(s) {
+                rawMs = i
+            } else {
+                rawMs = 400
+            }
+            let clamped = max(100, min(2500, rawMs))
+            try await Task.sleep(nanoseconds: UInt64(clamped) * 1_000_000)
+            return VoiceActionExecutionOutcome(
+                toastMessage: L10n.tr("Waited \(clamped)ms", ru: "Пауза \(clamped) мс")
             )
 
         default:

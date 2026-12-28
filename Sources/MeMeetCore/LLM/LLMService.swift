@@ -722,6 +722,159 @@ public final class LLMService: @unchecked Sendable {
         return parts.joined(separator: "\n\n")
     }
 
+    /// Plans the next Observe → Act → Verify turn for a multi-step macOS Voice Agent goal.
+    /// Returns either a batch of 1–3 deterministic actions (`[[ACTIONS]]`), a completion confirmation (`[[DONE]]`),
+    /// or an on-demand meeting fetch directive (`[[FETCH_MEETING: id]]`).
+    public func planNextAgentTurn(
+        goal: String,
+        stepIndex: Int,
+        maxSteps: Int,
+        history: [AgentStepRecord],
+        uiSnapshot: UIInspectionSnapshot,
+        meetingContexts: [RetrievedMeetingContext],
+        meetingCatalog: [MeetingCatalogItem],
+        availableShortcuts: [String],
+        availableMCPTools: [MCPToolDescriptor],
+        config: LLMConfiguration,
+        apiKey: String,
+        referenceDate: Date = Date()
+    ) async throws -> AgentTurnDirective {
+        let mode = config.voiceCommandMode
+        guard mode != .off else {
+            throw LLMError.disabled
+        }
+        let cleanGoal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanGoal.isEmpty else {
+            throw LLMError.emptyResponse
+        }
+
+        let systemPrompt = buildMultiStepAgentSystemPrompt(
+            stepIndex: stepIndex,
+            maxSteps: maxSteps,
+            uiSnapshot: uiSnapshot,
+            meetingContexts: meetingContexts,
+            meetingCatalog: meetingCatalog,
+            availableShortcuts: availableShortcuts,
+            availableMCPTools: availableMCPTools,
+            referenceDate: referenceDate
+        )
+        let userPrompt = buildMultiStepAgentUserPrompt(
+            goal: cleanGoal,
+            history: history,
+            uiSnapshot: uiSnapshot
+        )
+
+        let reply = try await complete(
+            mode: mode,
+            config: config,
+            apiKey: apiKey,
+            systemPrompt: systemPrompt,
+            userPrompt: userPrompt,
+            temperature: 0.15,
+            maxTokens: 768,
+            disableThinking: true
+        )
+
+        let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let directive = VoiceActionEngine.parseAgentDirective(
+            from: trimmed,
+            commandText: cleanGoal,
+            referencedMeetings: meetingContexts.map(\.title),
+            uiSnapshot: uiSnapshot
+        ) {
+            return directive
+        }
+        return .done(message: trimmed)
+    }
+
+    private func buildMultiStepAgentSystemPrompt(
+        stepIndex: Int,
+        maxSteps: Int,
+        uiSnapshot: UIInspectionSnapshot,
+        meetingContexts: [RetrievedMeetingContext],
+        meetingCatalog: [MeetingCatalogItem],
+        availableShortcuts: [String],
+        availableMCPTools: [MCPToolDescriptor],
+        referenceDate: Date
+    ) -> String {
+        var system = """
+        You are MeMeet Multi-Step macOS Agent operating in an Observe → Act → Verify loop.
+        Current turn: Step \(stepIndex) of \(maxSteps).
+
+        RESPONSE FORMAT (output ONLY ONE of these three formats, with zero extra prose outside the tags):
+        1. Execute 1 to 3 deterministic actions before re-observing the UI:
+        [[ACTIONS]]
+        [
+          {"tool": "<tool_name>", "args": { ... }, "summary": "<short step summary in the user's language>"}
+        ]
+        [[/ACTIONS]]
+        2. Conclude when the goal is complete (or when draft text is typed and ready for the user):
+        [[DONE]] <short confirmation in the user's language> [[/DONE]]
+        3. Fetch full context from an unlisted meeting listed under OTHER RECENT MEETINGS (only if needed before acting):
+        [[FETCH_MEETING: id]]
+
+        (Note: Always use [[ACTIONS]] [ ... ] [[/ACTIONS]] here rather than single [[ACTION]].)
+
+        MACOS ERGONOMICS & SAFETY RULES:
+        - Batch 1–3 deterministic steps together when safe to minimize latency (for example: open_app("Telegram") + press_hotkey("cmd+k") + type_text("Саша") in ONE batch, then observe the search results on the next step).
+        - Use ONLY element IDs that actually appear in ACTIVE WINDOW UI ELEMENTS below. Never guess or invent an ID.
+        - Prefer fast macOS keyboard shortcuts over hunting UI elements: cmd+k (Quick Search / Switcher in Telegram, Slack, Notion, Linear, Discord), cmd+l (address bar in Chrome/Safari), cmd+t (new tab), cmd+f (find).
+        - SAFETY CHECKPOINT: NEVER bury an irreversible submit/send/delete/pay action in the middle of a navigation batch. Put submit: true, press_hotkey("return") to send, or clicking Send/Delete/Pay as the LAST action (or its own step) so MeMeet's safety checkpoint can pause for human confirmation.
+        - If the user asked to write and send a message, either type it with submit: false for review or put submit: true on the final send step.
+        - If a previous step failed or the window UI did not change, do NOT repeat the exact same failing call — try an alternative approach (e.g. press_hotkey("cmd+k"), click a different element, or scroll) or finish with [[DONE]] explaining what happened.
+        - Rely strictly on facts from the UI and recorded meetings. Never fabricate names, dates, or quotes.
+        """
+
+        let toolsBlock = VoiceActionEngine.buildToolsPromptSection(
+            shortcuts: availableShortcuts,
+            mcpTools: availableMCPTools,
+            uiSnapshot: uiSnapshot,
+            referenceDate: referenceDate
+        )
+        if !toolsBlock.isEmpty {
+            system += "\n\n\(toolsBlock)"
+        }
+
+        let meetingBlock = MeetingContextRetriever.formatForPrompt(
+            contexts: meetingContexts,
+            catalog: meetingCatalog,
+            referenceDate: referenceDate
+        )
+        if !meetingBlock.isEmpty {
+            system += "\n\n\(meetingBlock)"
+        }
+
+        return system
+    }
+
+    private func buildMultiStepAgentUserPrompt(
+        goal: String,
+        history: [AgentStepRecord],
+        uiSnapshot: UIInspectionSnapshot
+    ) -> String {
+        var parts: [String] = []
+        parts.append("Goal: \(goal)")
+
+        if !uiSnapshot.appName.isEmpty || !uiSnapshot.windowTitle.isEmpty {
+            var meta: [String] = []
+            if !uiSnapshot.appName.isEmpty { meta.append("App: \(uiSnapshot.appName)") }
+            if !uiSnapshot.windowTitle.isEmpty { meta.append("Window: \(uiSnapshot.windowTitle)") }
+            parts.append("Frontmost context: \(meta.joined(separator: " | "))")
+        }
+
+        if history.isEmpty {
+            parts.append("Completed steps so far:\n(none yet)")
+        } else {
+            let formatted = history.enumerated().map { idx, record -> String in
+                let status = record.succeeded ? "ok" : "error"
+                return "\(idx + 1). [step \(record.stepNumber)] \(record.tool) (\(status)): \(record.summary) -> \(record.outcome)"
+            }.joined(separator: "\n")
+            parts.append("Completed steps so far:\n\(formatted)")
+        }
+
+        return parts.joined(separator: "\n\n")
+    }
+
     /// Quick connectivity check for Settings ("Test Connection").
     public func testConnection(mode: LLMProcessingMode, config: LLMConfiguration, apiKey: String) async throws -> String {
         let reply = try await complete(
