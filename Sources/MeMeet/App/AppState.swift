@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 @preconcurrency import AVFoundation
 import MeMeetCore
 
@@ -1465,6 +1466,38 @@ final class AppState: ObservableObject {
             lines.append("- **[\(LLMService.formatTimestamp(seg.startSec))] \(seg.speakerLabel):** \(seg.displayText)")
         }
         return lines.joined(separator: "\n")
+    }
+
+    func copyMeetingToClipboard(meeting: MeetingRecord) {
+        let md = exportMeetingMarkdown(meeting: meeting)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(md, forType: .string)
+        showHUDToast("Скопировано в буфер обмена")
+    }
+
+    func exportMeetingToFile(meeting: MeetingRecord) {
+        let md = exportMeetingMarkdown(meeting: meeting)
+        let panel = NSSavePanel()
+        panel.title = "Экспорт документа"
+        panel.canCreateDirectories = true
+        let safeTitle = meeting.title
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        panel.nameFieldStringValue = "\(safeTitle.isEmpty ? "Meeting" : safeTitle).md"
+        if let mdType = UTType(filenameExtension: "md") {
+            panel.allowedContentTypes = [mdType, .plainText]
+        } else {
+            panel.allowedContentTypes = [.plainText]
+        }
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try md.write(to: url, atomically: true, encoding: .utf8)
+            showHUDToast("Сохранено: \(url.lastPathComponent)")
+        } catch {
+            showHUDToast("Ошибка сохранения: \(error.localizedDescription)", icon: "exclamationmark.triangle.fill")
+        }
     }
 
     func testLLMConnection(mode: LLMProcessingMode) {

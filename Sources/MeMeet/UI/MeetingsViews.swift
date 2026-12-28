@@ -304,37 +304,37 @@ struct MeetingDetailView: View {
 
                 Spacer(minLength: 8)
 
-                Button {
-                    let md = appState.exportMeetingMarkdown(meeting: meeting)
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(md, forType: .string)
-                    appState.showHUDToast("Markdown созвона скопирован")
-                } label: {
-                    Label("Export MD", systemImage: "doc.on.doc")
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
-                        .foregroundStyle(MeMeetTheme.textPrimary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7)
-                                .fill(Color.white.opacity(0.06))
-                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border))
-                        )
-                }
-                .buttonStyle(.plain)
-                .fixedSize()
+                Menu {
+                    Button {
+                        appState.copyMeetingToClipboard(meeting: meeting)
+                    } label: {
+                        Label("Copy", systemImage: "doc.on.doc")
+                    }
 
-                Button {
-                    appState.deleteMeeting(meeting)
+                    Button {
+                        appState.exportMeetingToFile(meeting: meeting)
+                    } label: {
+                        Label("Export…", systemImage: "square.and.arrow.up")
+                    }
+
+                    Divider()
+
+                    Button(role: .destructive) {
+                        appState.deleteMeeting(meeting)
+                    } label: {
+                        Label("Delete Document", systemImage: "trash")
+                    }
                 } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(MeMeetTheme.textMuted)
-                        .padding(6)
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 16, weight: .regular))
+                        .foregroundStyle(MeMeetTheme.textSecondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
-                .help("Удалить созвон")
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Действия с документом")
             }
 
             HStack(spacing: 14) {
