@@ -2,8 +2,7 @@ import SwiftUI
 import AppKit
 import MeMeetCore
 
-/// Configures the macOS window so content extends cleanly into the titlebar area
-/// for a single-row slim header aligned vertically with the traffic lights.
+/// Ensures clean dark macOS window appearance without a harsh toolbar baseline separator.
 struct WindowTitlebarConfigurator: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
@@ -24,21 +23,9 @@ struct WindowTitlebarConfigurator: NSViewRepresentable {
     private func configure(_ window: NSWindow) {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
-        window.styleMask.insert(.fullSizeContentView)
-        window.toolbarStyle = .unifiedCompact
-        window.isMovableByWindowBackground = false
+        window.toolbar?.showsBaselineSeparator = false
         window.backgroundColor = NSColor(red: 0.082, green: 0.082, blue: 0.09, alpha: 1.0)
     }
-}
-
-/// Allows dragging the window from empty areas of the custom slim header bar.
-struct WindowDragArea: NSViewRepresentable {
-    final class DragView: NSView {
-        override var mouseDownCanMoveWindow: Bool { true }
-    }
-
-    func makeNSView(context: Context) -> NSView { DragView() }
-    func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
 /// Interactive shortcut recorder: click to bind any key combination (e.g. ⌥ Space, ⌘ ⇧ D)

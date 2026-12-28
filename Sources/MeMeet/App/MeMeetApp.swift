@@ -23,7 +23,8 @@ struct MeMeetApp: App {
                     NSApp.activate(ignoringOtherApps: true)
                 }
         }
-        .windowStyle(.hiddenTitleBar)
+        .windowStyle(.titleBar)
+        .windowToolbarStyle(.unified(showsTitle: false))
         .defaultSize(width: 1120, height: 700)
 
         MenuBarExtra {
