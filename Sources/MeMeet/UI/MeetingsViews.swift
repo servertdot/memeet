@@ -323,6 +323,7 @@ struct MeetingDetailView: View {
                 } label: {
                     Label("Export MD", systemImage: "doc.on.doc")
                         .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
                         .foregroundStyle(MeMeetTheme.textPrimary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
@@ -333,6 +334,7 @@ struct MeetingDetailView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
 
                 Button {
                     appState.deleteMeeting(meeting)
