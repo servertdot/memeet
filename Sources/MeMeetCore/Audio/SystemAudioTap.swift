@@ -40,11 +40,15 @@ public final class SystemAudioTap: @unchecked Sendable {
 
     private let lock = NSLock()
     private let ioQueue = DispatchQueue(label: "com.memeet.systemtap", qos: .userInteractive)
+    private let controlQueue = DispatchQueue(label: "com.memeet.systemtap.control", qos: .userInitiated)
 
     private var tapID: AudioObjectID = kAudioObjectUnknown
     private var aggregateDeviceID: AudioObjectID = kAudioObjectUnknown
     private var ioProcID: AudioDeviceIOProcID?
     private var isRunning = false
+    private var shouldBeRunning = false
+    private var defaultOutputListener: AudioObjectPropertyListenerBlock?
+    private var pendingRestartWorkItem: DispatchWorkItem?
 
     private var sourceFormat: AudioStreamBasicDescription = AudioStreamBasicDescription()
     private var converter: AVAudioConverter?
@@ -66,7 +70,19 @@ public final class SystemAudioTap: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if isRunning { return }
+        shouldBeRunning = true
+        installOutputDeviceListenerLocked()
+        do {
+            try startTapLocked()
+        } catch {
+            shouldBeRunning = false
+            removeOutputDeviceListenerLocked()
+            throw error
+        }
+    }
 
+    @available(macOS 14.2, *)
+    private func startTapLocked() throws {
         // 1. Exclude our own process from the global system audio tap
         var excludedProcesses: [AudioObjectID] = []
         if let ownObj = Self.translatePIDToAudioObject(pid: getpid()) {
@@ -168,8 +184,81 @@ public final class SystemAudioTap: @unchecked Sendable {
 
     public func stop() {
         lock.lock()
-        defer { lock.unlock() }
+        shouldBeRunning = false
+        pendingRestartWorkItem?.cancel()
+        pendingRestartWorkItem = nil
+        removeOutputDeviceListenerLocked()
         cleanupLocked()
+        lock.unlock()
+    }
+
+    private func installOutputDeviceListenerLocked() {
+        guard defaultOutputListener == nil else { return }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleTapRestart(delay: 0.45, attempt: 1)
+        }
+        let status = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            controlQueue,
+            block
+        )
+        if status == noErr {
+            defaultOutputListener = block
+        }
+    }
+
+    private func removeOutputDeviceListenerLocked() {
+        if let listener = defaultOutputListener {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &addr,
+                controlQueue,
+                listener
+            )
+            defaultOutputListener = nil
+        }
+    }
+
+    private func scheduleTapRestart(delay: TimeInterval, attempt: Int) {
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            guard self.shouldBeRunning else {
+                self.lock.unlock()
+                return
+            }
+            self.pendingRestartWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                guard self.shouldBeRunning else { return }
+                self.cleanupLocked()
+                if #available(macOS 14.2, *) {
+                    do {
+                        try self.startTapLocked()
+                    } catch {
+                        if attempt < 4 {
+                            self.scheduleTapRestart(delay: 0.5, attempt: attempt + 1)
+                        }
+                    }
+                }
+            }
+            self.pendingRestartWorkItem = item
+            self.lock.unlock()
+            self.controlQueue.asyncAfter(deadline: .now() + delay, execute: item)
+        }
     }
 
     private func cleanupLocked() {
