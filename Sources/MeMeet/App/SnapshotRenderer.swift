@@ -1,0 +1,78 @@
+import SwiftUI
+import AppKit
+import MeMeetCore
+
+@MainActor
+enum SnapshotRenderer {
+    static func runIfRequested() -> Bool {
+        let args = CommandLine.arguments
+        guard let idx = args.firstIndex(of: "--snapshot"), idx + 1 < args.count else {
+            return false
+        }
+        let outDir = URL(fileURLWithPath: args[idx + 1], isDirectory: true)
+        try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        NSApplication.shared.setActivationPolicy(.accessory)
+        NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
+
+        let state = AppState(previewMode: true)
+
+        // 1. Main 3-column window
+        let mainView = MainWindowView(appState: state)
+            .preferredColorScheme(.dark)
+            .frame(width: 1120, height: 700)
+        renderToPNG(
+            view: mainView,
+            size: NSSize(width: 1120, height: 700),
+            to: outDir.appendingPathComponent("memeet-main.png")
+        )
+
+        // 2. Floating HUD pill in active recording state (with live caption + green waveform)
+        state.dictationPhase = .recording
+        state.waveformBars = [0.35, 0.72, 0.94, 0.58, 0.66, 0.85, 0.98, 0.74, 0.38]
+        state.liveCommittedText = "Смотри, я сейчас тестирую TinyASR и"
+        state.livePartialText = "режим самообучения в MeMeet..."
+        let hudView = ZStack {
+            Color(hex: 0x0E0F18)
+            FloatingHUDView(appState: state)
+        }
+        .preferredColorScheme(.dark)
+        .frame(width: 500, height: 156)
+        renderToPNG(
+            view: hudView,
+            size: NSSize(width: 500, height: 156),
+            to: outDir.appendingPathComponent("memeet-hud.png")
+        )
+
+        return true
+    }
+
+    private static func renderToPNG<V: View>(view: V, size: NSSize, to url: URL) {
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = NSColor(red: 0.09, green: 0.09, blue: 0.10, alpha: 1.0)
+        let hosting = NSHostingView(rootView: view)
+        hosting.frame = NSRect(origin: .zero, size: size)
+        window.contentView = hosting
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+
+        // Allow SwiftUI layout pass to settle
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        hosting.layoutSubtreeIfNeeded()
+
+        guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+            return
+        }
+        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+        if let png = rep.representation(using: .png, properties: [:]) {
+            try? png.write(to: url)
+        }
+        window.orderOut(nil)
+    }
+}

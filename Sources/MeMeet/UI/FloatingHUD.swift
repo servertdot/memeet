@@ -194,14 +194,9 @@ struct FloatingHUDView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(
-            Capsule()
-                .fill(Color(hex: 0x202120, opacity: 0.95))
-                .overlay(
-                    Capsule()
-                        .stroke(Color.white.opacity(0.14), lineWidth: 1)
-                )
-        )
+        .background(Capsule().fill(Color(hex: 0x202120, opacity: 0.96)))
+        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
+        .compositingGroup()
         .shadow(color: .black.opacity(0.55), radius: 18, y: 8)
     }
 }

@@ -322,7 +322,7 @@ final class AppState: ObservableObject {
     private var permissionTimer: Timer?
     private var toastDismissWorkItem: DispatchWorkItem?
 
-    init() {
+    init(previewMode: Bool = false) {
         let ud = UserDefaults.standard
         self.languageMode = LanguageMode(rawValue: ud.string(forKey: "memeet.languageMode") ?? "") ?? .ru
         self.hotkeyPreset = HotkeyPreset(rawValue: ud.string(forKey: "memeet.hotkeyPreset") ?? "") ?? .optionSpace
@@ -331,6 +331,67 @@ final class AppState: ObservableObject {
         self.autoLearnEnabled = ud.object(forKey: "memeet.autoLearn") as? Bool ?? true
         self.autoPasteEnabled = ud.object(forKey: "memeet.autoPaste") as? Bool ?? true
         self.showLiveCaptionAboveHUD = ud.object(forKey: "memeet.showLiveCaption") as? Bool ?? true
+
+        if previewMode {
+            self.database = nil
+            self.hasMicPermission = true
+            self.hasAccessibilityPermission = true
+            self.engineStatus = .ready(modelName: "en-ru-uk.tzf", threads: 8, languages: ["en", "ru", "uk"])
+            let now = Date()
+            self.dictations = [
+                DictationRecord(
+                    id: 1,
+                    title: "Dictation 18:10",
+                    rawText: "Смотри, появился пакетик Tiny ASR от команды Telegram. Я использую приложение Гранула, оно потихонечку учится.",
+                    finalText: "Смотри, появился пакетик TinyASR от команды Telegram. Я использую приложение Granola, оно потихонечку учится.",
+                    appName: "Telegram",
+                    appBundleId: "ru.keepcoder.Telegram",
+                    language: "ru",
+                    durationMs: 14_200,
+                    contextPhrasesCount: 18,
+                    appliedCorrectionsCount: 2,
+                    createdAt: now
+                ),
+                DictationRecord(
+                    id: 2,
+                    title: "Dictation 17:42",
+                    rawText: "Нужно поднять локальный Core Audio Process Tap на следующем этапе, чтобы разделять микрофон и системный звук.",
+                    finalText: "Нужно поднять локальный Core Audio Process Tap на следующем этапе, чтобы разделять микрофон и системный звук.",
+                    appName: "Cursor",
+                    appBundleId: "com.todesktop.230313mzl4w4u92",
+                    language: "ru",
+                    durationMs: 9_600,
+                    contextPhrasesCount: 14,
+                    appliedCorrectionsCount: 0,
+                    createdAt: now.addingTimeInterval(-1700)
+                ),
+                DictationRecord(
+                    id: 3,
+                    title: "Dictation 15:20",
+                    rawText: "Let's test English streaming with beam search and Aho-Corasick context biasing on Apple Silicon.",
+                    finalText: "Let's test English streaming with beam search and Aho-Corasick context biasing on Apple Silicon.",
+                    appName: "Notes",
+                    appBundleId: "com.apple.Notes",
+                    language: "en",
+                    durationMs: 6_800,
+                    contextPhrasesCount: 9,
+                    appliedCorrectionsCount: 0,
+                    createdAt: now.addingTimeInterval(-86_400)
+                )
+            ]
+            self.selectedDictationId = 1
+            self.dictionaryTerms = [
+                DictionaryTerm(id: 1, phrase: "TinyASR", usageCount: 6, source: .autoEdit),
+                DictionaryTerm(id: 2, phrase: "Granola", usageCount: 4, source: .autoEdit),
+                DictionaryTerm(id: 3, phrase: "MeMeet", usageCount: 3, source: .manual)
+            ]
+            self.correctionPairs = [
+                CorrectionPair(id: 1, wrongText: "Гранула", rightText: "Granola", confirmCount: 3),
+                CorrectionPair(id: 2, wrongText: "с пещеркой нишен", rightText: "speech recognition", confirmCount: 2)
+            ]
+            self.lastLearningBanner = "Гранула → Granola, Тини АСР → TinyASR"
+            return
+        }
 
         self.database = try? MeMeetDatabase()
 

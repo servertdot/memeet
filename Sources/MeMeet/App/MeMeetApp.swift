@@ -4,7 +4,14 @@ import MeMeetCore
 
 @main
 struct MeMeetApp: App {
-    @StateObject private var appState = AppState()
+    @StateObject private var appState: AppState
+
+    init() {
+        if SnapshotRenderer.runIfRequested() {
+            exit(0)
+        }
+        _appState = StateObject(wrappedValue: AppState())
+    }
 
     var body: some Scene {
         Window("MeMeet", id: "main") {
