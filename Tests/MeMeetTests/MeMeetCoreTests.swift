@@ -327,4 +327,30 @@ final class MeMeetCoreTests: XCTestCase {
         XCTAssertLessThan(simAB1, simAA - 0.15, "Different speakers should separate clearly (AB=\(simAB1) vs AA=\(simAA))")
         XCTAssertLessThan(simAB2, simBB - 0.15, "Different speakers should separate clearly (AB=\(simAB2) vs BB=\(simBB))")
     }
+
+    func testOpenRouterReasoningAndErrorResponseParsing() throws {
+        // 1. Reasoning model with <think> block inside content
+        let thinkJSON = Data("""
+        {"choices":[{"finish_reason":"stop","message":{"content":"<think>Let me reply OK.</think>\\nOK"}}]}
+        """.utf8)
+        XCTAssertEqual(try LLMService.parseOpenAICompatibleResponse(data: thinkJSON), "OK")
+
+        // 2. OpenRouter reasoning-only truncation during connection ping -> succeeds with fallback
+        let reasoningPingJSON = Data("""
+        {"choices":[{"finish_reason":"length","message":{"content":"","reasoning":"User said Ping, I should say OK..."}}]}
+        """.utf8)
+        XCTAssertEqual(
+            try LLMService.parseOpenAICompatibleResponse(data: reasoningPingJSON, allowReasoningFallback: true),
+            "OK (reasoning)"
+        )
+        XCTAssertThrowsError(try LLMService.parseOpenAICompatibleResponse(data: reasoningPingJSON, allowReasoningFallback: false))
+
+        // 3. OpenRouter HTTP 200 embedded error object
+        let embeddedErrJSON = Data("""
+        {"error":{"message":"Provider returned error: insufficient credits","code":402}}
+        """.utf8)
+        XCTAssertThrowsError(try LLMService.parseOpenAICompatibleResponse(data: embeddedErrJSON)) { err in
+            XCTAssertTrue(err.localizedDescription.contains("insufficient credits"))
+        }
+    }
 }

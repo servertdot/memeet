@@ -5,6 +5,7 @@ public enum LLMError: LocalizedError {
     case missingAPIKey(String)
     case invalidURL(String)
     case httpError(Int, String)
+    case reasoningTruncated
     case emptyResponse
 
     public var errorDescription: String? {
@@ -12,7 +13,8 @@ public enum LLMError: LocalizedError {
         case .disabled: return "LLM-обработка выключена в настройках."
         case .missingAPIKey(let provider): return "Не задан API-ключ для \(provider)."
         case .invalidURL(let u): return "Некорректный URL сервера: \(u)"
-        case .httpError(let code, let body): return "HTTP \(code): \(body.prefix(180))"
+        case .httpError(let code, let body): return "HTTP \(code): \(body.prefix(240))"
+        case .reasoningTruncated: return "Модель израсходовала лимит токенов на рассуждение (reasoning) и не вернула текст. Попробуйте не-reasoning модель или проверьте лимиты провайдера."
         case .emptyResponse: return "Модель вернула пустой ответ."
         }
     }
@@ -68,7 +70,7 @@ public final class LLMService: @unchecked Sendable {
             systemPrompt: system,
             userPrompt: text,
             temperature: 0.1,
-            maxTokens: 1024
+            maxTokens: 2048
         )
         let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? text : trimmed
@@ -116,7 +118,7 @@ public final class LLMService: @unchecked Sendable {
             systemPrompt: system,
             userPrompt: user,
             temperature: 0.25,
-            maxTokens: 2048
+            maxTokens: 4096
         )
     }
 
@@ -129,7 +131,8 @@ public final class LLMService: @unchecked Sendable {
             systemPrompt: "Reply with exactly: OK",
             userPrompt: "Ping",
             temperature: 0.0,
-            maxTokens: 16
+            maxTokens: 512,
+            allowReasoningFallback: true
         )
         return reply.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -143,7 +146,8 @@ public final class LLMService: @unchecked Sendable {
         systemPrompt: String,
         userPrompt: String,
         temperature: Double,
-        maxTokens: Int
+        maxTokens: Int,
+        allowReasoningFallback: Bool = false
     ) async throws -> String {
         switch mode {
         case .off:
@@ -156,7 +160,8 @@ public final class LLMService: @unchecked Sendable {
                 systemPrompt: systemPrompt,
                 userPrompt: userPrompt,
                 temperature: temperature,
-                maxTokens: maxTokens
+                maxTokens: maxTokens,
+                allowReasoningFallback: allowReasoningFallback
             )
         case .cloudHybrid:
             let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -172,7 +177,8 @@ public final class LLMService: @unchecked Sendable {
                     systemPrompt: systemPrompt,
                     userPrompt: userPrompt,
                     temperature: temperature,
-                    maxTokens: maxTokens
+                    maxTokens: maxTokens,
+                    allowReasoningFallback: allowReasoningFallback
                 )
             case .anthropic:
                 return try await callAnthropic(
@@ -205,13 +211,15 @@ public final class LLMService: @unchecked Sendable {
         systemPrompt: String,
         userPrompt: String,
         temperature: Double,
-        maxTokens: Int
+        maxTokens: Int,
+        allowReasoningFallback: Bool = false
     ) async throws -> String {
         let trimmedBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let endpoint = trimmedBase.hasSuffix("/chat/completions") ? trimmedBase : "\(trimmedBase)/chat/completions"
         guard let url = URL(string: endpoint) else {
             throw LLMError.invalidURL(endpoint)
         }
+        let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -219,9 +227,13 @@ public final class LLMService: @unchecked Sendable {
         if let apiKey, !apiKey.isEmpty {
             req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
+        if trimmedBase.localizedCaseInsensitiveContains("openrouter.ai") {
+            req.setValue("https://github.com/servertdot/memeet", forHTTPHeaderField: "HTTP-Referer")
+            req.setValue("MeMeet", forHTTPHeaderField: "X-Title")
+        }
 
         let payload: [String: Any] = [
-            "model": model,
+            "model": cleanModel,
             "temperature": temperature,
             "max_tokens": maxTokens,
             "messages": [
@@ -234,18 +246,66 @@ public final class LLMService: @unchecked Sendable {
         let (data, response) = try await session.data(for: req)
         try validateHTTP(response: response, data: data)
 
-        struct OAIResponse: Decodable {
-            struct Choice: Decodable {
-                struct Message: Decodable { let content: String? }
-                let message: Message
-            }
-            let choices: [Choice]
-        }
-        let decoded = try JSONDecoder().decode(OAIResponse.self, from: data)
-        guard let text = decoded.choices.first?.message.content, !text.isEmpty else {
+        return try Self.parseOpenAICompatibleResponse(data: data, allowReasoningFallback: allowReasoningFallback)
+    }
+
+    public static func parseOpenAICompatibleResponse(data: Data, allowReasoningFallback: Bool = false) throws -> String {
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw LLMError.emptyResponse
         }
-        return text
+
+        // OpenRouter and some gateways return error payloads even with HTTP 200
+        if let errObj = json["error"] as? [String: Any] {
+            let msg = (errObj["message"] as? String) ?? "\(errObj)"
+            let code = (errObj["code"] as? Int) ?? 200
+            throw LLMError.httpError(code, msg)
+        }
+
+        guard let choices = json["choices"] as? [[String: Any]], let first = choices.first else {
+            throw LLMError.emptyResponse
+        }
+        let finishReason = (first["finish_reason"] as? String) ?? ""
+        let message = first["message"] as? [String: Any]
+
+        var rawContent = ""
+        if let str = message?["content"] as? String {
+            rawContent = str
+        } else if let parts = message?["content"] as? [[String: Any]] {
+            rawContent = parts.compactMap { part -> String? in
+                let type = part["type"] as? String
+                if type == nil || type == "text" || type == "output_text" {
+                    return part["text"] as? String
+                }
+                return nil
+            }.joined()
+        }
+
+        let cleaned = stripThinkBlocks(rawContent).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleaned.isEmpty {
+            return cleaned
+        }
+
+        let reasoningText = (message?["reasoning"] as? String)
+            ?? (message?["reasoning_content"] as? String)
+            ?? ""
+        if !reasoningText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if allowReasoningFallback {
+                return "OK (reasoning)"
+            }
+            if finishReason == "length" {
+                throw LLMError.reasoningTruncated
+            }
+        }
+
+        throw LLMError.emptyResponse
+    }
+
+    private static func stripThinkBlocks(_ text: String) -> String {
+        guard text.contains("<think>") else { return text }
+        let pattern = #"(?s)<think>.*?(?:</think>|$)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
     }
 
     private func callAnthropic(

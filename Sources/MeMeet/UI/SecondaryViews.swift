@@ -736,20 +736,35 @@ struct SettingsView: View {
                 Divider().overlay(MeMeetTheme.border)
 
                 settingsRow("Cloud провайдер") {
-                    Picker("", selection: Binding(
-                        get: { appState.llmConfig.cloudProvider },
-                        set: { newProvider in
-                            appState.llmConfig.cloudProvider = newProvider
-                            appState.llmConfig.cloudBaseURL = newProvider.defaultBaseURL
-                            appState.llmConfig.cloudModel = newProvider.defaultModel
+                    HStack(spacing: 8) {
+                        if appState.llmConfig.cloudProvider == .openAICompatible {
+                            presetChip("OpenAI") {
+                                appState.llmConfig.cloudBaseURL = "https://api.openai.com/v1"
+                                appState.llmConfig.cloudModel = "gpt-4o-mini"
+                            }
+                            presetChip("OpenRouter") {
+                                appState.llmConfig.cloudBaseURL = "https://openrouter.ai/api/v1"
+                                if appState.llmConfig.cloudModel == "gpt-4o-mini" || appState.llmConfig.cloudModel.isEmpty {
+                                    appState.llmConfig.cloudModel = "openai/gpt-4o-mini"
+                                }
+                            }
                         }
-                    )) {
-                        ForEach(CloudLLMProvider.allCases) { p in
-                            Text(p.displayName).tag(p)
+
+                        Picker("", selection: Binding(
+                            get: { appState.llmConfig.cloudProvider },
+                            set: { newProvider in
+                                appState.llmConfig.cloudProvider = newProvider
+                                appState.llmConfig.cloudBaseURL = newProvider.defaultBaseURL
+                                appState.llmConfig.cloudModel = newProvider.defaultModel
+                            }
+                        )) {
+                            ForEach(CloudLLMProvider.allCases) { p in
+                                Text(p.displayName).tag(p)
+                            }
                         }
+                        .labelsHidden()
+                        .fixedSize()
                     }
-                    .labelsHidden()
-                    .fixedSize()
                 }
 
                 VStack(spacing: 8) {
@@ -764,7 +779,7 @@ struct SettingsView: View {
                         TextField("Model", text: $appState.llmConfig.cloudModel)
                             .textFieldStyle(.plain)
                             .font(.system(size: 12, design: .monospaced))
-                            .frame(width: 190)
+                            .frame(minWidth: 215)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
@@ -795,6 +810,8 @@ struct SettingsView: View {
                     Text(status)
                         .font(.system(size: 11.5))
                         .foregroundStyle(status.hasPrefix("Успешно") ? MeMeetTheme.recordGreen : MeMeetTheme.warningAmber)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                     Spacer()
                 }
                 .padding(.vertical, 8)
