@@ -4,10 +4,9 @@ import MeMeetCore
 struct MainWindowView: View {
     @ObservedObject var appState: AppState
     @Environment(\.openWindow) private var openWindow
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
+        NavigationSplitView(columnVisibility: $appState.columnVisibility) {
             sidebar
                 .navigationSplitViewColumnWidth(min: 214, ideal: 232, max: 260)
                 .background(MeMeetTheme.sidebarBg.ignoresSafeArea())

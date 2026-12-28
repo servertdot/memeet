@@ -146,5 +146,14 @@ struct MeMeetCommands: Commands {
             }
             .keyboardShortcut(",", modifiers: .command)
         }
+
+        CommandGroup(replacing: .sidebar) {
+            Button(appState.tr("Toggle Sidebar", ru: "Показать / скрыть сайдбар")) {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    appState.columnVisibility = (appState.columnVisibility == .detailOnly) ? .all : .detailOnly
+                }
+            }
+            .keyboardShortcut("b", modifiers: .command)
+        }
     }
 }
