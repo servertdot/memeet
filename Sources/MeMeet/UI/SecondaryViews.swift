@@ -453,7 +453,8 @@ struct SettingsView: View {
             .padding(.top, 46)
             .padding(.bottom, 12)
             .frame(width: 212)
-            .background(Color(hex: 0x1C1D20).ignoresSafeArea())
+            .background(Color(hex: 0x1C1D20))
+            .ignoresSafeArea(.container, edges: .top)
 
             Rectangle()
                 .fill(MeMeetTheme.border)
@@ -462,7 +463,7 @@ struct SettingsView: View {
 
             // Right Settings Detail Pane
             VStack(spacing: 0) {
-                // Slim top header bar aligned with traffic lights
+                // Slim top header bar aligned horizontally with native traffic lights
                 HStack {
                     Text("Settings")
                         .font(.system(size: 13, weight: .semibold))
@@ -470,7 +471,7 @@ struct SettingsView: View {
                     Spacer()
                 }
                 .padding(.horizontal, 18)
-                .frame(height: 40)
+                .frame(height: 38)
 
                 Rectangle()
                     .fill(MeMeetTheme.border)
@@ -496,7 +497,8 @@ struct SettingsView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(hex: 0x161719).ignoresSafeArea())
+            .background(Color(hex: 0x161719))
+            .ignoresSafeArea(.container, edges: .top)
         }
         .background(SettingsWindowConfigurator())
     }
@@ -736,8 +738,28 @@ struct SettingsView: View {
                 Divider().overlay(MeMeetTheme.border)
 
                 settingsRow("Cloud провайдер") {
-                    HStack(spacing: 8) {
-                        if appState.llmConfig.cloudProvider == .openAICompatible {
+                    Picker("", selection: Binding(
+                        get: { appState.llmConfig.cloudProvider },
+                        set: { newProvider in
+                            appState.llmConfig.cloudProvider = newProvider
+                            appState.llmConfig.cloudBaseURL = newProvider.defaultBaseURL
+                            appState.llmConfig.cloudModel = newProvider.defaultModel
+                        }
+                    )) {
+                        ForEach(CloudLLMProvider.allCases) { p in
+                            Text(p.displayName).tag(p)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    if appState.llmConfig.cloudProvider == .openAICompatible {
+                        HStack(spacing: 6) {
+                            Text("Пресет:")
+                                .font(.system(size: 11))
+                                .foregroundStyle(MeMeetTheme.textMuted)
                             presetChip("OpenAI") {
                                 appState.llmConfig.cloudBaseURL = "https://api.openai.com/v1"
                                 appState.llmConfig.cloudModel = "gpt-4o-mini"
@@ -748,26 +770,10 @@ struct SettingsView: View {
                                     appState.llmConfig.cloudModel = "openai/gpt-4o-mini"
                                 }
                             }
+                            Spacer()
                         }
-
-                        Picker("", selection: Binding(
-                            get: { appState.llmConfig.cloudProvider },
-                            set: { newProvider in
-                                appState.llmConfig.cloudProvider = newProvider
-                                appState.llmConfig.cloudBaseURL = newProvider.defaultBaseURL
-                                appState.llmConfig.cloudModel = newProvider.defaultModel
-                            }
-                        )) {
-                            ForEach(CloudLLMProvider.allCases) { p in
-                                Text(p.displayName).tag(p)
-                            }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
                     }
-                }
 
-                VStack(spacing: 8) {
                     HStack(spacing: 10) {
                         TextField("Base URL", text: $appState.llmConfig.cloudBaseURL)
                             .textFieldStyle(.plain)
@@ -963,6 +969,7 @@ struct SettingsView: View {
         Button(title, action: action)
             .buttonStyle(.plain)
             .font(.system(size: 11, weight: .semibold))
+            .lineLimit(1)
             .foregroundStyle(MeMeetTheme.textPrimary)
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
@@ -971,6 +978,7 @@ struct SettingsView: View {
                     .fill(Color.white.opacity(0.07))
                     .overlay(Capsule().stroke(MeMeetTheme.border))
             )
+            .fixedSize()
     }
 
     private func statusPill(granted: Bool, okText: String = "Разрешено", missingText: String = "Не выдано") -> some View {

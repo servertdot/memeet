@@ -39,7 +39,7 @@ enum SnapshotRenderer {
             to: outDir.appendingPathComponent("memeet-transcript.png")
         )
 
-        // 3. Standalone floating Settings window
+        // 3. Standalone floating Settings window (General + AI)
         state.selectedSettingsTab = .general
         let settingsView = SettingsView(appState: state)
             .preferredColorScheme(.dark)
@@ -49,6 +49,19 @@ enum SnapshotRenderer {
             size: NSSize(width: 820, height: 580),
             to: outDir.appendingPathComponent("memeet-settings.png")
         )
+        state.selectedSettingsTab = .ai
+        state.llmConfig.meetingSummaryMode = .cloudHybrid
+        state.llmConfig.cloudBaseURL = "https://openrouter.ai/api/v1"
+        state.llmConfig.cloudModel = "deepseek/deepseek-v4.1-flash"
+        let settingsAIView = SettingsView(appState: state)
+            .preferredColorScheme(.dark)
+            .frame(width: 820, height: 580)
+        renderToPNG(
+            view: settingsAIView,
+            size: NSSize(width: 820, height: 580),
+            to: outDir.appendingPathComponent("memeet-settings-ai.png")
+        )
+        state.selectedSettingsTab = .general
         state.selectedSection = .dictations
 
         // 2. Floating HUD pill in active recording state (with live caption + green waveform)
