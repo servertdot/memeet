@@ -303,39 +303,46 @@ struct SettingsView: View {
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(MeMeetTheme.textPrimary)
 
-                settingsSection("Диктовка и хоткей") {
-                    settingsRow("Язык распознавания") {
+                settingsSection("Горячие клавиши") {
+                    settingsRow(
+                        "Удержание (Push-to-Talk)",
+                        subtitle: "Зажмите клавишу и говорите — отпустите, чтобы вставить текст"
+                    ) {
+                        HotkeyRecorderButton(
+                            binding: $appState.pushToTalkHotkey,
+                            placeholder: "Назначить…"
+                        ) { recording in
+                            appState.isRecordingShortcut = recording
+                        }
+                    }
+
+                    Divider().overlay(MeMeetTheme.border)
+
+                    settingsRow(
+                        "Свободные руки (Toggle)",
+                        subtitle: "Нажмите один раз и уберите руки — нажмите снова или ✓ на HUD"
+                    ) {
+                        HotkeyRecorderButton(
+                            binding: $appState.toggleHotkey,
+                            placeholder: "Назначить…"
+                        ) { recording in
+                            appState.isRecordingShortcut = recording
+                        }
+                    }
+                }
+
+                settingsSection("Диктовка и язык") {
+                    settingsRow(
+                        "Язык распознавания",
+                        subtitle: "По умолчанию Авто (tinylid сам определяет RU / EN)"
+                    ) {
                         Picker("", selection: $appState.languageMode) {
                             ForEach(LanguageMode.allCases) { mode in
                                 Text(mode.displayName).tag(mode)
                             }
                         }
                         .labelsHidden()
-                        .frame(width: 190)
-                    }
-
-                    Divider().overlay(MeMeetTheme.border)
-
-                    settingsRow("Глобальный хоткей") {
-                        Picker("", selection: $appState.hotkeyPreset) {
-                            ForEach(HotkeyPreset.allCases) { preset in
-                                Text(preset.displayName).tag(preset)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 190)
-                    }
-
-                    Divider().overlay(MeMeetTheme.border)
-
-                    settingsRow("Режим хоткея") {
-                        Picker("", selection: $appState.hotkeyMode) {
-                            ForEach(HotkeyMode.allCases) { mode in
-                                Text(mode.displayName).tag(mode)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 240)
+                        .fixedSize()
                     }
 
                     Divider().overlay(MeMeetTheme.border)
@@ -344,6 +351,7 @@ struct SettingsView: View {
                         Toggle("", isOn: $appState.showLiveCaptionAboveHUD)
                             .labelsHidden()
                             .toggleStyle(.switch)
+                            .fixedSize()
                     }
                 }
 
@@ -352,6 +360,7 @@ struct SettingsView: View {
                         Toggle("", isOn: $appState.smartContextEnabled)
                             .labelsHidden()
                             .toggleStyle(.switch)
+                            .fixedSize()
                     }
 
                     Divider().overlay(MeMeetTheme.border)
@@ -360,6 +369,7 @@ struct SettingsView: View {
                         Toggle("", isOn: $appState.autoLearnEnabled)
                             .labelsHidden()
                             .toggleStyle(.switch)
+                            .fixedSize()
                     }
 
                     Divider().overlay(MeMeetTheme.border)
@@ -368,6 +378,7 @@ struct SettingsView: View {
                         Toggle("", isOn: $appState.autoPasteEnabled)
                             .labelsHidden()
                             .toggleStyle(.switch)
+                            .fixedSize()
                     }
                 }
 
@@ -398,7 +409,7 @@ struct SettingsView: View {
                 }
             }
             .padding(24)
-            .frame(maxWidth: 720, alignment: .leading)
+            .frame(maxWidth: 740, alignment: .leading)
         }
     }
 
@@ -420,13 +431,25 @@ struct SettingsView: View {
         }
     }
 
-    private func settingsRow<Control: View>(_ label: String, @ViewBuilder control: () -> Control) -> some View {
-        HStack {
-            Text(label)
-                .font(.system(size: 13))
-                .foregroundStyle(MeMeetTheme.textPrimary)
-            Spacer()
+    private func settingsRow<Control: View>(
+        _ label: String,
+        subtitle: String? = nil,
+        @ViewBuilder control: () -> Control
+    ) -> some View {
+        HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(MeMeetTheme.textPrimary)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                }
+            }
+            Spacer(minLength: 16)
             control()
+                .frame(alignment: .trailing)
         }
         .padding(.vertical, 10)
     }

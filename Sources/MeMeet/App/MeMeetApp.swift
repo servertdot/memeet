@@ -40,7 +40,7 @@ struct MenuBarContentView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Button(appState.dictationPhase == .recording ? "Остановить диктовку" : "Начать диктовку (\(appState.hotkeyPreset.displayName))") {
+        Button(appState.dictationPhase == .recording ? "Остановить диктовку" : "Начать диктовку (\(appState.primaryHotkeySummary))") {
             appState.toggleDictation()
         }
         .keyboardShortcut("d", modifiers: [.command, .shift])

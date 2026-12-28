@@ -83,4 +83,19 @@ final class MeMeetCoreTests: XCTestCase {
         let finalUpdate = session.finish()
         XCTAssertEqual(finalUpdate.fullText, "")
     }
+
+    func testHotkeyBindingFormattingAndRoundTrip() throws {
+        let ptt = HotkeyBinding.defaultPushToTalk
+        XCTAssertEqual(ptt.displayString, "Right ⌥")
+        XCTAssertTrue(ptt.isModifierOnly)
+
+        let tog = HotkeyBinding.defaultToggle
+        XCTAssertEqual(tog.displayString, "⌥ Space")
+        XCTAssertFalse(tog.isModifierOnly)
+        XCTAssertEqual(tog.carbonModifiers, 2048)
+
+        let encoded = try JSONEncoder().encode(tog)
+        let decoded = try JSONDecoder().decode(HotkeyBinding.self, from: encoded)
+        XCTAssertEqual(decoded, tog)
+    }
 }

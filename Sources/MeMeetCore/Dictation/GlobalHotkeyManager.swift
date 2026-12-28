@@ -2,34 +2,44 @@ import Foundation
 import AppKit
 import Carbon
 
-/// Registers global shortcuts using Carbon RegisterEventHotKey (works reliably for combo keys
-/// even without Accessibility) plus NSEvent global/local monitors for modifier-only shortcuts
-/// (Right Option Push-to-Talk & Double-tap Option).
+/// Supports TWO simultaneous customizable global shortcuts:
+/// 1. `pushToTalkBinding`: Hold to dictate, release to finish & paste.
+/// 2. `toggleBinding`: Press once to start hands-free dictation, press again (or click ✓) to finish & paste.
+///
+/// Works for both key combinations (via Carbon RegisterEventHotKey so keystrokes don't leak into active apps)
+/// and standalone modifier keys like Right Option / Right Command (via NSEvent flagsChanged monitors).
 public final class GlobalHotkeyManager: @unchecked Sendable {
-    public var preset: HotkeyPreset = .optionSpace {
+    public var pushToTalkBinding: HotkeyBinding? {
         didSet { reconfigure() }
     }
-    public var mode: HotkeyMode = .toggle {
+    public var toggleBinding: HotkeyBinding? {
         didSet { reconfigure() }
     }
+    /// Set true while the user is recording a new shortcut in Settings so hotkeys don't trigger mid-bind.
+    public var isSuspended: Bool = false
 
-    public var onStart: (() -> Void)?
-    public var onStop: (() -> Void)?
+    public var onPushToTalkStart: (() -> Void)?
+    public var onPushToTalkStop: (() -> Void)?
     public var onToggle: (() -> Void)?
 
-    private var hotKeyRef: EventHotKeyRef?
+    private var pttHotKeyRef: EventHotKeyRef?
+    private var toggleHotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
+
     private var globalFlagsMonitor: Any?
     private var localFlagsMonitor: Any?
-    private var globalKeyUpMonitor: Any?
-    private var localKeyUpMonitor: Any?
+    private var globalKeyDownMonitor: Any?
+    private var localKeyDownMonitor: Any?
 
-    private var isComboPressed = false
-    private var isRightOptionHeld = false
-    private var lastOptionTapTime: TimeInterval = 0
-    private var optionDownWithoutOtherKey = false
+    private var isPTTComboHeld = false
+    private var isPTTModifierHeld = false
+    private var isToggleModifierHeld = false
+    private var modifierInterruptedByOtherKey = false
 
     private static weak var activeInstance: GlobalHotkeyManager?
+    private static let signature: OSType = 0x4D4D4554 // 'MMET'
+    private static let pttHotKeyID: UInt32 = 1
+    private static let toggleHotKeyID: UInt32 = 2
 
     public init() {
         Self.activeInstance = self
@@ -39,64 +49,83 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         tearDown()
     }
 
-    public func start(preset: HotkeyPreset, mode: HotkeyMode) {
-        self.preset = preset
-        self.mode = mode
+    public func configure(pushToTalk: HotkeyBinding?, toggle: HotkeyBinding?) {
+        self.pushToTalkBinding = pushToTalk
+        self.toggleBinding = toggle
         reconfigure()
     }
 
     public func tearDown() {
-        if let ref = hotKeyRef {
-            UnregisterEventHotKey(ref)
-            hotKeyRef = nil
-        }
-        if let handler = eventHandlerRef {
-            RemoveEventHandler(handler)
-            eventHandlerRef = nil
-        }
+        if let ref = pttHotKeyRef { UnregisterEventHotKey(ref); pttHotKeyRef = nil }
+        if let ref = toggleHotKeyRef { UnregisterEventHotKey(ref); toggleHotKeyRef = nil }
+        if let handler = eventHandlerRef { RemoveEventHandler(handler); eventHandlerRef = nil }
         if let m = globalFlagsMonitor { NSEvent.removeMonitor(m); globalFlagsMonitor = nil }
         if let m = localFlagsMonitor { NSEvent.removeMonitor(m); localFlagsMonitor = nil }
-        if let m = globalKeyUpMonitor { NSEvent.removeMonitor(m); globalKeyUpMonitor = nil }
-        if let m = localKeyUpMonitor { NSEvent.removeMonitor(m); localKeyUpMonitor = nil }
-        isComboPressed = false
-        isRightOptionHeld = false
+        if let m = globalKeyDownMonitor { NSEvent.removeMonitor(m); globalKeyDownMonitor = nil }
+        if let m = localKeyDownMonitor { NSEvent.removeMonitor(m); localKeyDownMonitor = nil }
+        isPTTComboHeld = false
+        isPTTModifierHeld = false
+        isToggleModifierHeld = false
+        modifierInterruptedByOtherKey = false
     }
 
     private func reconfigure() {
         tearDown()
         Self.activeInstance = self
 
-        switch preset {
-        case .optionSpace:
-            registerCarbonHotKey(keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey))
-            installComboReleaseMonitors(targetKeyCode: UInt16(kVK_Space))
-        case .controlSpace:
-            registerCarbonHotKey(keyCode: UInt32(kVK_Space), modifiers: UInt32(controlKey))
-            installComboReleaseMonitors(targetKeyCode: UInt16(kVK_Space))
-        case .rightOption:
-            installModifierMonitors(doubleTap: false)
-        case .fnDoubleTap:
-            installModifierMonitors(doubleTap: true)
+        let needsCarbon = (pushToTalkBinding?.isModifierOnly == false) || (toggleBinding?.isModifierOnly == false)
+        if needsCarbon {
+            installCarbonHandler()
+            if let ptt = pushToTalkBinding, !ptt.isModifierOnly {
+                let id = EventHotKeyID(signature: Self.signature, id: Self.pttHotKeyID)
+                RegisterEventHotKey(UInt32(ptt.keyCode), ptt.carbonModifiers, id, GetApplicationEventTarget(), 0, &pttHotKeyRef)
+            }
+            if let tog = toggleBinding, !tog.isModifierOnly, tog != pushToTalkBinding {
+                let id = EventHotKeyID(signature: Self.signature, id: Self.toggleHotKeyID)
+                RegisterEventHotKey(UInt32(tog.keyCode), tog.carbonModifiers, id, GetApplicationEventTarget(), 0, &toggleHotKeyRef)
+            }
+        }
+
+        let needsModifierMonitor = (pushToTalkBinding?.isModifierOnly == true) || (toggleBinding?.isModifierOnly == true)
+        if needsModifierMonitor {
+            installModifierMonitors()
         }
     }
 
-    private func registerCarbonHotKey(keyCode: UInt32, modifiers: UInt32) {
+    private func installCarbonHandler() {
         var eventTypes = [
             EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
             EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))
         ]
-
-        let status = InstallEventHandler(
+        _ = InstallEventHandler(
             GetApplicationEventTarget(),
             { _, event, _ -> OSStatus in
-                guard let mgr = GlobalHotkeyManager.activeInstance, let event else {
+                guard let mgr = GlobalHotkeyManager.activeInstance, let event, !mgr.isSuspended else {
                     return noErr
                 }
+                var hkID = EventHotKeyID()
+                let err = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hkID
+                )
+                guard err == noErr else { return noErr }
                 let kind = GetEventKind(event)
-                if kind == UInt32(kEventHotKeyPressed) {
-                    mgr.handleComboPressed()
-                } else if kind == UInt32(kEventHotKeyReleased) {
-                    mgr.handleComboReleased()
+
+                if hkID.id == GlobalHotkeyManager.pttHotKeyID {
+                    if kind == UInt32(kEventHotKeyPressed) {
+                        mgr.handlePTTComboDown()
+                    } else if kind == UInt32(kEventHotKeyReleased) {
+                        mgr.handlePTTComboUp()
+                    }
+                } else if hkID.id == GlobalHotkeyManager.toggleHotKeyID {
+                    if kind == UInt32(kEventHotKeyPressed) {
+                        DispatchQueue.main.async { mgr.onToggle?() }
+                    }
                 }
                 return noErr
             },
@@ -105,100 +134,98 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
             nil,
             &eventHandlerRef
         )
-        guard status == noErr else { return }
-
-        let hotKeyID = EventHotKeyID(signature: OSType(0x4D4D4554), id: 1) // 'MMET'
-        RegisterEventHotKey(keyCode, modifiers, hotKeyID, GetApplicationEventTarget(), 0, &hotKeyRef)
     }
 
-    private func installComboReleaseMonitors(targetKeyCode: UInt16) {
-        let handler: (NSEvent) -> Void = { [weak self] event in
-            guard let self, self.mode == .pushToTalk, self.isComboPressed else { return }
-            if event.keyCode == targetKeyCode {
-                self.handleComboReleased()
-            }
+    private func installModifierMonitors() {
+        let flagsHandler: (NSEvent) -> Void = { [weak self] event in
+            guard let self, !self.isSuspended else { return }
+            self.handleFlagsChanged(event)
         }
-        globalKeyUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyUp, handler: handler)
-        localKeyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { event in
-            handler(event)
-            return event
-        }
-    }
-
-    private func installModifierMonitors(doubleTap: Bool) {
-        let handler: (NSEvent) -> Void = { [weak self] event in
-            guard let self else { return }
-            if doubleTap {
-                self.handleOptionDoubleTap(event)
-            } else {
-                self.handleRightOption(event)
-            }
-        }
-        globalFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: handler)
+        globalFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: flagsHandler)
         localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
-            handler(event)
+            flagsHandler(event)
+            return event
+        }
+
+        // Track if another regular key was pressed while holding a modifier (so Right ⌥ + A doesn't fire toggle)
+        let keyDownHandler: (NSEvent) -> Void = { [weak self] _ in
+            guard let self else { return }
+            if self.isToggleModifierHeld {
+                self.modifierInterruptedByOtherKey = true
+            }
+        }
+        globalKeyDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: keyDownHandler)
+        localKeyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            keyDownHandler(event)
             return event
         }
     }
 
-    private func handleComboPressed() {
+    private func handlePTTComboDown() {
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if self.mode == .toggle {
-                self.onToggle?()
-            } else if !self.isComboPressed {
-                self.isComboPressed = true
-                self.onStart?()
+            guard let self, !self.isPTTComboHeld else { return }
+            self.isPTTComboHeld = true
+            self.onPushToTalkStart?()
+        }
+    }
+
+    private func handlePTTComboUp() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isPTTComboHeld else { return }
+            self.isPTTComboHeld = false
+            self.onPushToTalkStop?()
+        }
+    }
+
+    private func handleFlagsChanged(_ event: NSEvent) {
+        let code = event.keyCode
+        let isPressed = Self.isModifierKeyPressed(keyCode: code, flags: event.modifierFlags)
+
+        // 1. Push-to-Talk standalone modifier
+        if let ptt = pushToTalkBinding, ptt.isModifierOnly, ptt.keyCode == code {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if isPressed && !self.isPTTModifierHeld {
+                    self.isPTTModifierHeld = true
+                    self.onPushToTalkStart?()
+                } else if !isPressed && self.isPTTModifierHeld {
+                    self.isPTTModifierHeld = false
+                    self.onPushToTalkStop?()
+                }
+            }
+            return
+        }
+
+        // 2. Toggle standalone modifier (triggers on clean release with no other key pressed)
+        if let tog = toggleBinding, tog.isModifierOnly, tog.keyCode == code {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if isPressed && !self.isToggleModifierHeld {
+                    self.isToggleModifierHeld = true
+                    self.modifierInterruptedByOtherKey = false
+                } else if !isPressed && self.isToggleModifierHeld {
+                    self.isToggleModifierHeld = false
+                    if !self.modifierInterruptedByOtherKey {
+                        self.onToggle?()
+                    }
+                    self.modifierInterruptedByOtherKey = false
+                }
             }
         }
     }
 
-    private func handleComboReleased() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.mode == .pushToTalk, self.isComboPressed else { return }
-            self.isComboPressed = false
-            self.onStop?()
+    public static func isModifierKeyPressed(keyCode: UInt16, flags: NSEvent.ModifierFlags) -> Bool {
+        switch keyCode {
+        case 58, 61: return flags.contains(.option)
+        case 55, 54: return flags.contains(.command)
+        case 59, 62: return flags.contains(.control)
+        case 56, 60: return flags.contains(.shift)
+        case 63: return flags.contains(.function)
+        default: return false
         }
     }
 
-    private func handleRightOption(_ event: NSEvent) {
-        // Right Option keyCode is 61
-        guard event.keyCode == UInt16(kVK_RightOption) else { return }
-        let optionPressed = event.modifierFlags.contains(.option)
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if optionPressed && !self.isRightOptionHeld {
-                self.isRightOptionHeld = true
-                if self.mode == .toggle {
-                    self.onToggle?()
-                } else {
-                    self.onStart?()
-                }
-            } else if !optionPressed && self.isRightOptionHeld {
-                self.isRightOptionHeld = false
-                if self.mode == .pushToTalk {
-                    self.onStop?()
-                }
-            }
-        }
-    }
-
-    private func handleOptionDoubleTap(_ event: NSEvent) {
-        guard event.keyCode == UInt16(kVK_Option) || event.keyCode == UInt16(kVK_RightOption) else { return }
-        let optionOnly = event.modifierFlags.intersection([.option, .command, .control, .shift]) == .option
-        if optionOnly {
-            optionDownWithoutOtherKey = true
-        } else if optionDownWithoutOtherKey && !event.modifierFlags.contains(.option) {
-            optionDownWithoutOtherKey = false
-            let now = ProcessInfo.processInfo.systemUptime
-            if now - lastOptionTapTime < 0.35 {
-                lastOptionTapTime = 0
-                DispatchQueue.main.async { [weak self] in
-                    self?.onToggle?()
-                }
-            } else {
-                lastOptionTapTime = now
-            }
-        }
+    public static func relevantModifierMask(from flags: NSEvent.ModifierFlags) -> UInt {
+        flags.intersection([.command, .option, .control, .shift]).rawValue
     }
 }

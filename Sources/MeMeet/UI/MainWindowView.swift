@@ -6,107 +6,98 @@ struct MainWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            topBar
-            Divider().overlay(MeMeetTheme.border)
+            slimHeaderBar
+            Rectangle()
+                .fill(MeMeetTheme.border)
+                .frame(height: 1)
 
             HStack(spacing: 0) {
-                sidebar
-                    .frame(width: 224)
-                    .background(MeMeetTheme.sidebarBg)
+                if appState.isSidebarVisible {
+                    sidebar
+                        .frame(width: 224)
+                        .background(MeMeetTheme.sidebarBg)
 
-                Rectangle()
-                    .fill(MeMeetTheme.border)
-                    .frame(width: 1)
+                    Rectangle()
+                        .fill(MeMeetTheme.border)
+                        .frame(width: 1)
+                }
 
                 contentArea
             }
         }
         .background(MeMeetTheme.detailBg)
+        .background(WindowTitlebarConfigurator())
+        .ignoresSafeArea(.container, edges: .top)
     }
 
-    // MARK: - Top Bar
+    // MARK: - Slim Single-Row Header (aligned with macOS traffic lights)
 
-    private var topBar: some View {
-        HStack(spacing: 14) {
-            // Space for macOS traffic lights
-            Spacer().frame(width: 68)
+    private var slimHeaderBar: some View {
+        ZStack {
+            WindowDragArea()
 
-            Spacer()
-
-            // Centered search field matching Screenshot 2
-            HStack(spacing: 8) {
+            // Centered compact search capsule (matching Screenshot 2)
+            HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 12.5))
+                    .font(.system(size: 12))
                     .foregroundStyle(MeMeetTheme.textMuted)
                 TextField("Search dictations, terms, apps…", text: $appState.searchQuery)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 13))
+                    .font(.system(size: 12.5))
                     .foregroundStyle(MeMeetTheme.textPrimary)
                 if !appState.searchQuery.isEmpty {
                     Button {
                         appState.searchQuery = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 12))
+                            .font(.system(size: 11.5))
                             .foregroundStyle(MeMeetTheme.textMuted)
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .frame(maxWidth: 380)
+            .padding(.horizontal, 11)
+            .frame(width: 340, height: 28)
             .background(
                 Capsule()
-                    .fill(Color.white.opacity(0.05))
-                    .overlay(Capsule().stroke(MeMeetTheme.border, lineWidth: 1))
+                    .fill(Color.white.opacity(0.055))
+                    .overlay(Capsule().stroke(MeMeetTheme.strongBorder, lineWidth: 1))
             )
 
-            Spacer()
+            // Left controls (after traffic lights): sleek circular sidebar toggle
+            HStack(spacing: 8) {
+                Spacer().frame(width: 74)
 
-            // Quick language switcher pill in top-right
-            Menu {
-                ForEach(LanguageMode.allCases) { mode in
-                    Button {
-                        appState.languageMode = mode
-                    } label: {
-                        if appState.languageMode == mode {
-                            Label(mode.displayName, systemImage: "checkmark")
-                        } else {
-                            Text(mode.displayName)
-                        }
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        appState.isSidebarVisible.toggle()
                     }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.82))
+                        .frame(width: 28, height: 28)
+                        .background(
+                            Circle()
+                                .fill(Color.white.opacity(0.055))
+                                .overlay(Circle().stroke(MeMeetTheme.border, lineWidth: 1))
+                        )
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "globe")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(MeMeetTheme.accentBlue)
-                    Text(appState.languageMode.shortLabel)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(MeMeetTheme.textPrimary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(
-                    Capsule()
-                        .fill(Color.white.opacity(0.06))
-                        .overlay(Capsule().stroke(MeMeetTheme.border, lineWidth: 1))
-                )
+                .buttonStyle(.plain)
+                .help(appState.isSidebarVisible ? "Скрыть боковую панель" : "Показать боковую панель")
+
+                Spacer()
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .padding(.trailing, 14)
         }
-        .frame(height: 46)
+        .frame(height: 44)
         .background(MeMeetTheme.sidebarBg)
     }
 
     // MARK: - Left Sidebar
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // Primary Record button + Import Audio button (matching Screenshot 2)
+        VStack(alignment: .leading, spacing: 12) {
+            // Primary Record button + Import Audio button
             HStack(spacing: 8) {
                 Button {
                     appState.toggleDictation()
@@ -144,28 +135,29 @@ struct MainWindowView: View {
                 .buttonStyle(.plain)
                 .help("Импортировать аудиофайл (.wav / .m4a / .mp3)")
             }
-            .padding(.top, 12)
+            .padding(.top, 10)
 
-            // Secondary hotkey hint pill
-            HStack(spacing: 6) {
-                Image(systemName: "command")
-                    .font(.system(size: 11))
-                    .foregroundStyle(MeMeetTheme.textMuted)
-                Text(appState.hotkeyPreset.displayName)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(MeMeetTheme.textSecondary)
-                Spacer()
-                Text(appState.hotkeyMode == .toggle ? "Toggle" : "Hold")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(MeMeetTheme.textMuted)
+            // Compact dual-hotkey summary card (clickable -> Settings)
+            Button {
+                appState.selectedSection = .settings
+            } label: {
+                VStack(spacing: 4) {
+                    hotkeySummaryRow(label: "Hold", key: appState.pushToTalkHotkey?.displayString ?? "—")
+                    hotkeySummaryRow(label: "Toggle", key: appState.toggleHotkey?.displayString ?? "—")
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.white.opacity(0.04))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(MeMeetTheme.border, lineWidth: 1)
+                        )
+                )
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(
-                Capsule()
-                    .fill(Color.white.opacity(0.04))
-                    .overlay(Capsule().stroke(MeMeetTheme.border, lineWidth: 1))
-            )
+            .buttonStyle(.plain)
+            .help("Настроить горячие клавиши")
 
             // Main Navigation
             VStack(spacing: 3) {
@@ -182,6 +174,18 @@ struct MainWindowView: View {
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 12)
+    }
+
+    private func hotkeySummaryRow(label: String, key: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(MeMeetTheme.textMuted)
+            Spacer()
+            Text(key)
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(MeMeetTheme.textSecondary)
+        }
     }
 
     private var recordButtonTitle: String {
@@ -295,7 +299,7 @@ struct MainWindowView: View {
     private var statusSubtitle: String {
         switch appState.engineStatus {
         case .loading: return "Initializing INT4 engine"
-        case .ready(_, let threads, _): return "Offline · \(threads) P-cores · Smart Context \(appState.smartContextEnabled ? "On" : "Off")"
+        case .ready(_, let threads, _): return "Offline · \(threads) P-cores · \(appState.languageMode.shortLabel)"
         case .missingModels(let msg): return msg
         case .error(let msg): return msg
         }

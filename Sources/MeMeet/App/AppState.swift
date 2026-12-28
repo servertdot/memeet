@@ -259,6 +259,7 @@ final class AppState: ObservableObject {
     @Published var selectedSection: SidebarSection = .dictations
     @Published var selectedDictationId: Int64?
     @Published var searchQuery: String = ""
+    @Published var isSidebarVisible: Bool = true
 
     // Engine & live dictation state
     @Published var engineStatus: EngineStatus = .loading
@@ -282,17 +283,20 @@ final class AppState: ObservableObject {
     @Published var languageMode: LanguageMode {
         didSet { UserDefaults.standard.set(languageMode.rawValue, forKey: "memeet.languageMode") }
     }
-    @Published var hotkeyPreset: HotkeyPreset {
+    @Published var pushToTalkHotkey: HotkeyBinding? {
         didSet {
-            UserDefaults.standard.set(hotkeyPreset.rawValue, forKey: "memeet.hotkeyPreset")
-            hotkeyManager.preset = hotkeyPreset
+            Self.saveHotkey(pushToTalkHotkey, key: "memeet.hotkey.pushToTalk")
+            hotkeyManager.pushToTalkBinding = pushToTalkHotkey
         }
     }
-    @Published var hotkeyMode: HotkeyMode {
+    @Published var toggleHotkey: HotkeyBinding? {
         didSet {
-            UserDefaults.standard.set(hotkeyMode.rawValue, forKey: "memeet.hotkeyMode")
-            hotkeyManager.mode = hotkeyMode
+            Self.saveHotkey(toggleHotkey, key: "memeet.hotkey.toggle")
+            hotkeyManager.toggleBinding = toggleHotkey
         }
+    }
+    @Published var isRecordingShortcut: Bool = false {
+        didSet { hotkeyManager.isSuspended = isRecordingShortcut }
     }
     @Published var smartContextEnabled: Bool {
         didSet { UserDefaults.standard.set(smartContextEnabled, forKey: "memeet.smartContext") }
@@ -324,9 +328,9 @@ final class AppState: ObservableObject {
 
     init(previewMode: Bool = false) {
         let ud = UserDefaults.standard
-        self.languageMode = LanguageMode(rawValue: ud.string(forKey: "memeet.languageMode") ?? "") ?? .ru
-        self.hotkeyPreset = HotkeyPreset(rawValue: ud.string(forKey: "memeet.hotkeyPreset") ?? "") ?? .optionSpace
-        self.hotkeyMode = HotkeyMode(rawValue: ud.string(forKey: "memeet.hotkeyMode") ?? "") ?? .toggle
+        self.languageMode = LanguageMode(rawValue: ud.string(forKey: "memeet.languageMode") ?? "") ?? .auto
+        self.pushToTalkHotkey = Self.loadHotkey(key: "memeet.hotkey.pushToTalk", fallback: .defaultPushToTalk)
+        self.toggleHotkey = Self.loadHotkey(key: "memeet.hotkey.toggle", fallback: .defaultToggle)
         self.smartContextEnabled = ud.object(forKey: "memeet.smartContext") as? Bool ?? true
         self.autoLearnEnabled = ud.object(forKey: "memeet.autoLearn") as? Bool ?? true
         self.autoPasteEnabled = ud.object(forKey: "memeet.autoPaste") as? Bool ?? true
@@ -466,19 +470,43 @@ final class AppState: ObservableObject {
         }
     }
 
+    private static func saveHotkey(_ binding: HotkeyBinding?, key: String) {
+        let ud = UserDefaults.standard
+        if let binding, let data = try? JSONEncoder().encode(binding) {
+            ud.set(data, forKey: key)
+        } else {
+            ud.set(Data(), forKey: key) // explicit empty data means cleared (not unset)
+        }
+    }
+
+    private static func loadHotkey(key: String, fallback: HotkeyBinding?) -> HotkeyBinding? {
+        let ud = UserDefaults.standard
+        guard let data = ud.data(forKey: key) else {
+            return fallback
+        }
+        if data.isEmpty { return nil }
+        return (try? JSONDecoder().decode(HotkeyBinding.self, from: data)) ?? fallback
+    }
+
+    var primaryHotkeySummary: String {
+        if let t = toggleHotkey { return t.displayString }
+        if let p = pushToTalkHotkey { return p.displayString }
+        return "не назначен"
+    }
+
     private func configureCallbacks() {
         hudController.attach(appState: self)
 
         hotkeyManager.onToggle = { [weak self] in
             Task { @MainActor in self?.toggleDictation() }
         }
-        hotkeyManager.onStart = { [weak self] in
+        hotkeyManager.onPushToTalkStart = { [weak self] in
             Task { @MainActor in self?.startDictation() }
         }
-        hotkeyManager.onStop = { [weak self] in
+        hotkeyManager.onPushToTalkStop = { [weak self] in
             Task { @MainActor in self?.finishDictation() }
         }
-        hotkeyManager.start(preset: hotkeyPreset, mode: hotkeyMode)
+        hotkeyManager.configure(pushToTalk: pushToTalkHotkey, toggle: toggleHotkey)
 
         micCapture.onWaveformBars = { [weak self] bars in
             DispatchQueue.main.async {
