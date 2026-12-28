@@ -1014,6 +1014,10 @@ struct MeetingDetailView: View {
 
                     Spacer()
 
+                    if let usage = appState.activeChatUsage {
+                        chatCacheStatusPill(usage)
+                    }
+
                     Text(appState.tr(
                         "\(appState.activeMeetingSegments.count) turns in context",
                         ru: "\(appState.activeMeetingSegments.count) реплик в контексте"
@@ -1177,6 +1181,47 @@ struct MeetingDetailView: View {
                 }
                 .padding(.top, 10)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func chatCacheStatusPill(_ usage: LLMUsageStats) -> some View {
+        let pct = Int((usage.cacheHitRatio * 100).rounded())
+        let tooltip = appState.tr(
+            "Input: \(usage.inputTokens) tok · Cached: \(usage.cachedInputTokens) tok · Written: \(usage.cacheWriteTokens) tok · Output: \(usage.outputTokens) tok",
+            ru: "Вход: \(usage.inputTokens) ток. · Из кэша: \(usage.cachedInputTokens) ток. · Записано в кэш: \(usage.cacheWriteTokens) ток. · Ответ: \(usage.outputTokens) ток."
+        )
+
+        if usage.cachedInputTokens > 0 {
+            HStack(spacing: 4) {
+                Image(systemName: "bolt.fill")
+                    .font(.system(size: 9))
+                Text(appState.tr("\(pct)% cached", ru: "Кэш \(pct)%"))
+                    .font(.system(size: 10.5, weight: .semibold))
+            }
+            .foregroundStyle(MeMeetTheme.recordGreen)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+                Capsule()
+                    .fill(MeMeetTheme.recordGreen.opacity(0.14))
+            )
+            .help(tooltip)
+        } else if usage.cacheWriteTokens > 0 {
+            HStack(spacing: 4) {
+                Image(systemName: "tray.and.arrow.down.fill")
+                    .font(.system(size: 9))
+                Text(appState.tr("Cache warmed", ru: "Кэш создан"))
+                    .font(.system(size: 10.5, weight: .medium))
+            }
+            .foregroundStyle(MeMeetTheme.accentBlue)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+                Capsule()
+                    .fill(MeMeetTheme.accentBlue.opacity(0.14))
+            )
+            .help(tooltip)
         }
     }
 

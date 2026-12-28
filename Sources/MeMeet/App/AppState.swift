@@ -372,6 +372,7 @@ final class AppState: ObservableObject {
     @Published var activeMeetingChatThreads: [MeetingChatThread] = []
     @Published var selectedChatThreadId: Int64?
     @Published var activeChatMessages: [MeetingChatMessage] = []
+    @Published var lastChatUsageByThread: [Int64: LLMUsageStats] = [:]
     @Published var isSendingChatMessage: Bool = false
     @Published var chatError: String?
     @Published var llmConnectionStatus: String?
@@ -957,8 +958,14 @@ final class AppState: ObservableObject {
         }
     }
 
+    var activeChatUsage: LLMUsageStats? {
+        guard let tid = selectedChatThreadId else { return nil }
+        return lastChatUsageByThread[tid]
+    }
+
     func deleteChatThread(_ thread: MeetingChatThread) {
         try? database?.deleteChatThread(id: thread.id)
+        lastChatUsageByThread.removeValue(forKey: thread.id)
         if selectedChatThreadId == thread.id {
             selectedChatThreadId = nil
         }
@@ -1026,6 +1033,7 @@ final class AppState: ObservableObject {
 
         let historySnapshot = activeChatMessages
         let segments = (try? database?.fetchMeetingSegments(meetingId: meeting.id)) ?? activeMeetingSegments
+        let isLiveMeeting = (isMeetingRecording && activeRecordingMeetingId == meeting.id) || meeting.status == .recording
         let cfg = llmConfig
         let apiKey = cloudAPIKey
         let service = llmService
@@ -1033,20 +1041,25 @@ final class AppState: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let replyText = try await service.chatAboutMeeting(
+                let response = try await service.chatAboutMeetingWithUsage(
+                    meetingId: meeting.id,
                     title: meeting.title,
                     contextHint: meeting.contextHint,
                     summaryMarkdown: meeting.summaryMarkdown,
                     segments: segments,
                     history: historySnapshot,
+                    isLiveRecording: isLiveMeeting,
                     config: cfg,
                     apiKey: apiKey
                 )
+                if let usage = response.usage {
+                    self.lastChatUsageByThread[threadId] = usage
+                }
                 let assistantMsg = MeetingChatMessage(
                     meetingId: meeting.id,
                     threadId: threadId,
                     role: .assistant,
-                    text: replyText
+                    text: response.text
                 )
                 let savedAssistant: MeetingChatMessage
                 if let database = self.database, let inserted = try? database.insertChatMessage(assistantMsg) {
