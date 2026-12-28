@@ -59,7 +59,6 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     case dictations = "Dictations"
     case people = "People"
     case dictionary = "Dictionary"
-    case corrections = "Corrections"
 
     var id: String { rawValue }
 
@@ -69,7 +68,6 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         case .dictations: return L10n.tr("Dictations", ru: "Диктовки", language: language)
         case .people: return L10n.tr("People", ru: "Люди", language: language)
         case .dictionary: return L10n.tr("Dictionary", ru: "Словарь", language: language)
-        case .corrections: return L10n.tr("Corrections", ru: "Авто-замены", language: language)
         }
     }
 
@@ -83,7 +81,6 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         case .dictations: return "waveform"
         case .people: return "person.crop.circle"
         case .dictionary: return "character.book.closed"
-        case .corrections: return "wand.and.stars"
         }
     }
 }

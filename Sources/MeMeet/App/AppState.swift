@@ -1897,6 +1897,114 @@ final class AppState: ObservableObject {
         reloadData()
     }
 
+    struct UnifiedDictionaryEntry: Identifiable, Equatable {
+        let id: String
+        let phrase: String
+        let term: DictionaryTerm?
+        let corrections: [CorrectionPair]
+        let usageCount: Int
+        let updatedAt: Date
+
+        var hasCorrections: Bool { !corrections.isEmpty }
+        var isAutoApplyEnabled: Bool { !corrections.isEmpty && corrections.allSatisfy(\.autoApply) }
+    }
+
+    var unifiedDictionaryEntries: [UnifiedDictionaryEntry] {
+        var termsByKey: [String: DictionaryTerm] = [:]
+        var correctionsByKey: [String: [CorrectionPair]] = [:]
+        var allKeys: Set<String> = []
+
+        for t in dictionaryTerms {
+            let key = t.phrase.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { continue }
+            allKeys.insert(key)
+            if let existing = termsByKey[key] {
+                if t.usageCount > existing.usageCount { termsByKey[key] = t }
+            } else {
+                termsByKey[key] = t
+            }
+        }
+
+        for p in correctionPairs {
+            let key = p.rightText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { continue }
+            allKeys.insert(key)
+            correctionsByKey[key, default: []].append(p)
+        }
+
+        return allKeys.map { key in
+            let term = termsByKey[key]
+            let pairs = (correctionsByKey[key] ?? []).sorted { $0.confirmCount > $1.confirmCount }
+            let canonical = term?.phrase ?? pairs.first?.rightText ?? key
+            let usage = max(term?.usageCount ?? 0, pairs.map(\.confirmCount).max() ?? 0)
+            let updated = max(term?.updatedAt ?? .distantPast, pairs.map(\.updatedAt).max() ?? .distantPast)
+            return UnifiedDictionaryEntry(
+                id: key,
+                phrase: canonical,
+                term: term,
+                corrections: pairs,
+                usageCount: max(1, usage),
+                updatedAt: updated
+            )
+        }
+        .sorted {
+            if $0.hasCorrections != $1.hasCorrections { return $0.hasCorrections && !$1.hasCorrections }
+            if $0.usageCount != $1.usageCount { return $0.usageCount > $1.usageCount }
+            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+            return $0.phrase.localizedCaseInsensitiveCompare($1.phrase) == .orderedAscending
+        }
+    }
+
+    func deleteUnifiedDictionaryEntry(_ entry: UnifiedDictionaryEntry) {
+        if let term = entry.term {
+            try? database?.deleteTerm(id: term.id)
+        }
+        for pair in entry.corrections {
+            try? database?.deleteCorrection(id: pair.id)
+        }
+        reloadData()
+    }
+
+    func setUnifiedDictionaryAutoApply(_ entry: UnifiedDictionaryEntry, enabled: Bool) {
+        for pair in entry.corrections {
+            try? database?.setCorrectionAutoApply(id: pair.id, enabled: enabled)
+        }
+        reloadData()
+    }
+
+    func undoLearnedHUDToast(pairs: [LearnedPairDisplay], terms: [String]) {
+        let wrongNorms = Set(pairs.map { $0.wrong.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let rightNorms = Set(pairs.map { $0.right.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let termNorms = Set(terms.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+
+        for p in correctionPairs {
+            let w = p.wrongText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let r = p.rightText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if wrongNorms.contains(w) && rightNorms.contains(r) {
+                try? database?.deleteCorrection(id: p.id)
+            }
+        }
+        for t in dictionaryTerms {
+            let norm = t.phrase.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if (termNorms.contains(norm) || rightNorms.contains(norm)) && t.source != .manual {
+                try? database?.deleteTerm(id: t.id)
+            }
+        }
+
+        lastLearningBanner = nil
+        dismissHUDToast()
+        reloadData()
+    }
+
+    func dismissHUDToast() {
+        toastDismissWorkItem?.cancel()
+        toastDismissWorkItem = nil
+        hudToast = nil
+        if dictationPhase == .idle {
+            hudController.hide()
+        }
+    }
+
     func deleteDictation(_ record: DictationRecord) {
         try? database?.deleteDictation(id: record.id)
         if selectedDictationId == record.id {
@@ -1912,7 +2020,7 @@ final class AppState: ObservableObject {
     func showHUDLearned(_ result: LearningResult) {
         let pairs = result.learnedPairs.prefix(2).map { LearnedPairDisplay(wrong: $0.wrong, right: $0.right) }
         let terms = Array(result.learnedTerms.prefix(2))
-        presentHUDToast(.learned(pairs: pairs, terms: terms), duration: 3.4)
+        presentHUDToast(.learned(pairs: pairs, terms: terms), duration: 4.8)
     }
 
     private func presentHUDToast(_ content: HUDToastContent, duration: TimeInterval) {

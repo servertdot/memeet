@@ -174,9 +174,22 @@ struct FloatingHUDView: View {
                         .foregroundStyle(MeMeetTheme.waveformGreen)
                         .lineLimit(1)
                 }
+
+                Button {
+                    appState.undoLearnedHUDToast(pairs: pairs, terms: terms)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(Color.white.opacity(0.6))
+                        .frame(width: 16, height: 16)
+                        .background(Circle().fill(Color.white.opacity(0.1)))
+                }
+                .buttonStyle(.plain)
+                .help(appState.tr("Undo and remove learned rule", ru: "Отменить и удалить правило"))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.leading, 12)
+            .padding(.trailing, 7)
+            .padding(.vertical, 5.5)
             .background(Capsule().fill(Color(hex: 0x1E1F1E, opacity: 0.96)))
             .overlay(Capsule().stroke(MeMeetTheme.waveformGreen.opacity(0.28), lineWidth: 1))
             .compositingGroup()

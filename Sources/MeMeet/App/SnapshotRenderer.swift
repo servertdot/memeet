@@ -103,6 +103,15 @@ enum SnapshotRenderer {
             to: outDir.appendingPathComponent("memeet-settings-ai.png")
         )
         state.selectedSettingsTab = .general
+        state.selectedSection = .dictionary
+        let dictView = MainWindowView(appState: state)
+            .preferredColorScheme(.dark)
+            .frame(width: 1120, height: 700)
+        renderToPNG(
+            view: dictView,
+            size: NSSize(width: 1120, height: 700),
+            to: outDir.appendingPathComponent("memeet-dictionary.png")
+        )
         state.selectedSection = .dictations
 
         // 4. Floating HUD pill in active recording state (with live caption + green waveform)

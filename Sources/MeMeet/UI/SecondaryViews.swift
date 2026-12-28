@@ -1,54 +1,94 @@
 import SwiftUI
 import MeMeetCore
 
-// MARK: - Dictionary View (Personal Vocabulary -> tinyasr Context Biasing)
+// MARK: - Unified Smart Dictionary View (Terms + Auto-Replacements Grouped by Word)
 
 struct DictionaryView: View {
-    @ObservedObject var appState: AppState
-    @State private var newPhrase: String = ""
+    enum FilterMode: String, CaseIterable, Identifiable {
+        case all
+        case withReplacements
+        case termsOnly
 
-    private var filteredTerms: [DictionaryTerm] {
+        var id: String { rawValue }
+    }
+
+    @ObservedObject var appState: AppState
+    @State private var newRightPhrase: String = ""
+    @State private var newWrongAlias: String = ""
+    @State private var filter: FilterMode = .all
+    @State private var addingAliasEntryId: String?
+    @State private var inlineAliasDraft: String = ""
+
+    private var allEntries: [AppState.UnifiedDictionaryEntry] {
+        appState.unifiedDictionaryEntries
+    }
+
+    private var filteredEntries: [AppState.UnifiedDictionaryEntry] {
         let q = appState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return appState.dictionaryTerms }
-        return appState.dictionaryTerms.filter {
-            $0.phrase.lowercased().contains(q) || ($0.appBundleId?.lowercased().contains(q) ?? false)
+        return allEntries.filter { entry in
+            switch filter {
+            case .all: break
+            case .withReplacements: if !entry.hasCorrections { return false }
+            case .termsOnly: if entry.hasCorrections { return false }
+            }
+            guard !q.isEmpty else { return true }
+            if entry.phrase.lowercased().contains(q) { return true }
+            if entry.term?.appBundleId?.lowercased().contains(q) == true { return true }
+            return entry.corrections.contains { $0.wrongText.lowercased().contains(q) }
         }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(appState.tr("Personal Dictionary", ru: "Персональный словарь"))
+                Text(appState.tr("Dictionary", ru: "Словарь"))
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(MeMeetTheme.textPrimary)
                 Text(appState.tr(
-                    "These phrases are passed into tinyasr's Aho-Corasick Context Biasing during beam search. Populated manually and automatically from your edits.",
-                    ru: "Эти слова передаются в Context Biasing (Aho-Corasick) движка tinyasr во время beam search. Пополняется вручную и автоматически из ваших правок."
+                    "Words MeMeet boosts during recognition and error patterns it automatically fixes. Learns from your edits automatically.",
+                    ru: "Слова для подсказки tinyasr и правила авто-замен. Пополняется вручную и автоматически из ваших правок."
                 ))
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(MeMeetTheme.textSecondary)
+                .font(.system(size: 12.5))
+                .foregroundStyle(MeMeetTheme.textSecondary)
             }
 
-            HStack(spacing: 10) {
+            // Unified Add Bar: Word + optional "Replace from" misheard alias
+            HStack(spacing: 8) {
                 TextField(
-                    appState.tr(
-                        "Add a term, name, or acronym (e.g. TinyASR, Granola)…",
-                        ru: "Добавить термин, имя или англицизм (например: TinyASR, Granola)…"
-                    ),
-                    text: $newPhrase
+                    appState.tr("Word (e.g. Granola, TinyASR)", ru: "Слово (напр. Granola, TinyASR)"),
+                    text: $newRightPhrase
                 )
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(MeMeetTheme.cardBg)
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(MeMeetTheme.border))
-                    )
-                    .onSubmit(addTerm)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(MeMeetTheme.cardBg)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(MeMeetTheme.border))
+                )
+                .onSubmit(addEntry)
 
-                Button(action: addTerm) {
+                Image(systemName: "arrow.left")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(MeMeetTheme.textMuted)
+
+                TextField(
+                    appState.tr("Replace from (optional, e.g. Гранула)", ru: "Заменять из (необязательно, напр. Гранула)"),
+                    text: $newWrongAlias
+                )
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(MeMeetTheme.cardBg)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(MeMeetTheme.border))
+                )
+                .onSubmit(addEntry)
+
+                Button(action: addEntry) {
                     Label(appState.tr("Add", ru: "Добавить"), systemImage: "plus")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.white)
@@ -57,71 +97,48 @@ struct DictionaryView: View {
                         .background(RoundedRectangle(cornerRadius: 8).fill(MeMeetTheme.accentBlue))
                 }
                 .buttonStyle(.plain)
-                .disabled(newPhrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(newRightPhrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
-            if filteredTerms.isEmpty {
+            // Lightweight filter bar
+            if !allEntries.isEmpty {
+                let withRepCount = allEntries.filter(\.hasCorrections).count
+                let termsOnlyCount = allEntries.count - withRepCount
+                HStack(spacing: 6) {
+                    filterPill(.all, label: appState.tr("All", ru: "Все"), count: allEntries.count)
+                    filterPill(.withReplacements, label: appState.tr("Auto-replace", ru: "С заменами"), count: withRepCount)
+                    filterPill(.termsOnly, label: appState.tr("Terms only", ru: "Только термины"), count: termsOnlyCount)
+                    Spacer()
+                }
+            }
+
+            if filteredEntries.isEmpty {
                 VStack(spacing: 8) {
                     Spacer()
                     Image(systemName: "character.book.closed")
                         .font(.system(size: 30))
                         .foregroundStyle(MeMeetTheme.textMuted)
-                    Text(appState.tr("Dictionary is empty", ru: "Словарь пока пуст"))
+                    Text(allEntries.isEmpty
+                        ? appState.tr("Dictionary is empty", ru: "Словарь пока пуст")
+                        : appState.tr("Nothing matches this filter", ru: "Ничего не найдено"))
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(MeMeetTheme.textSecondary)
                     Text(appState.tr(
-                        "Add terms above or edit any dictation — MeMeet learns new terms automatically.",
-                        ru: "Добавьте нужные слова сверху или просто исправьте любую диктовку — MeMeet сам выучит термины."
+                        "Add a word above or edit any dictation — MeMeet automatically learns terms and replacement rules.",
+                        ru: "Добавьте слово сверху или исправьте любую диктовку — MeMeet сам запомнит термины и правила замен."
                     ))
                         .font(.system(size: 12))
                         .foregroundStyle(MeMeetTheme.textMuted)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 440)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 6) {
-                        ForEach(filteredTerms) { term in
-                            HStack(spacing: 12) {
-                                Text(term.phrase)
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundStyle(MeMeetTheme.textPrimary)
-
-                                Text(term.source.badgeLabel)
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(term.source == .manual ? MeMeetTheme.textSecondary : MeMeetTheme.waveformGreen)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(Capsule().fill(Color.white.opacity(0.06)))
-
-                                if let bundle = term.appBundleId {
-                                    Text(bundle.components(separatedBy: ".").last ?? bundle)
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(MeMeetTheme.textMuted)
-                                }
-
-                                Spacer()
-
-                                Text("×\(term.usageCount)")
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(MeMeetTheme.textMuted)
-
-                                Button {
-                                    appState.deleteDictionaryTerm(term)
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(MeMeetTheme.textMuted)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .background(
-                                RoundedRectangle(cornerRadius: 9)
-                                    .fill(MeMeetTheme.cardBg)
-                                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(MeMeetTheme.border))
-                            )
+                    LazyVStack(spacing: 7) {
+                        ForEach(filteredEntries) { entry in
+                            entryRow(entry)
                         }
                     }
                 }
@@ -130,159 +147,200 @@ struct DictionaryView: View {
         .padding(24)
     }
 
-    private func addTerm() {
-        appState.addDictionaryTerm(newPhrase)
-        newPhrase = ""
-    }
-}
-
-// MARK: - Corrections View (Auto-Learned Error -> Right Replacement Pairs)
-
-struct CorrectionsView: View {
-    @ObservedObject var appState: AppState
-    @State private var wrongText: String = ""
-    @State private var rightText: String = ""
-
-    private var filteredPairs: [CorrectionPair] {
-        let q = appState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return appState.correctionPairs }
-        return appState.correctionPairs.filter {
-            $0.wrongText.lowercased().contains(q) || $0.rightText.lowercased().contains(q)
-        }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(appState.tr("Learned Corrections", ru: "Авто-замены"))
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundStyle(MeMeetTheme.textPrimary)
-                Text(appState.tr(
-                    "Replacement pairs learned from your edits (e.g. \"tiny a sr\" → \"TinyASR\"). Applied immediately after recognition.",
-                    ru: "Пары замен, выученные из ваших правок (например: «с пещеркой нишен» → «speech recognition», «Гранула» → «Granola»). Применяются мгновенно после распознавания."
-                ))
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(MeMeetTheme.textSecondary)
+    private func filterPill(_ mode: FilterMode, label: String, count: Int) -> some View {
+        let active = filter == mode
+        return Button {
+            filter = mode
+        } label: {
+            HStack(spacing: 5) {
+                Text(label)
+                    .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                Text("\(count)")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(active ? Color.white.opacity(0.8) : MeMeetTheme.textMuted)
             }
+            .foregroundStyle(active ? .white : MeMeetTheme.textSecondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4.5)
+            .background(
+                Capsule()
+                    .fill(active ? Color.white.opacity(0.11) : Color.white.opacity(0.04))
+                    .overlay(Capsule().stroke(active ? MeMeetTheme.strongBorder : MeMeetTheme.border))
+            )
+        }
+        .buttonStyle(.plain)
+    }
 
-            HStack(spacing: 8) {
-                TextField(appState.tr("Heard as (e.g. tiny a sr)", ru: "Ошибочно (напр. Гранула)"), text: $wrongText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(MeMeetTheme.cardBg)
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(MeMeetTheme.border))
-                    )
+    private func entryRow(_ entry: AppState.UnifiedDictionaryEntry) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Text(entry.phrase)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(entry.hasCorrections ? MeMeetTheme.waveformGreen : MeMeetTheme.textPrimary)
 
-                Image(systemName: "arrow.right")
-                    .font(.system(size: 12, weight: .semibold))
+                if let source = entry.term?.source {
+                    Text(source.badgeLabel)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(source == .manual ? MeMeetTheme.textMuted : MeMeetTheme.waveformGreen.opacity(0.9))
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.white.opacity(0.06)))
+                }
+
+                if let bundle = entry.term?.appBundleId {
+                    Text(bundle.components(separatedBy: ".").last ?? bundle)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                }
+
+                Spacer()
+
+                Text("×\(entry.usageCount)")
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(MeMeetTheme.textMuted)
 
-                TextField(appState.tr("Replace with (e.g. TinyASR)", ru: "Правильно (напр. Granola)"), text: $rightText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(MeMeetTheme.cardBg)
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(MeMeetTheme.border))
-                    )
-                    .onSubmit(addPair)
-
-                Button(action: addPair) {
-                    Label(appState.tr("Add Rule", ru: "Добавить"), systemImage: "plus")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(MeMeetTheme.accentBlue))
-                }
-                .buttonStyle(.plain)
-                .disabled(wrongText.trimmingCharacters(in: .whitespaces).isEmpty || rightText.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
-
-            if filteredPairs.isEmpty {
-                VStack(spacing: 8) {
-                    Spacer()
-                    Image(systemName: "wand.and.stars")
-                        .font(.system(size: 30))
-                        .foregroundStyle(MeMeetTheme.textMuted)
-                    Text(appState.tr("No learned corrections yet", ru: "Авто-замен пока нет"))
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(MeMeetTheme.textSecondary)
-                    Text(appState.tr(
-                        "Whenever you fix pasted text or a transcript, MeMeet automatically creates a rule here.",
-                        ru: "Когда вы исправляете вставленный текст или транскрипт, MeMeet автоматически создаёт здесь правило."
+                if entry.hasCorrections {
+                    Toggle("", isOn: Binding(
+                        get: { entry.isAutoApplyEnabled },
+                        set: { enabled in appState.setUnifiedDictionaryAutoApply(entry, enabled: enabled) }
                     ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .help(appState.tr("Enable auto-replacement", ru: "Включить авто-замену"))
+                }
+
+                Button {
+                    appState.deleteUnifiedDictionaryEntry(entry)
+                } label: {
+                    Image(systemName: "trash")
                         .font(.system(size: 12))
                         .foregroundStyle(MeMeetTheme.textMuted)
-                    Spacer()
                 }
-                .frame(maxWidth: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 6) {
-                        ForEach(filteredPairs) { pair in
-                            HStack(spacing: 12) {
-                                Text(pair.wrongText)
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(MeMeetTheme.recordRed.opacity(0.9))
-                                    .strikethrough(pair.autoApply, color: MeMeetTheme.recordRed.opacity(0.5))
+                .buttonStyle(.plain)
+                .help(appState.tr("Delete entry", ru: "Удалить запись"))
+            }
 
-                                Image(systemName: "arrow.right")
-                                    .font(.system(size: 11))
+            // Attached misheard aliases (auto-replacement rules) + quick "+ alias" button
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(entry.corrections) { pair in
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.uturn.right")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(MeMeetTheme.textMuted)
+                            Text(pair.wrongText)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(pair.autoApply ? MeMeetTheme.recordRed.opacity(0.9) : MeMeetTheme.textMuted)
+                                .strikethrough(pair.autoApply, color: MeMeetTheme.recordRed.opacity(0.45))
+                                .lineLimit(1)
+                            Button {
+                                appState.deleteCorrectionPair(pair)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 8.5, weight: .bold))
                                     .foregroundStyle(MeMeetTheme.textMuted)
-
-                                Text(pair.rightText)
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundStyle(MeMeetTheme.waveformGreen)
-
-                                Spacer()
-
-                                Text("×\(pair.confirmCount)")
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(MeMeetTheme.textMuted)
-
-                                Toggle("", isOn: Binding(
-                                    get: { pair.autoApply },
-                                    set: { _ in appState.toggleCorrectionAutoApply(pair) }
-                                ))
-                                .toggleStyle(.switch)
-                                .controlSize(.small)
-                                .labelsHidden()
-
-                                Button {
-                                    appState.deleteCorrectionPair(pair)
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(MeMeetTheme.textMuted)
-                                }
-                                .buttonStyle(.plain)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .background(
-                                RoundedRectangle(cornerRadius: 9)
-                                    .fill(MeMeetTheme.cardBg)
-                                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(MeMeetTheme.border))
-                            )
+                            .buttonStyle(.plain)
+                            .help(appState.tr("Remove this replacement rule", ru: "Удалить это правило замены"))
                         }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(0.05))
+                                .overlay(Capsule().stroke(MeMeetTheme.border))
+                        )
+                    }
+
+                    Button {
+                        inlineAliasDraft = ""
+                        addingAliasEntryId = entry.id
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 9, weight: .bold))
+                            Text(entry.hasCorrections
+                                ? appState.tr("variant", ru: "вариант")
+                                : appState.tr("auto-replace from…", ru: "заменять из…"))
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            Capsule()
+                                .strokeBorder(MeMeetTheme.border, style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .popover(isPresented: Binding(
+                        get: { addingAliasEntryId == entry.id },
+                        set: { if !$0 { addingAliasEntryId = nil } }
+                    )) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(appState.tr("Auto-replace into \"\(entry.phrase)\"", ru: "Авто-замена в «\(entry.phrase)»"))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(MeMeetTheme.textPrimary)
+                            HStack(spacing: 6) {
+                                TextField(
+                                    appState.tr("Heard as…", ru: "Если слышит как…"),
+                                    text: $inlineAliasDraft
+                                )
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .frame(width: 170)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(Color.white.opacity(0.06))
+                                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(MeMeetTheme.border))
+                                )
+                                .onSubmit { commitInlineAlias(for: entry) }
+
+                                Button(appState.tr("Add", ru: "Добавить")) {
+                                    commitInlineAlias(for: entry)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(inlineAliasDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                        }
+                        .padding(12)
+                        .frame(width: 268)
                     }
                 }
             }
         }
-        .padding(24)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(MeMeetTheme.cardBg)
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(MeMeetTheme.border))
+        )
     }
 
-    private func addPair() {
-        appState.addCorrectionPair(wrong: wrongText, right: rightText)
-        wrongText = ""
-        rightText = ""
+    private func addEntry() {
+        let right = newRightPhrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wrong = newWrongAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !right.isEmpty else { return }
+        if wrong.isEmpty {
+            appState.addDictionaryTerm(right)
+        } else {
+            appState.addCorrectionPair(wrong: wrong, right: right)
+        }
+        newRightPhrase = ""
+        newWrongAlias = ""
+    }
+
+    private func commitInlineAlias(for entry: AppState.UnifiedDictionaryEntry) {
+        let wrong = inlineAliasDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !wrong.isEmpty else { return }
+        appState.addCorrectionPair(wrong: wrong, right: entry.phrase)
+        inlineAliasDraft = ""
+        addingAliasEntryId = nil
     }
 }
 

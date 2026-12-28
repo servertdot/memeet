@@ -194,8 +194,7 @@ struct MainWindowView: View {
         case .dictations: return appState.dictations.count
         case .meetings: return appState.meetings.count
         case .people: return appState.speakerProfiles.count
-        case .dictionary: return appState.dictionaryTerms.count
-        case .corrections: return appState.correctionPairs.count
+        case .dictionary: return appState.unifiedDictionaryEntries.count
         }
     }
 
@@ -228,10 +227,6 @@ struct MainWindowView: View {
                 .background(MeMeetTheme.detailBg)
         case .dictionary:
             DictionaryView(appState: appState)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(MeMeetTheme.detailBg)
-        case .corrections:
-            CorrectionsView(appState: appState)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(MeMeetTheme.detailBg)
         }
