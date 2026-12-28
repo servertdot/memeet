@@ -353,4 +353,27 @@ final class MeMeetCoreTests: XCTestCase {
             XCTAssertTrue(err.localizedDescription.contains("insufficient credits"))
         }
     }
+
+    func testMeetingChatPersistenceInSQLite() throws {
+        let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("memeet-chat-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let db = try MeMeetDatabase(path: tmp.path)
+        let meeting = try db.insertMeeting(MeetingRecord(title: "Sync", language: "ru"))
+        let thread = try db.createChatThread(meetingId: meeting.id, title: "New Chat")
+        try db.updateChatThreadTitle(id: thread.id, title: "Какие задачи?")
+
+        _ = try db.insertChatMessage(MeetingChatMessage(meetingId: meeting.id, threadId: thread.id, role: .user, text: "Какие задачи?"))
+        _ = try db.insertChatMessage(MeetingChatMessage(meetingId: meeting.id, threadId: thread.id, role: .assistant, text: "- Проверить AirPods"))
+
+        let threads = try db.fetchChatThreads(meetingId: meeting.id)
+        XCTAssertEqual(threads.count, 1)
+        XCTAssertEqual(threads[0].title, "Какие задачи?")
+
+        let msgs = try db.fetchChatMessages(threadId: thread.id)
+        XCTAssertEqual(msgs.count, 2)
+        XCTAssertEqual(msgs[0].role, .user)
+        XCTAssertEqual(msgs[1].role, .assistant)
+    }
 }

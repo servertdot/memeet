@@ -136,6 +136,25 @@ public final class MeMeetDatabase: @unchecked Sendable {
             updated_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_speaker_profiles_name ON speaker_profiles(name_norm);
+
+        CREATE TABLE IF NOT EXISTS meeting_chat_threads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+            title TEXT NOT NULL DEFAULT 'New Chat',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_threads_meeting ON meeting_chat_threads(meeting_id, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS meeting_chat_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+            thread_id INTEGER NOT NULL REFERENCES meeting_chat_threads(id) ON DELETE CASCADE,
+            role TEXT NOT NULL,
+            text TEXT NOT NULL,
+            created_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_messages_thread ON meeting_chat_messages(thread_id, id ASC);
         """)
 
         // Idempotent column migrations for existing Stage 2 databases
@@ -1132,6 +1151,166 @@ public final class MeMeetDatabase: @unchecked Sendable {
             sqlite3_bind_int64(stmt, 2, meetingId)
             sqlite3_bind_text(stmt, 3, channel.rawValue, -1, SQLITE_TRANSIENT)
             _ = sqlite3_step(stmt)
+        }
+    }
+
+    // MARK: - Meeting Chat Threads & Messages
+
+    @discardableResult
+    public func createChatThread(meetingId: Int64, title: String = "New Chat") throws -> MeetingChatThread {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let now = Date()
+            let ts = now.timeIntervalSince1970
+            let sql = """
+            INSERT INTO meeting_chat_threads (meeting_id, title, created_at, updated_at)
+            VALUES (?, ?, ?, ?);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, meetingId)
+            sqlite3_bind_text(stmt, 2, title, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(stmt, 3, ts)
+            sqlite3_bind_double(stmt, 4, ts)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            return MeetingChatThread(
+                id: sqlite3_last_insert_rowid(db),
+                meetingId: meetingId,
+                title: title,
+                createdAt: now,
+                updatedAt: now
+            )
+        }
+    }
+
+    public func fetchChatThreads(meetingId: Int64) throws -> [MeetingChatThread] {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql = """
+            SELECT id, meeting_id, title, created_at, updated_at
+            FROM meeting_chat_threads
+            WHERE meeting_id = ?
+            ORDER BY updated_at DESC, id DESC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, meetingId)
+            var out: [MeetingChatThread] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                out.append(MeetingChatThread(
+                    id: sqlite3_column_int64(stmt, 0),
+                    meetingId: sqlite3_column_int64(stmt, 1),
+                    title: columnString(stmt, 2),
+                    createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3)),
+                    updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4))
+                ))
+            }
+            return out
+        }
+    }
+
+    public func updateChatThreadTitle(id: Int64, title: String) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql = "UPDATE meeting_chat_threads SET title = ?, updated_at = ? WHERE id = ?;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, title, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(stmt, 2, Date().timeIntervalSince1970)
+            sqlite3_bind_int64(stmt, 3, id)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    public func deleteChatThread(id: Int64) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "DELETE FROM meeting_chat_threads WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, id)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    @discardableResult
+    public func insertChatMessage(_ message: MeetingChatMessage) throws -> MeetingChatMessage {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let ts = message.createdAt.timeIntervalSince1970
+            let sql = """
+            INSERT INTO meeting_chat_messages (meeting_id, thread_id, role, text, created_at)
+            VALUES (?, ?, ?, ?, ?);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, message.meetingId)
+            sqlite3_bind_int64(stmt, 2, message.threadId)
+            sqlite3_bind_text(stmt, 3, message.role.rawValue, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 4, message.text, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(stmt, 5, ts)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            let insertedId = sqlite3_last_insert_rowid(db)
+
+            var touchStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "UPDATE meeting_chat_threads SET updated_at = ? WHERE id = ?;", -1, &touchStmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(touchStmt) }
+                sqlite3_bind_double(touchStmt, 1, ts)
+                sqlite3_bind_int64(touchStmt, 2, message.threadId)
+                _ = sqlite3_step(touchStmt)
+            }
+
+            var saved = message
+            saved.id = insertedId
+            return saved
+        }
+    }
+
+    public func fetchChatMessages(threadId: Int64) throws -> [MeetingChatMessage] {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql = """
+            SELECT id, meeting_id, thread_id, role, text, created_at
+            FROM meeting_chat_messages
+            WHERE thread_id = ?
+            ORDER BY id ASC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, threadId)
+            var out: [MeetingChatMessage] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                out.append(MeetingChatMessage(
+                    id: sqlite3_column_int64(stmt, 0),
+                    meetingId: sqlite3_column_int64(stmt, 1),
+                    threadId: sqlite3_column_int64(stmt, 2),
+                    role: MeetingChatRole(rawValue: columnString(stmt, 3)) ?? .user,
+                    text: columnString(stmt, 4),
+                    createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5))
+                ))
+            }
+            return out
         }
     }
 

@@ -357,6 +357,11 @@ final class AppState: ObservableObject {
     }
     @Published var isGeneratingSummary: Bool = false
     @Published var summaryError: String?
+    @Published var activeMeetingChatThreads: [MeetingChatThread] = []
+    @Published var selectedChatThreadId: Int64?
+    @Published var activeChatMessages: [MeetingChatMessage] = []
+    @Published var isSendingChatMessage: Bool = false
+    @Published var chatError: String?
     @Published var llmConnectionStatus: String?
     @Published var isTestingLLMConnection: Bool = false
 
@@ -829,16 +834,165 @@ final class AppState: ObservableObject {
         }
         if let mid = selectedMeeting?.id {
             activeMeetingSegments = (try? database.fetchMeetingSegments(meetingId: mid)) ?? []
+            reloadMeetingChats(meetingId: mid)
         } else {
             activeMeetingSegments = []
+            activeMeetingChatThreads = []
+            selectedChatThreadId = nil
+            activeChatMessages = []
         }
     }
 
     func selectMeeting(id: Int64) {
         selectedMeetingId = id
         summaryError = nil
+        chatError = nil
         if let database {
             activeMeetingSegments = (try? database.fetchMeetingSegments(meetingId: id)) ?? []
+            reloadMeetingChats(meetingId: id, resetSelection: true)
+        }
+    }
+
+    private func reloadMeetingChats(meetingId: Int64, resetSelection: Bool = false) {
+        guard let database else { return }
+        let threads = (try? database.fetchChatThreads(meetingId: meetingId)) ?? []
+        activeMeetingChatThreads = threads
+        if resetSelection || selectedChatThreadId == nil || !threads.contains(where: { $0.id == selectedChatThreadId }) {
+            selectedChatThreadId = threads.first?.id
+        }
+        if let tid = selectedChatThreadId {
+            activeChatMessages = (try? database.fetchChatMessages(threadId: tid)) ?? []
+        } else {
+            activeChatMessages = []
+        }
+    }
+
+    func createNewChatThread(for meetingId: Int64) {
+        chatError = nil
+        if let database, let created = try? database.createChatThread(meetingId: meetingId, title: "New Chat") {
+            activeMeetingChatThreads.insert(created, at: 0)
+            selectedChatThreadId = created.id
+            activeChatMessages = []
+        } else {
+            let localId = Int64(Date().timeIntervalSince1970 * 1000)
+            let created = MeetingChatThread(id: localId, meetingId: meetingId, title: "New Chat")
+            activeMeetingChatThreads.insert(created, at: 0)
+            selectedChatThreadId = created.id
+            activeChatMessages = []
+        }
+    }
+
+    func selectChatThread(id: Int64) {
+        selectedChatThreadId = id
+        chatError = nil
+        if let database {
+            activeChatMessages = (try? database.fetchChatMessages(threadId: id)) ?? []
+        }
+    }
+
+    func deleteChatThread(_ thread: MeetingChatThread) {
+        try? database?.deleteChatThread(id: thread.id)
+        if selectedChatThreadId == thread.id {
+            selectedChatThreadId = nil
+        }
+        reloadMeetingChats(meetingId: thread.meetingId)
+    }
+
+    func sendMeetingChatMessage(_ rawText: String, for meeting: MeetingRecord) {
+        let prompt = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty, !isSendingChatMessage else { return }
+
+        let activeMode: LLMProcessingMode = llmConfig.meetingSummaryMode != .off
+            ? llmConfig.meetingSummaryMode
+            : llmConfig.dictationMode
+        guard activeMode != .off else {
+            chatError = "Подключите модель (Offline LLM или Hybrid Cloud API) в Settings → AI и модели."
+            return
+        }
+
+        // Ensure we have an active chat thread for this meeting
+        let threadId: Int64
+        if let existingId = selectedChatThreadId,
+           activeMeetingChatThreads.contains(where: { $0.id == existingId && $0.meetingId == meeting.id }) {
+            threadId = existingId
+        } else if let database, let created = try? database.createChatThread(meetingId: meeting.id, title: "New Chat") {
+            activeMeetingChatThreads.insert(created, at: 0)
+            selectedChatThreadId = created.id
+            threadId = created.id
+        } else {
+            let fallbackId = Int64(Date().timeIntervalSince1970 * 1000)
+            let created = MeetingChatThread(id: fallbackId, meetingId: meeting.id, title: "New Chat")
+            activeMeetingChatThreads.insert(created, at: 0)
+            selectedChatThreadId = fallbackId
+            threadId = fallbackId
+        }
+
+        // Auto-title the thread from the first user prompt
+        if let idx = activeMeetingChatThreads.firstIndex(where: { $0.id == threadId }),
+           activeMeetingChatThreads[idx].title == "New Chat" {
+            let shortTitle = String(prompt.prefix(44)) + (prompt.count > 44 ? "…" : "")
+            activeMeetingChatThreads[idx].title = shortTitle
+            try? database?.updateChatThreadTitle(id: threadId, title: shortTitle)
+        }
+
+        let userMsg = MeetingChatMessage(
+            meetingId: meeting.id,
+            threadId: threadId,
+            role: .user,
+            text: prompt
+        )
+        let savedUser: MeetingChatMessage
+        if let database, let inserted = try? database.insertChatMessage(userMsg) {
+            savedUser = inserted
+        } else {
+            var local = userMsg
+            local.id = Int64(activeChatMessages.count + 1)
+            savedUser = local
+        }
+        activeChatMessages.append(savedUser)
+        chatError = nil
+        isSendingChatMessage = true
+
+        let historySnapshot = activeChatMessages
+        let segments = (try? database?.fetchMeetingSegments(meetingId: meeting.id)) ?? activeMeetingSegments
+        let cfg = llmConfig
+        let apiKey = cloudAPIKey
+        let service = llmService
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let replyText = try await service.chatAboutMeeting(
+                    title: meeting.title,
+                    contextHint: meeting.contextHint,
+                    summaryMarkdown: meeting.summaryMarkdown,
+                    segments: segments,
+                    history: historySnapshot,
+                    config: cfg,
+                    apiKey: apiKey
+                )
+                let assistantMsg = MeetingChatMessage(
+                    meetingId: meeting.id,
+                    threadId: threadId,
+                    role: .assistant,
+                    text: replyText
+                )
+                let savedAssistant: MeetingChatMessage
+                if let database = self.database, let inserted = try? database.insertChatMessage(assistantMsg) {
+                    savedAssistant = inserted
+                } else {
+                    var local = assistantMsg
+                    local.id = Int64(self.activeChatMessages.count + 1)
+                    savedAssistant = local
+                }
+                if self.selectedChatThreadId == threadId {
+                    self.activeChatMessages.append(savedAssistant)
+                }
+                self.isSendingChatMessage = false
+            } catch {
+                self.isSendingChatMessage = false
+                self.chatError = error.localizedDescription
+            }
         }
     }
 

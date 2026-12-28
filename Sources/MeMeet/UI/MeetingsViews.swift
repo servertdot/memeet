@@ -203,14 +203,17 @@ struct MeetingDetailView: View {
     enum DetailTab: String, CaseIterable {
         case summary = "Summary"
         case transcript = "Transcript"
+        case chat = "Chat"
     }
 
     @ObservedObject var appState: AppState
     @Environment(\.openWindow) private var openWindow
+    var forcedInitialTab: DetailTab? = nil
     @State private var selectedTab: DetailTab = .transcript
     @State private var editableTitle: String = ""
     @State private var editableSummary: String = ""
     @State private var isEditingSummary: Bool = false
+    @State private var chatDraft: String = ""
     @State private var editingSegmentId: Int64?
     @State private var segmentDraftText: String = ""
     @State private var remoteRenameInput: String = ""
@@ -225,37 +228,59 @@ struct MeetingDetailView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let meeting = appState.selectedMeeting {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        meetingHeader(meeting)
+                Group {
+                    if selectedTab == .chat {
+                        VStack(alignment: .leading, spacing: 14) {
+                            meetingHeader(meeting)
 
-                        if appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id {
-                            liveDualChannelBar
+                            if appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id {
+                                liveDualChannelBar
+                            }
+
+                            tabBar
+
+                            chatTab(meeting)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
+                        .padding(.horizontal, 24)
+                        .padding(.top, 24)
+                        .padding(.bottom, 18)
+                    } else {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 16) {
+                                meetingHeader(meeting)
 
-                        if let warning = appState.systemAudioWarning,
-                           appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id {
-                            systemAudioWarningCard(warning)
-                        }
+                                if appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id {
+                                    liveDualChannelBar
+                                }
 
-                        if let banner = appState.lastLearningBanner {
-                            learnedBanner(banner)
-                        }
+                                if let warning = appState.systemAudioWarning,
+                                   appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id {
+                                    systemAudioWarningCard(warning)
+                                }
 
-                        if showUnnamedBanner, !unnamedRemoteClusters.isEmpty {
-                            unnamedSpeakersBanner(meeting: meeting)
-                        }
+                                if let banner = appState.lastLearningBanner {
+                                    learnedBanner(banner)
+                                }
 
-                        tabBar
+                                if showUnnamedBanner, !unnamedRemoteClusters.isEmpty {
+                                    unnamedSpeakersBanner(meeting: meeting)
+                                }
 
-                        switch selectedTab {
-                        case .summary:
-                            summaryTab(meeting)
-                        case .transcript:
-                            transcriptTab(meeting)
+                                tabBar
+
+                                switch selectedTab {
+                                case .summary:
+                                    summaryTab(meeting)
+                                case .transcript:
+                                    transcriptTab(meeting)
+                                case .chat:
+                                    EmptyView()
+                                }
+                            }
+                            .padding(24)
                         }
                     }
-                    .padding(24)
                 }
                 .onAppear { syncDrafts(from: meeting) }
                 .onChange(of: meeting.id) { _, _ in syncDrafts(from: meeting) }
@@ -273,7 +298,9 @@ struct MeetingDetailView: View {
         editableSummary = meeting.summaryMarkdown
         isEditingSummary = false
         editingSegmentId = nil
-        if appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id {
+        if let forcedInitialTab {
+            selectedTab = forcedInitialTab
+        } else if appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id {
             selectedTab = .transcript
         } else if !meeting.summaryMarkdown.isEmpty {
             selectedTab = .summary
@@ -788,6 +815,390 @@ struct MeetingDetailView: View {
         case .off: return "LLM выключена"
         case .offlineLocal: return "Offline · \(appState.llmConfig.localModel)"
         case .cloudHybrid: return "Hybrid · \(appState.llmConfig.cloudModel)"
+        }
+    }
+
+    private var activeChatModelLabel: String {
+        let mode: LLMProcessingMode = appState.llmConfig.meetingSummaryMode != .off
+            ? appState.llmConfig.meetingSummaryMode
+            : appState.llmConfig.dictationMode
+        switch mode {
+        case .off: return "Модель не подключена"
+        case .offlineLocal: return "Offline · \(appState.llmConfig.localModel)"
+        case .cloudHybrid: return "Hybrid · \(appState.llmConfig.cloudModel)"
+        }
+    }
+
+    // MARK: - Chat Tab
+
+    private static let chatStarters: [String] = [
+        "Какие главные темы обсуждались?",
+        "Какие есть задачи и action items?",
+        "Выдели ключевые решения и выводы"
+    ]
+
+    private func chatTab(_ meeting: MeetingRecord) -> some View {
+        let activeThread = appState.activeMeetingChatThreads.first { $0.id == appState.selectedChatThreadId }
+        let canSend = !chatDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !appState.isSendingChatMessage
+
+        return VStack(alignment: .leading, spacing: 10) {
+            // Top bar: Chat selector + New Chat + Active LLM model pill
+            HStack(spacing: 8) {
+                Menu {
+                    if appState.activeMeetingChatThreads.isEmpty {
+                        Text("Нет сохранённых чатов")
+                    } else {
+                        ForEach(appState.activeMeetingChatThreads) { thread in
+                            Button {
+                                appState.selectChatThread(id: thread.id)
+                            } label: {
+                                if thread.id == appState.selectedChatThreadId {
+                                    Label(thread.title, systemImage: "checkmark")
+                                } else {
+                                    Text(thread.title)
+                                }
+                            }
+                        }
+                    }
+
+                    if let activeThread {
+                        Divider()
+                        Button(role: .destructive) {
+                            appState.deleteChatThread(activeThread)
+                        } label: {
+                            Label("Удалить этот чат", systemImage: "trash")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "bubble.left.and.text.bubble.right")
+                            .font(.system(size: 11.5))
+                        Text(activeThread?.title ?? "New Chat")
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                            .frame(maxWidth: 180, alignment: .leading)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(MeMeetTheme.textMuted)
+                    }
+                    .foregroundStyle(MeMeetTheme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.white.opacity(0.05))
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(MeMeetTheme.border))
+                    )
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+
+                Button {
+                    appState.createNewChatThread(for: meeting.id)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("New Chat")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(MeMeetTheme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.white.opacity(0.06))
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(MeMeetTheme.border))
+                    )
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+
+                Spacer()
+
+                Button {
+                    appState.selectedSettingsTab = .ai
+                    openWindow(id: "settings")
+                    NSApp.activate(ignoringOtherApps: true)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: appState.llmConfig.meetingSummaryMode == .offlineLocal ? "desktopcomputer" : "cloud")
+                            .font(.system(size: 10.5))
+                        Text(activeChatModelLabel)
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(MeMeetTheme.textSecondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        Capsule()
+                            .fill(Color.white.opacity(0.05))
+                            .overlay(Capsule().stroke(MeMeetTheme.border))
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Настроить модель в Settings → AI и модели")
+            }
+
+            // Main bordered Chat card (context strip + scrollable feed + pinned unclipped composer)
+            VStack(spacing: 0) {
+                // Document scope pill row
+                HStack(spacing: 8) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "doc.text")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(meeting.title)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Color(hex: 0xC084FC))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color(hex: 0xA855F7).opacity(0.18))
+                    )
+
+                    Spacer()
+
+                    Text("\(appState.activeMeetingSegments.count) реплик в контексте")
+                        .font(.system(size: 11))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+
+                Rectangle()
+                    .fill(MeMeetTheme.border)
+                    .frame(height: 1)
+
+                // Conversation body or Empty starter state
+                if appState.activeChatMessages.isEmpty && !appState.isSendingChatMessage {
+                    ScrollView {
+                        VStack(spacing: 12) {
+                            Image(systemName: "bubble.left.and.bubble.right")
+                                .font(.system(size: 30, weight: .regular))
+                                .foregroundStyle(MeMeetTheme.textMuted)
+                                .padding(.top, 26)
+
+                            Text("Start a Conversation")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(MeMeetTheme.textPrimary)
+
+                            Text("Задайте любой вопрос по содержанию этого созвона…")
+                                .font(.system(size: 12))
+                                .foregroundStyle(MeMeetTheme.textSecondary)
+
+                            VStack(spacing: 6) {
+                                ForEach(Self.chatStarters, id: \.self) { prompt in
+                                    Button {
+                                        appState.sendMeetingChatMessage(prompt, for: meeting)
+                                    } label: {
+                                        HStack {
+                                            Text(prompt)
+                                                .font(.system(size: 12.5, weight: .medium))
+                                                .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.92))
+                                            Spacer()
+                                            Image(systemName: "arrow.right.circle")
+                                                .font(.system(size: 14))
+                                                .foregroundStyle(MeMeetTheme.textSecondary)
+                                        }
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 9)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .fill(Color.white.opacity(0.03))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                        .stroke(MeMeetTheme.border.opacity(0.75))
+                                                )
+                                        )
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .frame(maxWidth: 540)
+                            .padding(.top, 12)
+                            .padding(.horizontal, 18)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.bottom, 16)
+                    }
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 14) {
+                                ForEach(appState.activeChatMessages) { msg in
+                                    chatMessageRow(msg)
+                                        .id(msg.id)
+                                }
+
+                                if appState.isSendingChatMessage {
+                                    HStack(spacing: 8) {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                        Text("Думаю…")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(MeMeetTheme.textSecondary)
+                                    }
+                                    .padding(.vertical, 4)
+                                    .id("chat_thinking")
+                                }
+
+                                Color.clear
+                                    .frame(height: 2)
+                                    .id("chat_bottom")
+                            }
+                            .padding(16)
+                        }
+                        .onChange(of: appState.activeChatMessages.count) { _, _ in
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                proxy.scrollTo("chat_bottom", anchor: .bottom)
+                            }
+                        }
+                        .onChange(of: appState.isSendingChatMessage) { _, _ in
+                            proxy.scrollTo("chat_bottom", anchor: .bottom)
+                        }
+                    }
+                }
+
+                if let err = appState.chatError {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(MeMeetTheme.warningAmber)
+                        Text(err)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(MeMeetTheme.textPrimary)
+                            .lineLimit(3)
+                        Spacer()
+                        Button("Настройки AI") {
+                            appState.selectedSettingsTab = .ai
+                            openWindow(id: "settings")
+                            NSApp.activate(ignoringOtherApps: true)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(MeMeetTheme.warningBg)
+                }
+
+                Rectangle()
+                    .fill(MeMeetTheme.border)
+                    .frame(height: 1)
+
+                // Pinned, unclipped Composer Bar
+                HStack(alignment: .bottom, spacing: 10) {
+                    TextField("Спросить по этому созвону…", text: $chatDraft, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                        .foregroundStyle(MeMeetTheme.textPrimary)
+                        .lineLimit(1...5)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.white.opacity(0.04))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(MeMeetTheme.strongBorder, lineWidth: 1)
+                                )
+                        )
+                        .onSubmit {
+                            submitChatDraft(for: meeting)
+                        }
+
+                    Button {
+                        submitChatDraft(for: meeting)
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(canSend ? .white : MeMeetTheme.textMuted)
+                            .frame(width: 34, height: 34)
+                            .background(
+                                Circle().fill(canSend ? MeMeetTheme.accentBlue : Color.white.opacity(0.08))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSend)
+                    .help("Отправить (Enter)")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(hex: 0x1A1B1E))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(MeMeetTheme.border, lineWidth: 1)
+                    )
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+    }
+
+    private func submitChatDraft(for meeting: MeetingRecord) {
+        let text = chatDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !appState.isSendingChatMessage else { return }
+        chatDraft = ""
+        appState.sendMeetingChatMessage(text, for: meeting)
+    }
+
+    @ViewBuilder
+    private func chatMessageRow(_ message: MeetingChatMessage) -> some View {
+        if message.role == .user {
+            HStack {
+                Spacer(minLength: 48)
+                Text(message.text)
+                    .font(.system(size: 13))
+                    .lineSpacing(3)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 9)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(MeMeetTheme.accentBlue.opacity(0.88))
+                    )
+                    .textSelection(.enabled)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                MarkdownSummaryView(markdown: message.text)
+
+                HStack(spacing: 8) {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(message.text, forType: .string)
+                        appState.showHUDToast("Ответ скопирован")
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 10))
+                            Text("Копировать")
+                                .font(.system(size: 10.5))
+                        }
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                    }
+                    .buttonStyle(.plain)
+                    Spacer()
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Color.white.opacity(0.035))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .stroke(MeMeetTheme.border.opacity(0.7))
+                    )
+            )
         }
     }
 

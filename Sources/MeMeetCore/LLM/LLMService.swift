@@ -124,6 +124,65 @@ public final class LLMService: @unchecked Sendable {
         )
     }
 
+    /// Multi-turn chat about a meeting's transcript, summary, and notes using the user's configured LLM.
+    public func chatAboutMeeting(
+        title: String,
+        contextHint: String,
+        summaryMarkdown: String,
+        segments: [MeetingSegment],
+        history: [MeetingChatMessage],
+        config: LLMConfiguration,
+        apiKey: String
+    ) async throws -> String {
+        let mode: LLMProcessingMode = config.meetingSummaryMode != .off
+            ? config.meetingSummaryMode
+            : config.dictationMode
+        guard mode != .off else {
+            throw LLMError.disabled
+        }
+
+        let transcript = segments.map { seg in
+            "[\(Self.formatTimestamp(seg.startSec))] \(seg.speakerLabel): \(seg.displayText)"
+        }.joined(separator: "\n")
+
+        var system = """
+        Ты — умный AI-ассистент внутри приложения MeMeet. Ты отвечаешь на вопросы пользователя строго по содержанию конкретного созвона.
+        Правила:
+        1. Отвечай на языке вопроса пользователя (обычно русский), чётко, по делу, с аккуратным Markdown-форматированием.
+        2. Опирайся на факты и цитаты из транскрипта и заметок. Если какой-то информации в записи не было — честно скажи об этом, не выдумывай.
+        3. Когда ссылаешься на конкретный момент, можно коротко указывать спикера или таймкод.
+
+        === ДАННЫЕ СОЗВОНА ===
+        Название: \(title)
+        """
+        if !contextHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            system += "\nКонтекст / заметки: \(contextHint)"
+        }
+        if !summaryMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            system += "\n\nКонспект:\n\(summaryMarkdown)"
+        }
+        if !transcript.isEmpty {
+            system += "\n\nТранскрипт:\n\(transcript)"
+        } else {
+            system += "\n\nТранскрипт пока пуст."
+        }
+
+        let turns = history.suffix(20).map { (role: $0.role.rawValue, content: $0.text) }
+        guard !turns.isEmpty else {
+            throw LLMError.emptyResponse
+        }
+
+        return try await completeTurns(
+            mode: mode,
+            config: config,
+            apiKey: apiKey,
+            systemPrompt: system,
+            turns: turns,
+            temperature: 0.3,
+            maxTokens: 2048
+        )
+    }
+
     /// Quick connectivity check for Settings ("Проверить подключение").
     public func testConnection(mode: LLMProcessingMode, config: LLMConfiguration, apiKey: String) async throws -> String {
         let reply = try await complete(
@@ -151,6 +210,28 @@ public final class LLMService: @unchecked Sendable {
         maxTokens: Int,
         allowReasoningFallback: Bool = false
     ) async throws -> String {
+        try await completeTurns(
+            mode: mode,
+            config: config,
+            apiKey: apiKey,
+            systemPrompt: systemPrompt,
+            turns: [(role: "user", content: userPrompt)],
+            temperature: temperature,
+            maxTokens: maxTokens,
+            allowReasoningFallback: allowReasoningFallback
+        )
+    }
+
+    private func completeTurns(
+        mode: LLMProcessingMode,
+        config: LLMConfiguration,
+        apiKey: String,
+        systemPrompt: String,
+        turns: [(role: String, content: String)],
+        temperature: Double,
+        maxTokens: Int,
+        allowReasoningFallback: Bool = false
+    ) async throws -> String {
         switch mode {
         case .off:
             throw LLMError.disabled
@@ -160,7 +241,7 @@ public final class LLMService: @unchecked Sendable {
                 model: config.localModel,
                 apiKey: nil,
                 systemPrompt: systemPrompt,
-                userPrompt: userPrompt,
+                turns: turns,
                 temperature: temperature,
                 maxTokens: maxTokens,
                 allowReasoningFallback: allowReasoningFallback
@@ -177,7 +258,7 @@ public final class LLMService: @unchecked Sendable {
                     model: config.cloudModel,
                     apiKey: key,
                     systemPrompt: systemPrompt,
-                    userPrompt: userPrompt,
+                    turns: turns,
                     temperature: temperature,
                     maxTokens: maxTokens,
                     allowReasoningFallback: allowReasoningFallback
@@ -188,7 +269,7 @@ public final class LLMService: @unchecked Sendable {
                     model: config.cloudModel,
                     apiKey: key,
                     systemPrompt: systemPrompt,
-                    userPrompt: userPrompt,
+                    turns: turns,
                     temperature: temperature,
                     maxTokens: maxTokens
                 )
@@ -198,7 +279,7 @@ public final class LLMService: @unchecked Sendable {
                     model: config.cloudModel,
                     apiKey: key,
                     systemPrompt: systemPrompt,
-                    userPrompt: userPrompt,
+                    turns: turns,
                     temperature: temperature,
                     maxTokens: maxTokens
                 )
@@ -211,7 +292,7 @@ public final class LLMService: @unchecked Sendable {
         model: String,
         apiKey: String?,
         systemPrompt: String,
-        userPrompt: String,
+        turns: [(role: String, content: String)],
         temperature: Double,
         maxTokens: Int,
         allowReasoningFallback: Bool = false
@@ -234,14 +315,16 @@ public final class LLMService: @unchecked Sendable {
             req.setValue("MeMeet", forHTTPHeaderField: "X-Title")
         }
 
+        var messages: [[String: String]] = [["role": "system", "content": systemPrompt]]
+        for t in turns {
+            messages.append(["role": t.role, "content": t.content])
+        }
+
         let payload: [String: Any] = [
             "model": cleanModel,
             "temperature": temperature,
             "max_tokens": maxTokens,
-            "messages": [
-                ["role": "system", "content": systemPrompt],
-                ["role": "user", "content": userPrompt]
-            ]
+            "messages": messages
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
@@ -315,7 +398,7 @@ public final class LLMService: @unchecked Sendable {
         model: String,
         apiKey: String,
         systemPrompt: String,
-        userPrompt: String,
+        turns: [(role: String, content: String)],
         temperature: Double,
         maxTokens: Int
     ) async throws -> String {
@@ -331,14 +414,13 @@ public final class LLMService: @unchecked Sendable {
         req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
 
+        let messages = turns.map { ["role": $0.role == "assistant" ? "assistant" : "user", "content": $0.content] }
         let payload: [String: Any] = [
-            "model": model,
+            "model": model.trimmingCharacters(in: .whitespacesAndNewlines),
             "max_tokens": maxTokens,
             "temperature": temperature,
             "system": systemPrompt,
-            "messages": [
-                ["role": "user", "content": userPrompt]
-            ]
+            "messages": messages
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
@@ -360,12 +442,13 @@ public final class LLMService: @unchecked Sendable {
         model: String,
         apiKey: String,
         systemPrompt: String,
-        userPrompt: String,
+        turns: [(role: String, content: String)],
         temperature: Double,
         maxTokens: Int
     ) async throws -> String {
         let trimmedBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
-        let endpoint = "\(trimmedBase)/models/\(model):generateContent"
+        let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endpoint = "\(trimmedBase)/models/\(cleanModel):generateContent"
         guard let url = URL(string: endpoint) else {
             throw LLMError.invalidURL(endpoint)
         }
@@ -375,9 +458,16 @@ public final class LLMService: @unchecked Sendable {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
 
+        let contents: [[String: Any]] = turns.map { t in
+            [
+                "role": t.role == "assistant" ? "model" : "user",
+                "parts": [["text": t.content]]
+            ]
+        }
+
         let payload: [String: Any] = [
             "system_instruction": ["parts": [["text": systemPrompt]]],
-            "contents": [["role": "user", "parts": [["text": userPrompt]]]],
+            "contents": contents,
             "generationConfig": [
                 "temperature": temperature,
                 "maxOutputTokens": maxTokens
@@ -391,7 +481,10 @@ public final class LLMService: @unchecked Sendable {
         struct GeminiResponse: Decodable {
             struct Candidate: Decodable {
                 struct Content: Decodable {
-                    struct Part: Decodable { let text: String? }
+                    struct Part: Decodable {
+                        let text: String?
+                        let thought: Bool?
+                    }
                     let parts: [Part]?
                 }
                 let content: Content?
@@ -399,7 +492,9 @@ public final class LLMService: @unchecked Sendable {
             let candidates: [Candidate]?
         }
         let decoded = try JSONDecoder().decode(GeminiResponse.self, from: data)
-        let text = decoded.candidates?.first?.content?.parts?.compactMap(\.text).joined() ?? ""
+        let parts = decoded.candidates?.first?.content?.parts ?? []
+        let nonThought = parts.filter { $0.thought != true }.compactMap(\.text).joined()
+        let text = nonThought.isEmpty ? parts.compactMap(\.text).joined() : nonThought
         guard !text.isEmpty else { throw LLMError.emptyResponse }
         return text
     }

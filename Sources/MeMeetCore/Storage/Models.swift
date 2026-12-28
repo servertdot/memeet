@@ -572,3 +572,57 @@ public struct LLMConfiguration: Codable, Equatable, Sendable {
         self.cloudModel = cloudModel
     }
 }
+
+// MARK: - Meeting Chat Models
+
+public enum MeetingChatRole: String, Codable, Sendable {
+    case user = "user"
+    case assistant = "assistant"
+}
+
+public struct MeetingChatThread: Identifiable, Equatable, Sendable {
+    public var id: Int64
+    public var meetingId: Int64
+    public var title: String
+    public var createdAt: Date
+    public var updatedAt: Date
+
+    public init(
+        id: Int64 = 0,
+        meetingId: Int64,
+        title: String = "New Chat",
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.meetingId = meetingId
+        self.title = title
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct MeetingChatMessage: Identifiable, Equatable, Sendable {
+    public var id: Int64
+    public var meetingId: Int64
+    public var threadId: Int64
+    public var role: MeetingChatRole
+    public var text: String
+    public var createdAt: Date
+
+    public init(
+        id: Int64 = 0,
+        meetingId: Int64,
+        threadId: Int64,
+        role: MeetingChatRole,
+        text: String,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.meetingId = meetingId
+        self.threadId = threadId
+        self.role = role
+        self.text = text
+        self.createdAt = createdAt
+    }
+}

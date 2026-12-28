@@ -18,13 +18,14 @@ enum SnapshotRenderer {
         let state = AppState(previewMode: true)
 
         // 1. Main 3-column window (Dictations)
-        let mainView = MainWindowView(appState: state)
+        state.selectedSection = .dictations
+        let dictationsView = MainWindowView(appState: state)
             .preferredColorScheme(.dark)
             .frame(width: 1120, height: 700)
         renderToPNG(
-            view: mainView,
+            view: dictationsView,
             size: NSSize(width: 1120, height: 700),
-            to: outDir.appendingPathComponent("memeet-main.png")
+            to: outDir.appendingPathComponent("memeet-dictations.png")
         )
 
         // 2. Meetings workspace (Formatted Summary + Transcript timeline views)
@@ -51,6 +52,20 @@ enum SnapshotRenderer {
             view: summaryView,
             size: NSSize(width: 1120, height: 700),
             to: outDir.appendingPathComponent("memeet-summary.png")
+        )
+
+        // 2b. Meeting Chat tab (Start a Conversation + pinned unclipped composer)
+        state.llmConfig.meetingSummaryMode = .cloudHybrid
+        state.llmConfig.cloudBaseURL = "https://openrouter.ai/api/v1"
+        state.llmConfig.cloudModel = "deepseek/deepseek-v4.1-flash"
+        let chatView = MeetingDetailView(appState: state, forcedInitialTab: .chat)
+            .preferredColorScheme(.dark)
+            .frame(width: 680, height: 660)
+            .background(MeMeetTheme.detailBg)
+        renderToPNG(
+            view: chatView,
+            size: NSSize(width: 680, height: 660),
+            to: outDir.appendingPathComponent("memeet-chat.png")
         )
 
         state.meetings[0].summaryMarkdown = ""
@@ -88,7 +103,7 @@ enum SnapshotRenderer {
         state.selectedSettingsTab = .general
         state.selectedSection = .dictations
 
-        // 2. Floating HUD pill in active recording state (with live caption + green waveform)
+        // 4. Floating HUD pill in active recording state (with live caption + green waveform)
         state.dictationPhase = .recording
         state.waveformBars = [0.35, 0.72, 0.94, 0.58, 0.66, 0.85, 0.98, 0.74, 0.38]
         state.liveCommittedText = "Смотри, я сейчас тестирую TinyASR и"
@@ -96,35 +111,37 @@ enum SnapshotRenderer {
         let hudView = ZStack {
             Color(hex: 0x0E0F18)
             FloatingHUDView(appState: state)
+                .padding(.bottom, 12)
         }
         .preferredColorScheme(.dark)
-        .frame(width: 500, height: 156)
+        .frame(width: 440, height: 126)
         renderToPNG(
             view: hudView,
-            size: NSSize(width: 500, height: 156),
+            size: NSSize(width: 440, height: 126),
             to: outDir.appendingPathComponent("memeet-hud.png")
         )
 
-        // 4. Learned replacement HUD pill preview (gray old -> green new)
+        // 5. Learned replacement HUD pill preview (gray old -> green new)
         state.dictationPhase = .idle
         state.hudToast = .learned(
             pairs: [AppState.LearnedPairDisplay(wrong: "хатки", right: "хоткеи")],
             terms: ["хоткеи"]
         )
-        let learnedHudView = ZStack {
+        let learnedHudView = ZStack(alignment: .bottom) {
             Color(hex: 0x0E0F18)
             FloatingHUDView(appState: state)
+                .padding(.bottom, 22)
         }
         .preferredColorScheme(.dark)
-        .frame(width: 400, height: 110)
+        .frame(width: 360, height: 84)
         renderToPNG(
             view: learnedHudView,
-            size: NSSize(width: 400, height: 110),
+            size: NSSize(width: 360, height: 84),
             to: outDir.appendingPathComponent("memeet-learned-hud.png")
         )
         state.hudToast = nil
 
-        // 5. Floating Meeting Overlay (expanded upward live transcript + control pill)
+        // 6. Floating Meeting Overlay (expanded upward live transcript + control pill)
         state.isMeetingRecording = true
         state.activeRecordingMeetingId = 1
         state.meetingElapsedSeconds = 252
@@ -138,10 +155,10 @@ enum SnapshotRenderer {
             MeetingOverlayRootView(appState: state)
         }
         .preferredColorScheme(.dark)
-        .frame(width: 410, height: 430)
+        .frame(width: 420, height: 440)
         renderToPNG(
             view: overlayView,
-            size: NSSize(width: 410, height: 430),
+            size: NSSize(width: 420, height: 440),
             to: outDir.appendingPathComponent("memeet-meeting-overlay.png")
         )
         state.isMeetingRecording = false
