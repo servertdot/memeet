@@ -62,33 +62,13 @@ struct MeetingListView: View {
                 Text("All Meetings")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(MeMeetTheme.textPrimary)
+                Spacer()
                 Text("\(appState.filteredMeetings.count)")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(MeMeetTheme.textSecondary)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
                     .background(Capsule().fill(Color.white.opacity(0.08)))
-                Spacer()
-                Button {
-                    appState.toggleMeetingRecording()
-                } label: {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(appState.isMeetingRecording ? Color.white : MeMeetTheme.recordGreen)
-                            .frame(width: 6, height: 6)
-                        Text(appState.isMeetingRecording ? "Stop" : "Start")
-                            .font(.system(size: 11.5, weight: .semibold))
-                    }
-                    .foregroundStyle(appState.isMeetingRecording ? .white : MeMeetTheme.textPrimary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(
-                        Capsule()
-                            .fill(appState.isMeetingRecording ? MeMeetTheme.recordRed : Color.white.opacity(0.08))
-                            .overlay(Capsule().stroke(MeMeetTheme.border, lineWidth: 1))
-                    )
-                }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
@@ -377,72 +357,87 @@ struct MeetingDetailView: View {
     }
 
     private var liveDualChannelBar: some View {
-        HStack(spacing: 16) {
-            HStack(spacing: 7) {
+        HStack(spacing: 12) {
+            HStack(spacing: 6) {
                 Circle()
                     .fill(MeMeetTheme.recordRed)
-                    .frame(width: 8, height: 8)
+                    .frame(width: 7, height: 7)
                 Text("REC \(LLMService.formatTimestamp(Double(appState.meetingElapsedSeconds)))")
-                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(.white)
+                    .lineLimit(1)
             }
+            .fixedSize()
 
-            Divider().frame(height: 18).overlay(MeMeetTheme.border)
-
-            channelMeter(label: "Я (микрофон)", level: appState.liveMeetingMeLevel, color: MeMeetTheme.recordGreen)
+            Rectangle()
+                .fill(MeMeetTheme.border)
+                .frame(width: 1, height: 16)
 
             channelMeter(
-                label: appState.systemAudioActive ? "Собеседник (система)" : "Собеседник (нет доступа)",
+                icon: "mic.fill",
+                tooltip: "Я (микрофон)",
+                level: appState.liveMeetingMeLevel,
+                color: MeMeetTheme.recordGreen
+            )
+
+            channelMeter(
+                icon: appState.systemAudioActive ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                tooltip: appState.systemAudioActive ? "Собеседники (системный звук)" : "Нет доступа к системному звуку",
                 level: appState.liveMeetingRemoteLevel,
                 color: appState.systemAudioActive ? MeMeetTheme.accentBlue : MeMeetTheme.warningAmber
             )
 
-            Spacer()
+            Spacer(minLength: 8)
 
             Button {
                 appState.stopMeeting()
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "stop.fill")
-                        .font(.system(size: 10))
-                    Text("Остановить")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 9.5))
+                    Text("Stop")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
                 .background(Capsule().fill(MeMeetTheme.recordRed))
             }
             .buttonStyle(.plain)
+            .fixedSize()
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .frame(height: 42)
         .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(MeMeetTheme.cardBg)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .stroke(MeMeetTheme.recordRed.opacity(0.4), lineWidth: 1)
                 )
         )
     }
 
-    private func channelMeter(label: String, level: Float, color: Color) -> some View {
-        HStack(spacing: 8) {
-            Text(label)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(MeMeetTheme.textSecondary)
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.08))
-                    Capsule()
-                        .fill(color)
-                        .frame(width: max(4, geo.size.width * CGFloat(min(1, max(0, level)))))
-                        .animation(.easeOut(duration: 0.1), value: level)
-                }
+    private func channelMeter(icon: String, tooltip: String, level: Float, color: Color) -> some View {
+        let trackWidth: CGFloat = 52
+        let fillWidth = max(5, trackWidth * CGFloat(min(1, max(0, level))))
+        return HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 11))
+                .foregroundStyle(color)
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.08))
+                    .frame(width: trackWidth, height: 5)
+                Capsule()
+                    .fill(color)
+                    .frame(width: fillWidth, height: 5)
+                    .animation(.easeOut(duration: 0.1), value: level)
             }
-            .frame(width: 58, height: 6)
         }
+        .fixedSize()
+        .help(tooltip)
     }
 
     private func systemAudioWarningCard(_ message: String) -> some View {

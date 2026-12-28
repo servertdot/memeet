@@ -36,13 +36,8 @@ struct MainWindowView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 12)
-                .frame(width: 340, height: 30)
-                .background(
-                    Capsule()
-                        .fill(Color.white.opacity(0.055))
-                        .overlay(Capsule().stroke(MeMeetTheme.strongBorder, lineWidth: 1))
-                )
+                .padding(.horizontal, 10)
+                .frame(width: 320, height: 28)
             }
         }
         .toolbarBackground(.hidden, for: .windowToolbar)
