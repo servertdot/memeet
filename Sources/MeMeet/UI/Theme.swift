@@ -60,7 +60,6 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     case people = "People"
     case dictionary = "Dictionary"
     case corrections = "Corrections"
-    case settings = "Settings"
 
     var id: String { rawValue }
 
@@ -71,7 +70,6 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         case .people: return "People"
         case .dictionary: return "Dictionary"
         case .corrections: return "Corrections"
-        case .settings: return "Settings"
         }
     }
 
@@ -82,7 +80,33 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         case .people: return "person.crop.circle"
         case .dictionary: return "character.book.closed"
         case .corrections: return "wand.and.stars"
-        case .settings: return "gearshape"
+        }
+    }
+}
+
+enum SettingsTab: String, CaseIterable, Identifiable {
+    case general = "general"
+    case hotkeys = "hotkeys"
+    case ai = "ai"
+    case permissions = "permissions"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .general: return "Общие"
+        case .hotkeys: return "Горячие клавиши"
+        case .ai: return "AI и модели"
+        case .permissions: return "Права macOS"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .general: return "macwindow"
+        case .hotkeys: return "keyboard"
+        case .ai: return "brain"
+        case .permissions: return "lock.shield"
         }
     }
 }

@@ -39,14 +39,14 @@ enum SnapshotRenderer {
             to: outDir.appendingPathComponent("memeet-transcript.png")
         )
 
-        // 3. Settings view (dual hotkey binders + Offline/Hybrid AI)
-        state.selectedSection = .settings
-        let settingsView = MainWindowView(appState: state)
+        // 3. Standalone floating Settings window
+        state.selectedSettingsTab = .general
+        let settingsView = SettingsView(appState: state)
             .preferredColorScheme(.dark)
-            .frame(width: 1120, height: 700)
+            .frame(width: 820, height: 580)
         renderToPNG(
             view: settingsView,
-            size: NSSize(width: 1120, height: 700),
+            size: NSSize(width: 820, height: 580),
             to: outDir.appendingPathComponent("memeet-settings.png")
         )
         state.selectedSection = .dictations

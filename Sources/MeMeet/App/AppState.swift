@@ -272,6 +272,7 @@ final class AppState: ObservableObject {
 
     // Navigation & selection
     @Published var selectedSection: SidebarSection = .meetings
+    @Published var selectedSettingsTab: SettingsTab = .general
     @Published var selectedDictationId: Int64?
     @Published var searchQuery: String = ""
     @Published var isSidebarVisible: Bool = true

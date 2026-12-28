@@ -30,6 +30,14 @@ struct MeMeetApp: App {
             MeMeetCommands(appState: appState)
         }
 
+        Window("Settings", id: "settings") {
+            SettingsView(appState: appState)
+                .preferredColorScheme(.dark)
+                .frame(minWidth: 740, minHeight: 500)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 820, height: 580)
+
         MenuBarExtra {
             MenuBarContentView(appState: appState)
         } label: {
@@ -86,6 +94,12 @@ struct MenuBarContentView: View {
             NSApp.activate(ignoringOtherApps: true)
         }
 
+        Button("Настройки…") {
+            openWindow(id: "settings")
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        .keyboardShortcut(",", modifiers: .command)
+
         Divider()
 
         Text("Словарь: \(appState.dictionaryTerms.count) · Авто-замен: \(appState.correctionPairs.count)")
@@ -108,8 +122,7 @@ struct MeMeetCommands: Commands {
     var body: some Commands {
         CommandGroup(replacing: .appSettings) {
             Button("Settings…") {
-                appState.selectedSection = .settings
-                openWindow(id: "main")
+                openWindow(id: "settings")
                 NSApp.activate(ignoringOtherApps: true)
             }
             .keyboardShortcut(",", modifiers: .command)

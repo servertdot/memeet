@@ -384,70 +384,63 @@ struct PeopleView: View {
     }
 }
 
-// MARK: - Settings View (Structured 2-Column Tabbed Menu)
+// MARK: - Standalone Floating Settings Window View
 
-struct SettingsView: View {
-    enum SettingsTab: String, CaseIterable, Identifiable {
-        case general = "general"
-        case hotkeys = "hotkeys"
-        case ai = "ai"
-        case permissions = "permissions"
-
-        var id: String { rawValue }
-
-        var title: String {
-            switch self {
-            case .general: return "Общие"
-            case .hotkeys: return "Горячие клавиши"
-            case .ai: return "AI и модели"
-            case .permissions: return "Права macOS"
-            }
+private struct SettingsWindowConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { [weak view] in
+            configure(window: view?.window)
         }
+        return view
+    }
 
-        var icon: String {
-            switch self {
-            case .general: return "slider.horizontal.3"
-            case .hotkeys: return "command"
-            case .ai: return "sparkles"
-            case .permissions: return "lock.shield"
-            }
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async { [weak nsView] in
+            configure(window: nsView?.window)
         }
     }
 
+    private func configure(window: NSWindow?) {
+        guard let window else { return }
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.styleMask.insert(.fullSizeContentView)
+        window.isMovableByWindowBackground = true
+        window.backgroundColor = NSColor(red: 0.086, green: 0.090, blue: 0.098, alpha: 1.0)
+        window.standardWindowButton(.closeButton)?.isHidden = false
+        window.standardWindowButton(.miniaturizeButton)?.isHidden = false
+        window.standardWindowButton(.zoomButton)?.isHidden = false
+    }
+}
+
+struct SettingsView: View {
     @ObservedObject var appState: AppState
-    @State private var selectedTab: SettingsTab = .general
 
     var body: some View {
         HStack(spacing: 0) {
-            // Left Settings category menu
+            // Left Settings Sidebar (extends cleanly under native macOS traffic lights)
             VStack(alignment: .leading, spacing: 4) {
-                Text("Settings")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(MeMeetTheme.textPrimary)
-                    .padding(.horizontal, 10)
-                    .padding(.top, 18)
-                    .padding(.bottom, 10)
-
                 ForEach(SettingsTab.allCases) { tab in
-                    let active = selectedTab == tab
+                    let active = appState.selectedSettingsTab == tab
                     Button {
-                        selectedTab = tab
+                        appState.selectedSettingsTab = tab
                     } label: {
-                        HStack(spacing: 9) {
+                        HStack(spacing: 10) {
                             Image(systemName: tab.icon)
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(active ? .white : MeMeetTheme.textSecondary)
-                                .frame(width: 16)
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(active ? .white : MeMeetTheme.accentBlue)
+                                .frame(width: 18)
                             Text(tab.title)
-                                .font(.system(size: 12.5, weight: active ? .semibold : .regular))
-                                .foregroundStyle(active ? .white : MeMeetTheme.textPrimary.opacity(0.85))
+                                .font(.system(size: 13, weight: active ? .semibold : .regular))
+                                .foregroundStyle(active ? .white : MeMeetTheme.textPrimary.opacity(0.9))
                             Spacer()
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7.5)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 8.5)
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(active ? MeMeetTheme.selectedRowBg : Color.clear)
+                                .fill(active ? Color(hex: 0x2F7DF6) : Color.clear)
                         )
                         .contentShape(Rectangle())
                     }
@@ -457,43 +450,62 @@ struct SettingsView: View {
                 Spacer()
             }
             .padding(.horizontal, 10)
-            .frame(width: 196)
-            .background(MeMeetTheme.listBg)
+            .padding(.top, 46)
+            .padding(.bottom, 12)
+            .frame(width: 212)
+            .background(Color(hex: 0x1C1D20).ignoresSafeArea())
 
             Rectangle()
                 .fill(MeMeetTheme.border)
                 .frame(width: 1)
+                .ignoresSafeArea()
 
-            // Right Settings content pane
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    Text(selectedTab.title)
-                        .font(.system(size: 19, weight: .bold))
-                        .foregroundStyle(MeMeetTheme.textPrimary)
-
-                    switch selectedTab {
-                    case .general:
-                        generalTab
-                    case .hotkeys:
-                        hotkeysTab
-                    case .ai:
-                        aiTab
-                    case .permissions:
-                        permissionsTab
-                    }
+            // Right Settings Detail Pane
+            VStack(spacing: 0) {
+                // Slim top header bar aligned with traffic lights
+                HStack {
+                    Text("Settings")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.85))
+                    Spacer()
                 }
-                .padding(24)
-                .frame(maxWidth: 680, alignment: .leading)
+                .padding(.horizontal, 18)
+                .frame(height: 40)
+
+                Rectangle()
+                    .fill(MeMeetTheme.border)
+                    .frame(height: 1)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        switch appState.selectedSettingsTab {
+                        case .general:
+                            generalTab
+                        case .hotkeys:
+                            hotkeysTab
+                        case .ai:
+                            aiTab
+                        case .permissions:
+                            permissionsTab
+                        }
+                    }
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 22)
+                    .frame(maxWidth: 600, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(hex: 0x161719).ignoresSafeArea())
         }
+        .background(SettingsWindowConfigurator())
     }
 
     // MARK: - General Tab
 
     @ViewBuilder
     private var generalTab: some View {
-        settingsSection("Диктовка и звук") {
+        settingsSection("Диктовка и звук", icon: "waveform") {
             settingsRow(
                 "Язык распознавания",
                 subtitle: "По умолчанию Авто (tinylid сам определяет RU / EN)"
@@ -514,13 +526,13 @@ struct SettingsView: View {
                 subtitle: "Приглушает звук на время речи и возвращает обратно (100% — без приглушения)"
             ) {
                 HStack(spacing: 10) {
-                    Slider(value: $appState.dictationDuckVolumePercent, in: 0...100, step: 1)
-                        .frame(width: 136)
+                    Slider(value: duckVolumeBinding, in: 0...100)
+                        .frame(width: 132)
                         .controlSize(.small)
                     Text(duckVolumeLabel)
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .foregroundStyle(appState.dictationDuckVolumePercent >= 100 ? MeMeetTheme.textMuted : MeMeetTheme.textPrimary)
-                        .frame(width: 40, alignment: .trailing)
+                        .frame(width: 38, alignment: .trailing)
                 }
                 .fixedSize()
             }
@@ -547,7 +559,7 @@ struct SettingsView: View {
             }
         }
 
-        settingsSection("Самообучение и вставка") {
+        settingsSection("Самообучение и вставка", icon: "sparkles") {
             settingsRow("Smart Context (чтение активного окна для tinyasr)") {
                 Toggle("", isOn: $appState.smartContextEnabled)
                     .labelsHidden()
@@ -579,7 +591,7 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var hotkeysTab: some View {
-        settingsSection("Режимы диктовки") {
+        settingsSection("Режимы диктовки", icon: "keyboard") {
             settingsRow(
                 "Удержание (Push-to-Talk)",
                 subtitle: "Зажмите клавишу и говорите — отпустите, чтобы вставить текст"
@@ -644,7 +656,7 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var aiTab: some View {
-        settingsSection("Постобработка (Offline & Hybrid)") {
+        settingsSection("Постобработка (Offline & Hybrid)", icon: "brain") {
             settingsRow(
                 "Полировка диктовки",
                 subtitle: "Опциональный LLM-проход для чистки слов-паразитов и новых Ru+En терминов"
@@ -789,7 +801,7 @@ struct SettingsView: View {
             }
         }
 
-        settingsSection("Локальные модели на устройстве") {
+        settingsSection("Локальные модели на устройстве", icon: "cpu") {
             settingsRow("Распознавание речи (tinyasr INT4)") {
                 statusPill(
                     granted: appState.isEngineReady,
@@ -814,7 +826,7 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var permissionsTab: some View {
-        settingsSection("Доступ macOS") {
+        settingsSection("Доступ macOS", icon: "lock.shield") {
             settingsRow(
                 "Микрофон",
                 subtitle: "Голосовая диктовка и канал «Я» на созвонах"
@@ -867,20 +879,31 @@ struct SettingsView: View {
         return "Готова"
     }
 
-    private func settingsSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(MeMeetTheme.textSecondary)
+    private func settingsSection<Content: View>(
+        _ title: String,
+        icon: String? = nil,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(MeMeetTheme.textSecondary)
+                }
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.9))
+            }
             VStack(spacing: 0) {
                 content()
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 4)
             .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(MeMeetTheme.cardBg)
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(MeMeetTheme.border))
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(hex: 0x1F2024))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(MeMeetTheme.border))
             )
         }
     }
@@ -906,6 +929,13 @@ struct SettingsView: View {
                 .frame(alignment: .trailing)
         }
         .padding(.vertical, 10)
+    }
+
+    private var duckVolumeBinding: Binding<Double> {
+        Binding(
+            get: { appState.dictationDuckVolumePercent },
+            set: { appState.dictationDuckVolumePercent = round($0) }
+        )
     }
 
     private var duckVolumeLabel: String {

@@ -206,6 +206,7 @@ struct MeetingDetailView: View {
     }
 
     @ObservedObject var appState: AppState
+    @Environment(\.openWindow) private var openWindow
     @State private var selectedTab: DetailTab = .transcript
     @State private var editableTitle: String = ""
     @State private var editableSummary: String = ""
@@ -657,7 +658,9 @@ struct MeetingDetailView: View {
 
                 // Active LLM mode pill
                 Button {
-                    appState.selectedSection = .settings
+                    appState.selectedSettingsTab = .ai
+                    openWindow(id: "settings")
+                    NSApp.activate(ignoringOtherApps: true)
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: appState.llmConfig.meetingSummaryMode == .offlineLocal ? "desktopcomputer" : "cloud")
@@ -697,7 +700,9 @@ struct MeetingDetailView: View {
                         .foregroundStyle(MeMeetTheme.textPrimary)
                     Spacer()
                     Button("Настройки AI") {
-                        appState.selectedSection = .settings
+                        appState.selectedSettingsTab = .ai
+                        openWindow(id: "settings")
+                        NSApp.activate(ignoringOtherApps: true)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

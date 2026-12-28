@@ -3,6 +3,7 @@ import MeMeetCore
 
 struct MainWindowView: View {
     @ObservedObject var appState: AppState
+    @Environment(\.openWindow) private var openWindow
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     var body: some View {
@@ -98,6 +99,27 @@ struct MainWindowView: View {
                 ForEach(SidebarSection.allCases) { section in
                     sidebarItem(section)
                 }
+
+                // Opens standalone floating Settings window
+                Button {
+                    openWindow(id: "settings")
+                    NSApp.activate(ignoringOtherApps: true)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 13))
+                            .foregroundStyle(MeMeetTheme.textSecondary)
+                            .frame(width: 18)
+                        Text("Settings")
+                            .font(.system(size: 13, weight: .regular))
+                            .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.85))
+                        Spacer()
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7.5)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
             .padding(.top, 4)
 
@@ -172,7 +194,6 @@ struct MainWindowView: View {
         case .people: return appState.speakerProfiles.count
         case .dictionary: return appState.dictionaryTerms.count
         case .corrections: return appState.correctionPairs.count
-        default: return nil
         }
     }
 
@@ -209,10 +230,6 @@ struct MainWindowView: View {
                 .background(MeMeetTheme.detailBg)
         case .corrections:
             CorrectionsView(appState: appState)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(MeMeetTheme.detailBg)
-        case .settings:
-            SettingsView(appState: appState)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(MeMeetTheme.detailBg)
         }
