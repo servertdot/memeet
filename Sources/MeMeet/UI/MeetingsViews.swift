@@ -977,50 +977,50 @@ struct MeetingDetailView: View {
                     .fill(MeMeetTheme.border)
                     .frame(height: 1)
 
-                // Conversation body or Empty starter state
+                // Conversation body or Vertically Centered Empty starter state
                 if appState.activeChatMessages.isEmpty && !appState.isSendingChatMessage {
-                    ScrollView {
-                        VStack(spacing: 12) {
-                            Image(systemName: "bubble.left.and.bubble.right")
-                                .font(.system(size: 30, weight: .regular))
-                                .foregroundStyle(MeMeetTheme.textMuted)
-                                .padding(.top, 26)
+                    VStack(spacing: 12) {
+                        Spacer(minLength: 12)
 
-                            Text("Start a Conversation")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(MeMeetTheme.textPrimary)
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(.system(size: 30, weight: .regular))
+                            .foregroundStyle(MeMeetTheme.textMuted)
 
-                            Text("Задайте любой вопрос по содержанию этого созвона…")
-                                .font(.system(size: 12))
-                                .foregroundStyle(MeMeetTheme.textSecondary)
+                        Text("Start a Conversation")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(MeMeetTheme.textPrimary)
 
-                            VStack(spacing: 6) {
-                                ForEach(Self.chatStarters, id: \.self) { prompt in
-                                    Button {
-                                        appState.sendMeetingChatMessage(prompt, for: meeting)
-                                    } label: {
-                                        HStack {
-                                            Text(prompt)
-                                                .font(.system(size: 12.5, weight: .medium))
-                                                .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.92))
-                                            Spacer()
-                                            Image(systemName: "arrow.right.circle")
-                                                .font(.system(size: 14))
-                                                .foregroundStyle(MeMeetTheme.textSecondary)
-                                        }
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 9)
-                                        .contentShape(Rectangle())
+                        Text("Задайте любой вопрос по содержанию этого созвона…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(MeMeetTheme.textSecondary)
+
+                        VStack(spacing: 6) {
+                            ForEach(Self.chatStarters, id: \.self) { prompt in
+                                Button {
+                                    appState.sendMeetingChatMessage(prompt, for: meeting)
+                                } label: {
+                                    HStack {
+                                        Text(prompt)
+                                            .font(.system(size: 12.5, weight: .medium))
+                                            .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.92))
+                                        Spacer()
+                                        Image(systemName: "arrow.right.circle")
+                                            .font(.system(size: 14))
+                                            .foregroundStyle(MeMeetTheme.textSecondary)
                                     }
-                                    .buttonStyle(.plain)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 9)
+                                    .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.plain)
                             }
-                            .frame(maxWidth: 540)
-                            .padding(.top, 12)
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.bottom, 16)
+                        .frame(maxWidth: 540)
+                        .padding(.top, 10)
+
+                        Spacer(minLength: 12)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollViewReader { proxy in
                         ScrollView {
