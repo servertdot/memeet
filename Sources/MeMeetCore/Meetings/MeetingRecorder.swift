@@ -155,7 +155,10 @@ public final class MeetingRecorder: @unchecked Sendable {
             self.remoteAudioBaseSample = 0
         }
 
-        let resolvedLang = (language == "auto" || !engine.languages.contains(language)) ? "ru" : language
+        let fallbackLang = L10n.language == .russian ? "ru" : "en"
+        let resolvedLang = (language == "auto" || !engine.languages.contains(language))
+            ? (engine.languages.contains(fallbackLang) ? fallbackLang : (engine.languages.first ?? "en"))
+            : language
 
         let meSess = try engine.makeSession(language: resolvedLang, beam: 4, lowCPU: false)
         let remSess = try engine.makeSession(language: resolvedLang, beam: 4, lowCPU: false)
@@ -168,7 +171,7 @@ public final class MeetingRecorder: @unchecked Sendable {
         meQueue.sync { self.meSession = meSess }
         remoteQueue.sync { self.remoteSession = remSess }
 
-        // Wire Microphone -> Channel A ("Я")
+        // Wire Microphone -> Channel A ("Me")
         micCapture.onWaveformBars = { [weak self] bars in
             guard let self, !self.paused else { return }
             let avg = bars.isEmpty ? 0 : bars.reduce(0, +) / Float(bars.count)
@@ -179,7 +182,7 @@ public final class MeetingRecorder: @unchecked Sendable {
             self.handleAudio(channel: .me, samples: samples)
         }
 
-        // Wire System Audio Process Tap -> Channel B ("Собеседник")
+        // Wire System Audio Process Tap -> Channel B ("Speaker")
         systemTap.onLevel = { [weak self] level in
             guard let self, !self.paused else { return }
             self.onAudioLevel?(.remote, level)

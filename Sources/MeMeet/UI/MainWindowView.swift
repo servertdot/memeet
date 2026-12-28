@@ -22,7 +22,7 @@ struct MainWindowView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 12))
                         .foregroundStyle(MeMeetTheme.textMuted)
-                    TextField("Search dictations, terms, apps…", text: $appState.searchQuery)
+                    TextField(appState.tr("Search meetings, dictations, terms…", ru: "Поиск созвонов, диктовок, терминов…"), text: $appState.searchQuery)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
                         .foregroundStyle(MeMeetTheme.textPrimary)
@@ -90,7 +90,7 @@ struct MainWindowView: View {
                     .frame(width: 36, height: 36)
                 }
                 .buttonStyle(.plain)
-                .help("Импортировать аудиофайл (.wav / .m4a / .mp3)")
+                .help(appState.tr("Import audio file (.wav / .m4a / .mp3)", ru: "Импортировать аудиофайл (.wav / .m4a / .mp3)"))
             }
             .padding(.top, 6)
 
@@ -110,7 +110,7 @@ struct MainWindowView: View {
                             .font(.system(size: 13))
                             .foregroundStyle(MeMeetTheme.textSecondary)
                             .frame(width: 18)
-                        Text("Settings")
+                        Text(appState.tr("Settings", ru: "Настройки"))
                             .font(.system(size: 13, weight: .regular))
                             .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.85))
                         Spacer()
@@ -136,14 +136,16 @@ struct MainWindowView: View {
     }
 
     private var recordButtonTitle: String {
-        if appState.isMeetingRecording { return "Stop Meeting" }
+        if appState.isMeetingRecording { return appState.tr("Stop Meeting", ru: "Стоп созвон") }
         switch appState.dictationPhase {
         case .idle:
-            return appState.selectedSection == .dictations ? "Record" : "Record Call"
+            return appState.selectedSection == .dictations
+                ? appState.tr("Record", ru: "Запись")
+                : appState.tr("Record Call", ru: "Записать созвон")
         case .recording:
-            return "Stop"
+            return appState.tr("Stop", ru: "Стоп")
         case .finalizing:
-            return "Finishing…"
+            return appState.tr("Finishing…", ru: "Завершение…")
         }
     }
 
@@ -158,7 +160,7 @@ struct MainWindowView: View {
                     .foregroundStyle(isSelected ? .white : MeMeetTheme.textSecondary)
                     .frame(width: 18)
 
-                Text(section.title)
+                Text(section.title(for: appState.appLanguage))
                     .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
                     .foregroundStyle(isSelected ? .white : MeMeetTheme.textPrimary.opacity(0.85))
 

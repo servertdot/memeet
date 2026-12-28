@@ -71,8 +71,8 @@ struct FloatingHUDView: View {
             Spacer(minLength: 0)
 
             // Compact toast pill in the exact same HUD spot:
-            // - Learned edit diff: ✨ старое слово (gray) → новое слово (green)
-            // - Clipboard fallback: 📋 Текст скопирован в буфер
+            // - Learned edit diff: old word (gray) -> new word (green)
+            // - Clipboard fallback: Copied to clipboard
             if let toast = appState.hudToast, appState.dictationPhase == .idle {
                 toastPillView(toast)
                     .transition(.opacity.combined(with: .scale(scale: 0.94)))
@@ -219,7 +219,7 @@ struct FloatingHUDView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("Отменить диктовку")
+                .help(appState.tr("Cancel dictation", ru: "Отменить диктовку"))
                 .padding(.trailing, 7)
 
                 // Concentric 20×20 white circular ✓ commit button inside 28pt capsule (4pt edge margin)
@@ -243,7 +243,7 @@ struct FloatingHUDView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(appState.dictationPhase == .finalizing)
-                .help("Завершить и вставить текст")
+                .help(appState.tr("Finish and paste text", ru: "Завершить и вставить текст"))
                 .padding(.trailing, 4)
             }
         }

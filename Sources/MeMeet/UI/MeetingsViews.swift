@@ -32,7 +32,8 @@ struct MeetingListView: View {
     private var groupedMeetings: [(label: String, items: [MeetingRecord])] {
         let cal = Calendar.current
         let df = DateFormatter()
-        df.dateFormat = "MMM d, yyyy"
+        df.locale = appState.appLanguage.locale
+        df.dateFormat = appState.appLanguage == .russian ? "d MMM yyyy" : "MMM d, yyyy"
 
         var groups: [(String, [MeetingRecord])] = []
         var indexByKey: [String: Int] = [:]
@@ -40,11 +41,11 @@ struct MeetingListView: View {
         for item in appState.filteredMeetings {
             let label: String
             if cal.isDateInToday(item.startedAt) {
-                label = "TODAY"
+                label = appState.tr("TODAY", ru: "СЕГОДНЯ")
             } else if cal.isDateInYesterday(item.startedAt) {
-                label = "YESTERDAY"
+                label = appState.tr("YESTERDAY", ru: "ВЧЕРА")
             } else {
-                label = df.string(from: item.startedAt).uppercased()
+                label = df.string(from: item.startedAt).uppercased(with: appState.appLanguage.locale)
             }
             if let idx = indexByKey[label] {
                 groups[idx].1.append(item)
@@ -59,7 +60,7 @@ struct MeetingListView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text("All Meetings")
+                Text(appState.tr("All Meetings", ru: "Все созвоны"))
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(MeMeetTheme.textPrimary)
                 Spacer()
@@ -79,7 +80,10 @@ struct MeetingListView: View {
                     Image(systemName: "person.2")
                         .font(.system(size: 11))
                         .foregroundStyle(MeMeetTheme.textMuted)
-                    TextField("Участники / тема (для словаря)…", text: $appState.preMeetingContextHint)
+                    TextField(
+                        appState.tr("Participants / topic (for dictionary)…", ru: "Участники / тема (для словаря)…"),
+                        text: $appState.preMeetingContextHint
+                    )
                         .textFieldStyle(.plain)
                         .font(.system(size: 11.5))
                         .foregroundStyle(MeMeetTheme.textPrimary)
@@ -103,10 +107,13 @@ struct MeetingListView: View {
                     Image(systemName: "person.2.wave.2")
                         .font(.system(size: 28))
                         .foregroundStyle(MeMeetTheme.textMuted)
-                    Text("Созвонов пока нет")
+                    Text(appState.tr("No meetings yet", ru: "Созвонов пока нет"))
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(MeMeetTheme.textSecondary)
-                    Text("Нажмите Start или Record Meeting,\nчтобы записать «Я» + системный звук.")
+                    Text(appState.tr(
+                        "Click Record Call to capture\nyour mic + system audio.",
+                        ru: "Нажмите «Записать созвон»,\nчтобы записать «Я» + системный звук."
+                    ))
                         .font(.system(size: 12))
                         .foregroundStyle(MeMeetTheme.textMuted)
                         .multilineTextAlignment(.center)
@@ -167,10 +174,12 @@ struct MeetingListView: View {
                 HStack(spacing: 5) {
                     Text(formatMeetingTime(meeting.startedAt))
                     Text("·")
-                    Text(isLive ? LLMService.formatTimestamp(Double(appState.meetingElapsedSeconds)) : formatMeetingDuration(meeting.durationMs))
+                    Text(isLive
+                        ? LLMService.formatTimestamp(Double(appState.meetingElapsedSeconds))
+                        : formatMeetingDuration(meeting.durationMs, language: appState.appLanguage))
                     if meeting.segmentCount > 0 {
                         Text("·")
-                        Text("\(meeting.segmentCount) репл.")
+                        Text(appState.tr("\(meeting.segmentCount) turns", ru: "\(meeting.segmentCount) репл."))
                     }
                 }
                 .font(.system(size: 11))
@@ -204,6 +213,14 @@ struct MeetingDetailView: View {
         case summary = "Summary"
         case transcript = "Transcript"
         case chat = "Chat"
+
+        func title(for language: AppLanguage) -> String {
+            switch self {
+            case .summary: return L10n.tr("Summary", ru: "Конспект", language: language)
+            case .transcript: return L10n.tr("Transcript", ru: "Транскрипт", language: language)
+            case .chat: return L10n.tr("Chat", ru: "Чат", language: language)
+            }
+        }
     }
 
     @ObservedObject var appState: AppState
@@ -318,7 +335,7 @@ struct MeetingDetailView: View {
                     .font(.system(size: 16))
                     .foregroundStyle(MeMeetTheme.accentBlue)
 
-                TextField("Название созвона", text: $editableTitle)
+                TextField(appState.tr("Meeting title", ru: "Название созвона"), text: $editableTitle)
                     .textFieldStyle(.plain)
                     .font(.system(size: 19, weight: .bold))
                     .foregroundStyle(MeMeetTheme.textPrimary)
@@ -337,13 +354,13 @@ struct MeetingDetailView: View {
                     Button {
                         appState.copyMeetingToClipboard(meeting: meeting)
                     } label: {
-                        Label("Copy", systemImage: "doc.on.doc")
+                        Label(appState.tr("Copy", ru: "Копировать"), systemImage: "doc.on.doc")
                     }
 
                     Button {
                         appState.exportMeetingToFile(meeting: meeting)
                     } label: {
-                        Label("Export…", systemImage: "square.and.arrow.up")
+                        Label(appState.tr("Export…", ru: "Экспорт…"), systemImage: "square.and.arrow.up")
                     }
 
                     Divider()
@@ -351,7 +368,7 @@ struct MeetingDetailView: View {
                     Button(role: .destructive) {
                         appState.deleteMeeting(meeting)
                     } label: {
-                        Label("Delete Document", systemImage: "trash")
+                        Label(appState.tr("Delete Document", ru: "Удалить созвон"), systemImage: "trash")
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -363,19 +380,19 @@ struct MeetingDetailView: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help("Действия с документом")
+                .help(appState.tr("Document actions", ru: "Действия с документом"))
             }
 
             HStack(spacing: 14) {
-                Label(formatMeetingDateTime(meeting.startedAt), systemImage: "calendar")
+                Label(formatMeetingDateTime(meeting.startedAt, language: appState.appLanguage), systemImage: "calendar")
                 Label(
                     appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id
                         ? LLMService.formatTimestamp(Double(appState.meetingElapsedSeconds))
-                        : formatMeetingDuration(meeting.durationMs),
+                        : formatMeetingDuration(meeting.durationMs, language: appState.appLanguage),
                     systemImage: "clock"
                 )
                 Label(meeting.language.uppercased(), systemImage: "globe")
-                Label("\(appState.activeMeetingSegments.count) реплик", systemImage: "text.bubble")
+                Label(appState.tr("\(appState.activeMeetingSegments.count) turns", ru: "\(appState.activeMeetingSegments.count) реплик"), systemImage: "text.bubble")
                 if !meeting.contextHint.isEmpty {
                     Label(meeting.contextHint, systemImage: "tag")
                         .lineLimit(1)
@@ -392,7 +409,7 @@ struct MeetingDetailView: View {
                 Circle()
                     .fill(appState.isMeetingPaused ? MeMeetTheme.warningAmber : MeMeetTheme.recordRed)
                     .frame(width: 7, height: 7)
-                Text("\(appState.isMeetingPaused ? "PAUSED" : "REC") \(LLMService.formatTimestamp(Double(appState.meetingElapsedSeconds)))")
+                Text("\(appState.isMeetingPaused ? appState.tr("PAUSED", ru: "ПАУЗА") : "REC") \(LLMService.formatTimestamp(Double(appState.meetingElapsedSeconds)))")
                     .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(appState.isMeetingPaused ? MeMeetTheme.warningAmber : .white)
                     .lineLimit(1)
@@ -405,14 +422,16 @@ struct MeetingDetailView: View {
 
             channelMeter(
                 icon: "mic.fill",
-                tooltip: "Я (микрофон)",
+                tooltip: appState.tr("Me (microphone)", ru: "Я (микрофон)"),
                 level: appState.liveMeetingMeLevel,
                 color: MeMeetTheme.recordGreen
             )
 
             channelMeter(
                 icon: appState.systemAudioActive ? "speaker.wave.2.fill" : "speaker.slash.fill",
-                tooltip: appState.systemAudioActive ? "Собеседники (системный звук)" : "Нет доступа к системному звуку",
+                tooltip: appState.systemAudioActive
+                    ? appState.tr("Speakers (system audio)", ru: "Собеседники (системный звук)")
+                    : appState.tr("No system audio access", ru: "Нет доступа к системному звуку"),
                 level: appState.liveMeetingRemoteLevel,
                 color: appState.systemAudioActive ? MeMeetTheme.accentBlue : MeMeetTheme.warningAmber
             )
@@ -429,7 +448,7 @@ struct MeetingDetailView: View {
                     .background(Circle().fill(Color.white.opacity(0.08)))
             }
             .buttonStyle(.plain)
-            .help(appState.isMeetingPaused ? "Продолжить" : "Пауза")
+            .help(appState.isMeetingPaused ? appState.tr("Resume", ru: "Продолжить") : appState.tr("Pause", ru: "Пауза"))
 
             Button {
                 appState.stopMeeting()
@@ -437,7 +456,7 @@ struct MeetingDetailView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "stop.fill")
                         .font(.system(size: 9.5))
-                    Text("Stop")
+                    Text(appState.tr("Stop", ru: "Стоп"))
                         .font(.system(size: 11.5, weight: .semibold))
                         .lineLimit(1)
                 }
@@ -488,7 +507,10 @@ struct MeetingDetailView: View {
                 .foregroundStyle(MeMeetTheme.warningAmber)
                 .padding(.top, 2)
             VStack(alignment: .leading, spacing: 4) {
-                Text("Системный звук не захвачен (пишется только ваш микрофон)")
+                Text(appState.tr(
+                    "System audio not captured (recording your microphone only)",
+                    ru: "Системный звук не захвачен (пишется только ваш микрофон)"
+                ))
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(MeMeetTheme.warningAmber)
                 Text(message)
@@ -496,7 +518,7 @@ struct MeetingDetailView: View {
                     .foregroundStyle(MeMeetTheme.textSecondary)
             }
             Spacer()
-            Button("Открыть настройки") {
+            Button(appState.tr("Open Settings", ru: "Открыть настройки")) {
                 appState.openSystemSettings(pane: "Privacy_ListenEvent")
             }
             .buttonStyle(.bordered)
@@ -514,7 +536,7 @@ struct MeetingDetailView: View {
         HStack(spacing: 10) {
             Image(systemName: "sparkles")
                 .foregroundStyle(MeMeetTheme.waveformGreen)
-            Text("Выучено из правки: \(summary)")
+            Text(appState.tr("Learned from edit: \(summary)", ru: "Выучено из правки: \(summary)"))
                 .font(.system(size: 12))
                 .foregroundStyle(MeMeetTheme.textPrimary)
             Spacer()
@@ -566,7 +588,8 @@ struct MeetingDetailView: View {
 
     private var unnamedRemoteClusters: [ClusterSummary] {
         speakerClusters.filter {
-            $0.channel == .remote && $0.profileId == nil && $0.label.hasPrefix("Собеседник")
+            $0.channel == .remote && $0.profileId == nil &&
+            ($0.label.hasPrefix("Speaker") || $0.label.hasPrefix("Собеседник"))
         }
     }
 
@@ -576,7 +599,10 @@ struct MeetingDetailView: View {
                 Image(systemName: "person.wave.2.fill")
                     .font(.system(size: 12.5))
                     .foregroundStyle(MeMeetTheme.warningAmber)
-                Text("Найдены безымянные спикеры (\(unnamedRemoteClusters.count))")
+                Text(appState.tr(
+                    "Unnamed speakers detected (\(unnamedRemoteClusters.count))",
+                    ru: "Найдены безымянные спикеры (\(unnamedRemoteClusters.count))"
+                ))
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(MeMeetTheme.warningAmber)
                 Spacer()
@@ -587,7 +613,10 @@ struct MeetingDetailView: View {
                 }
                 .buttonStyle(.plain)
             }
-            Text("Кликните по имени спикера в транскрипте, чтобы подписать его, объединить кластеры или сохранить голос для будущих созвонов.")
+            Text(appState.tr(
+                "Click a speaker's name in the transcript to label them, merge clusters, or save their voice for future calls.",
+                ru: "Кликните по имени спикера в транскрипте, чтобы подписать его, объединить кластеры или сохранить голос для будущих созвонов."
+            ))
                 .font(.system(size: 11.5))
                 .foregroundStyle(MeMeetTheme.textSecondary)
 
@@ -643,7 +672,7 @@ struct MeetingDetailView: View {
                 Button {
                     selectedTab = tab
                 } label: {
-                    Text(tab.rawValue)
+                    Text(tab.title(for: appState.appLanguage))
                         .font(.system(size: 13.5, weight: active ? .semibold : .medium))
                         .foregroundStyle(active ? MeMeetTheme.textPrimary : MeMeetTheme.textSecondary)
                         .padding(.horizontal, 12)
@@ -674,7 +703,13 @@ struct MeetingDetailView: View {
                             Image(systemName: "sparkles")
                                 .font(.system(size: 12))
                         }
-                        Text(appState.isGeneratingSummary ? "Генерация…" : (meeting.summaryMarkdown.isEmpty ? "Сгенерировать конспект" : "Перегенерировать"))
+                        Text(
+                            appState.isGeneratingSummary
+                                ? appState.tr("Generating…", ru: "Генерация…")
+                                : (meeting.summaryMarkdown.isEmpty
+                                    ? appState.tr("Generate Summary", ru: "Сгенерировать конспект")
+                                    : appState.tr("Regenerate", ru: "Перегенерировать"))
+                        )
                             .font(.system(size: 12.5, weight: .semibold))
                     }
                     .foregroundStyle(.white)
@@ -707,13 +742,13 @@ struct MeetingDetailView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .help("Настроить Offline / Hybrid LLM в Settings")
+                .help(appState.tr("Configure Offline / Hybrid LLM in Settings", ru: "Настроить Offline / Hybrid LLM в Settings"))
 
                 Spacer()
 
                 if !editableSummary.isEmpty {
                     if isEditingSummary {
-                        Button("Готово") {
+                        Button(appState.tr("Done", ru: "Готово")) {
                             if editableSummary != meeting.summaryMarkdown {
                                 appState.updateMeetingMeta(id: meeting.id, summaryMarkdown: editableSummary)
                             }
@@ -728,7 +763,7 @@ struct MeetingDetailView: View {
                             HStack(spacing: 4) {
                                 Image(systemName: "pencil")
                                     .font(.system(size: 11))
-                                Text("Править")
+                                Text(appState.tr("Edit", ru: "Править"))
                                     .font(.system(size: 11.5, weight: .medium))
                             }
                             .foregroundStyle(MeMeetTheme.textSecondary)
@@ -741,7 +776,7 @@ struct MeetingDetailView: View {
                             )
                         }
                         .buttonStyle(.plain)
-                        .help("Редактировать Markdown вручную")
+                        .help(appState.tr("Edit Markdown manually", ru: "Редактировать Markdown вручную"))
                     }
                 }
             }
@@ -754,7 +789,7 @@ struct MeetingDetailView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(MeMeetTheme.textPrimary)
                     Spacer()
-                    Button("Настройки AI") {
+                    Button(appState.tr("AI Settings", ru: "Настройки AI")) {
                         appState.selectedSettingsTab = .ai
                         openWindow(id: "settings")
                         NSApp.activate(ignoringOtherApps: true)
@@ -775,10 +810,13 @@ struct MeetingDetailView: View {
                     Image(systemName: "doc.text.magnifyingglass")
                         .font(.system(size: 28))
                         .foregroundStyle(MeMeetTheme.textMuted)
-                    Text("Конспект ещё не создан")
+                    Text(appState.tr("No summary yet", ru: "Конспект ещё не создан"))
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(MeMeetTheme.textSecondary)
-                    Text("Нажмите «Сгенерировать конспект», чтобы получить выжимку, решения и Action Items через локальную Ollama/MLX или облачный API.")
+                    Text(appState.tr(
+                        "Click \"Generate Summary\" to extract key decisions and action items using local Ollama/MLX or a cloud API.",
+                        ru: "Нажмите «Сгенерировать конспект», чтобы получить выжимку, решения и Action Items через локальную Ollama/MLX или облачный API."
+                    ))
                         .font(.system(size: 12))
                         .foregroundStyle(MeMeetTheme.textMuted)
                         .multilineTextAlignment(.center)
@@ -812,7 +850,7 @@ struct MeetingDetailView: View {
 
     private var llmModeSummaryLabel: String {
         switch appState.llmConfig.meetingSummaryMode {
-        case .off: return "LLM выключена"
+        case .off: return appState.tr("LLM off", ru: "LLM выключена")
         case .offlineLocal: return "Offline · \(appState.llmConfig.localModel)"
         case .cloudHybrid: return "Hybrid · \(appState.llmConfig.cloudModel)"
         }
@@ -823,7 +861,7 @@ struct MeetingDetailView: View {
             ? appState.llmConfig.meetingSummaryMode
             : appState.llmConfig.dictationMode
         switch mode {
-        case .off: return "Модель не подключена"
+        case .off: return appState.tr("No model configured", ru: "Модель не подключена")
         case .offlineLocal: return "Offline · \(appState.llmConfig.localModel)"
         case .cloudHybrid: return "Hybrid · \(appState.llmConfig.cloudModel)"
         }
@@ -831,11 +869,20 @@ struct MeetingDetailView: View {
 
     // MARK: - Chat Tab
 
-    private static let chatStarters: [String] = [
-        "Какие главные темы обсуждались?",
-        "Какие есть задачи и action items?",
-        "Выдели ключевые решения и выводы"
-    ]
+    private var chatStarters: [String] {
+        if appState.appLanguage == .russian {
+            return [
+                "Какие главные темы обсуждались?",
+                "Какие есть задачи и action items?",
+                "Выдели ключевые решения и выводы"
+            ]
+        }
+        return [
+            "What were the main topics discussed?",
+            "What are the action items and next steps?",
+            "Summarize the key decisions and takeaways"
+        ]
+    }
 
     private func chatTab(_ meeting: MeetingRecord) -> some View {
         let activeThread = appState.activeMeetingChatThreads.first { $0.id == appState.selectedChatThreadId }
@@ -846,7 +893,7 @@ struct MeetingDetailView: View {
             HStack(spacing: 8) {
                 Menu {
                     if appState.activeMeetingChatThreads.isEmpty {
-                        Text("Нет сохранённых чатов")
+                        Text(appState.tr("No saved chats", ru: "Нет сохранённых чатов"))
                     } else {
                         ForEach(appState.activeMeetingChatThreads) { thread in
                             Button {
@@ -866,14 +913,14 @@ struct MeetingDetailView: View {
                         Button(role: .destructive) {
                             appState.deleteChatThread(activeThread)
                         } label: {
-                            Label("Удалить этот чат", systemImage: "trash")
+                            Label(appState.tr("Delete this chat", ru: "Удалить этот чат"), systemImage: "trash")
                         }
                     }
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "bubble.left.and.text.bubble.right")
                             .font(.system(size: 11.5))
-                        Text(activeThread?.title ?? "New Chat")
+                        Text(activeThread?.title ?? appState.tr("New Chat", ru: "Новый чат"))
                             .font(.system(size: 12, weight: .medium))
                             .lineLimit(1)
                             .frame(maxWidth: 180, alignment: .leading)
@@ -900,7 +947,7 @@ struct MeetingDetailView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "plus")
                             .font(.system(size: 11, weight: .semibold))
-                        Text("New Chat")
+                        Text(appState.tr("New Chat", ru: "Новый чат"))
                             .font(.system(size: 12, weight: .medium))
                     }
                     .foregroundStyle(MeMeetTheme.textPrimary)
@@ -939,7 +986,7 @@ struct MeetingDetailView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .help("Настроить модель в Settings → AI и модели")
+                .help(appState.tr("Configure model in Settings → AI & Models", ru: "Настроить модель в Settings → AI и модели"))
             }
 
             // Clean frameless Chat surface sitting directly on the main dark background
@@ -967,7 +1014,10 @@ struct MeetingDetailView: View {
 
                     Spacer()
 
-                    Text("\(appState.activeMeetingSegments.count) реплик в контексте")
+                    Text(appState.tr(
+                        "\(appState.activeMeetingSegments.count) turns in context",
+                        ru: "\(appState.activeMeetingSegments.count) реплик в контексте"
+                    ))
                         .font(.system(size: 11))
                         .foregroundStyle(MeMeetTheme.textMuted)
                 }
@@ -986,16 +1036,19 @@ struct MeetingDetailView: View {
                             .font(.system(size: 30, weight: .regular))
                             .foregroundStyle(MeMeetTheme.textMuted)
 
-                        Text("Start a Conversation")
+                        Text(appState.tr("Start a Conversation", ru: "Начните диалог"))
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(MeMeetTheme.textPrimary)
 
-                        Text("Задайте любой вопрос по содержанию этого созвона…")
+                        Text(appState.tr(
+                            "Ask anything about this meeting…",
+                            ru: "Задайте любой вопрос по содержанию этого созвона…"
+                        ))
                             .font(.system(size: 12))
                             .foregroundStyle(MeMeetTheme.textSecondary)
 
                         VStack(spacing: 6) {
-                            ForEach(Self.chatStarters, id: \.self) { prompt in
+                            ForEach(chatStarters, id: \.self) { prompt in
                                 Button {
                                     appState.sendMeetingChatMessage(prompt, for: meeting)
                                 } label: {
@@ -1034,7 +1087,7 @@ struct MeetingDetailView: View {
                                     HStack(spacing: 8) {
                                         ProgressView()
                                             .controlSize(.small)
-                                        Text("Думаю…")
+                                        Text(appState.tr("Thinking…", ru: "Думаю…"))
                                             .font(.system(size: 12))
                                             .foregroundStyle(MeMeetTheme.textSecondary)
                                     }
@@ -1069,7 +1122,7 @@ struct MeetingDetailView: View {
                             .foregroundStyle(MeMeetTheme.textPrimary)
                             .lineLimit(3)
                         Spacer()
-                        Button("Настройки AI") {
+                        Button(appState.tr("AI Settings", ru: "Настройки AI")) {
                             appState.selectedSettingsTab = .ai
                             openWindow(id: "settings")
                             NSApp.activate(ignoringOtherApps: true)
@@ -1088,7 +1141,7 @@ struct MeetingDetailView: View {
 
                 // Pinned, unclipped Composer Bar
                 HStack(alignment: .bottom, spacing: 10) {
-                    TextField("Спросить по этому созвону…", text: $chatDraft, axis: .vertical)
+                    TextField(appState.tr("Ask about this meeting…", ru: "Спросить по этому созвону…"), text: $chatDraft, axis: .vertical)
                         .textFieldStyle(.plain)
                         .font(.system(size: 13))
                         .foregroundStyle(MeMeetTheme.textPrimary)
@@ -1120,7 +1173,7 @@ struct MeetingDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(!canSend)
-                    .help("Отправить (Enter)")
+                    .help(appState.tr("Send (Enter)", ru: "Отправить (Enter)"))
                 }
                 .padding(.top, 10)
             }
@@ -1159,12 +1212,12 @@ struct MeetingDetailView: View {
                     Button {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(message.text, forType: .string)
-                        appState.showHUDToast("Ответ скопирован")
+                        appState.showHUDToast(appState.tr("Response copied", ru: "Ответ скопирован"))
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "doc.on.doc")
                                 .font(.system(size: 10))
-                            Text("Копировать")
+                            Text(appState.tr("Copy", ru: "Копировать"))
                                 .font(.system(size: 10.5))
                         }
                         .foregroundStyle(MeMeetTheme.textMuted)
@@ -1218,9 +1271,9 @@ struct MeetingDetailView: View {
                         speakerFilter = "ALL"
                     } label: {
                         if speakerFilter == "ALL" {
-                            Label("All Speakers", systemImage: "checkmark")
+                            Label(appState.tr("All Speakers", ru: "Все спикеры"), systemImage: "checkmark")
                         } else {
-                            Text("All Speakers")
+                            Text(appState.tr("All Speakers", ru: "Все спикеры"))
                         }
                     }
                     if !distinctSpeakers.isEmpty {
@@ -1241,7 +1294,7 @@ struct MeetingDetailView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "person.2")
                             .font(.system(size: 12))
-                        Text(speakerFilter == "ALL" ? "All Speakers" : speakerFilter)
+                        Text(speakerFilter == "ALL" ? appState.tr("All Speakers", ru: "Все спикеры") : speakerFilter)
                             .font(.system(size: 12.5, weight: .medium))
                         Image(systemName: "chevron.down")
                             .font(.system(size: 9.5, weight: .semibold))
@@ -1262,7 +1315,7 @@ struct MeetingDetailView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11.5))
                         .foregroundStyle(MeMeetTheme.textMuted)
-                    TextField("Search transcript", text: $transcriptSearch)
+                    TextField(appState.tr("Search transcript", ru: "Поиск по транскрипту"), text: $transcriptSearch)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
                         .foregroundStyle(MeMeetTheme.textPrimary)
@@ -1287,7 +1340,8 @@ struct MeetingDetailView: View {
                 Spacer()
 
                 Button {
-                    remoteRenameInput = appState.activeMeetingSegments.first(where: { $0.channel == .remote })?.speakerLabel ?? "Собеседник"
+                    remoteRenameInput = appState.activeMeetingSegments.first(where: { $0.channel == .remote })?.speakerLabel
+                        ?? MeetingChannel.remote.defaultSpeakerLabel
                     showRenamePopover.toggle()
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -1295,12 +1349,12 @@ struct MeetingDetailView: View {
                         .foregroundStyle(MeMeetTheme.textSecondary)
                 }
                 .buttonStyle(.plain)
-                .help("Переименовать собеседника")
+                .help(appState.tr("Rename remote speaker", ru: "Переименовать собеседника"))
                 .popover(isPresented: $showRenamePopover, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Переименовать собеседника")
+                        Text(appState.tr("Rename remote speaker", ru: "Переименовать собеседника"))
                             .font(.system(size: 12.5, weight: .semibold))
-                        TextField("Например: Саша", text: $remoteRenameInput)
+                        TextField(appState.tr("e.g. Alex", ru: "Например: Саша"), text: $remoteRenameInput)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 200)
                             .onSubmit {
@@ -1310,7 +1364,7 @@ struct MeetingDetailView: View {
                             }
                         HStack {
                             Spacer()
-                            Button("Сохранить") {
+                            Button(appState.tr("Save", ru: "Сохранить")) {
                                 appState.renameMeetingSpeaker(meetingId: meeting.id, channel: .remote, newName: remoteRenameInput)
                                 speakerFilter = "ALL"
                                 showRenamePopover = false
@@ -1328,7 +1382,11 @@ struct MeetingDetailView: View {
                     Image(systemName: "waveform")
                         .font(.system(size: 26))
                         .foregroundStyle(MeMeetTheme.textMuted)
-                    Text(appState.isMeetingRecording ? "Слушаю микрофон и системный звук…" : "Нет реплик по фильтру")
+                    Text(
+                        appState.isMeetingRecording
+                            ? appState.tr("Listening to microphone & system audio…", ru: "Слушаю микрофон и системный звук…")
+                            : appState.tr("No matching turns", ru: "Нет реплик по фильтру")
+                    )
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(MeMeetTheme.textSecondary)
                 }
@@ -1392,13 +1450,13 @@ struct MeetingDetailView: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .help("Нажмите, чтобы переименовать, объединить или запомнить голос")
+                .help(appState.tr("Click to rename, merge, or remember voice", ru: "Нажмите, чтобы переименовать, объединить или запомнить голос"))
                 .popover(isPresented: isSpeakerPopoverOpen, arrowEdge: .bottom) {
                     speakerManagementPopover(segment: segment, meeting: meeting)
                 }
 
                 if segment.editedText != nil {
-                    Text("· Edited")
+                    Text(appState.tr("· Edited", ru: "· Изменено"))
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(MeMeetTheme.accentBlue)
                 }
@@ -1425,7 +1483,7 @@ struct MeetingDetailView: View {
                                     .overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.accentBlue.opacity(0.6)))
                             )
                         HStack(spacing: 8) {
-                            Button("Cancel") {
+                            Button(appState.tr("Cancel", ru: "Отмена")) {
                                 editingSegmentId = nil
                             }
                             .buttonStyle(.plain)
@@ -1438,7 +1496,7 @@ struct MeetingDetailView: View {
                             } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: "sparkles").font(.system(size: 10))
-                                    Text("Save & Learn")
+                                    Text(appState.tr("Save & Learn", ru: "Сохранить и обучить"))
                                 }
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(.white)
@@ -1460,7 +1518,7 @@ struct MeetingDetailView: View {
                             segmentDraftText = segment.displayText
                             editingSegmentId = segment.id
                         }
-                        .help("Кликните, чтобы исправить и обучить словарь")
+                        .help(appState.tr("Click to edit and train dictionary", ru: "Кликните, чтобы исправить и обучить словарь"))
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -1473,10 +1531,10 @@ struct MeetingDetailView: View {
         let otherClusters = speakerClusters.filter { $0.id != segment.speakerClusterId }
 
         return VStack(alignment: .leading, spacing: 11) {
-            Text("Спикер: \(segment.speakerLabel)")
+            Text(appState.tr("Speaker: \(segment.speakerLabel)", ru: "Спикер: \(segment.speakerLabel)"))
                 .font(.system(size: 12.5, weight: .semibold))
 
-            TextField("Имя спикера (напр. Саша)", text: $speakerNameDraft)
+            TextField(appState.tr("Speaker name (e.g. Alex)", ru: "Имя спикера (напр. Саша)"), text: $speakerNameDraft)
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 220)
                 .onSubmit {
@@ -1491,12 +1549,15 @@ struct MeetingDetailView: View {
                 }
 
             if segment.channel == .remote {
-                Toggle("Запомнить голос (узнавать в будущем)", isOn: $rememberVoiceToggle)
+                Toggle(appState.tr("Remember voice (recognize in future calls)", ru: "Запомнить голос (узнавать в будущем)"), isOn: $rememberVoiceToggle)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 11.5))
                     .disabled(!clusterHasEmb)
                 if !clusterHasEmb {
-                    Text("Недостаточно длинных фраз (>0.6 с) для голосового профиля.")
+                    Text(appState.tr(
+                        "Not enough long utterances (>0.6s) to save a voice profile.",
+                        ru: "Недостаточно длинных фраз (>0.6 с) для голосового профиля."
+                    ))
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .frame(width: 220, alignment: .leading)
@@ -1506,7 +1567,7 @@ struct MeetingDetailView: View {
             if !otherClusters.isEmpty {
                 Divider()
 
-                Menu("Объединить «\(segment.speakerLabel)» с…") {
+                Menu(appState.tr("Merge \"\(segment.speakerLabel)\" with…", ru: "Объединить «\(segment.speakerLabel)» с…")) {
                     ForEach(otherClusters) { target in
                         Button(target.label) {
                             appState.mergeSpeakerClusters(
@@ -1521,7 +1582,7 @@ struct MeetingDetailView: View {
                 }
                 .controlSize(.small)
 
-                Menu("Переназначить только эту реплику →") {
+                Menu(appState.tr("Reassign only this turn →", ru: "Переназначить только эту реплику →")) {
                     ForEach(otherClusters) { target in
                         Button(target.label) {
                             appState.reassignSegmentSpeaker(
@@ -1539,9 +1600,9 @@ struct MeetingDetailView: View {
 
             HStack {
                 Spacer()
-                Button("Отмена") { activeSpeakerPopoverSegmentId = nil }
+                Button(appState.tr("Cancel", ru: "Отмена")) { activeSpeakerPopoverSegmentId = nil }
                     .controlSize(.small)
-                Button("Сохранить") {
+                Button(appState.tr("Save", ru: "Сохранить")) {
                     appState.renameSpeakerCluster(
                         meetingId: meeting.id,
                         clusterId: segment.speakerClusterId,
@@ -1564,7 +1625,7 @@ struct MeetingDetailView: View {
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Circle().fill(barColor).frame(width: 6, height: 6)
-                Text("\(channel.defaultSpeakerLabel) · говорит…")
+                Text("\(channel.defaultSpeakerLabel) · \(appState.tr("speaking…", ru: "говорит…"))")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(barColor.opacity(0.9))
             }
@@ -1589,10 +1650,13 @@ struct MeetingDetailView: View {
             Image(systemName: "person.2.wave.2.fill")
                 .font(.system(size: 40))
                 .foregroundStyle(MeMeetTheme.accentBlue.opacity(0.85))
-            Text("Двухканальная запись созвонов")
+            Text(appState.tr("Dual-Channel Meeting Recording", ru: "Двухканальная запись созвонов"))
                 .font(.system(size: 18, weight: .bold))
                 .foregroundStyle(MeMeetTheme.textPrimary)
-            Text("MeMeet одновременно слушает ваш микрофон («Я») и системный звук («Собеседник») через нативный macOS Core Audio Process Tap — без BlackHole и записи экрана.")
+            Text(appState.tr(
+                "MeMeet captures your microphone (\"Me\") and system audio (\"Speaker\") simultaneously using native macOS Core Audio Process Tap — no BlackHole or Screen Recording needed.",
+                ru: "MeMeet одновременно слушает ваш микрофон («Я») и системный звук («Собеседник») через нативный macOS Core Audio Process Tap — без BlackHole и записи экрана."
+            ))
                 .font(.system(size: 13))
                 .foregroundStyle(MeMeetTheme.textSecondary)
                 .multilineTextAlignment(.center)
@@ -1602,7 +1666,7 @@ struct MeetingDetailView: View {
             } label: {
                 HStack(spacing: 7) {
                     Image(systemName: "record.circle")
-                    Text("Начать запись созвона")
+                    Text(appState.tr("Start Meeting Recording", ru: "Начать запись созвона"))
                         .font(.system(size: 13.5, weight: .semibold))
                 }
                 .foregroundStyle(.white)
@@ -1623,9 +1687,10 @@ private func formatMeetingTime(_ date: Date) -> String {
     return df.string(from: date)
 }
 
-private func formatMeetingDateTime(_ date: Date) -> String {
+private func formatMeetingDateTime(_ date: Date, language: AppLanguage) -> String {
     let df = DateFormatter()
-    df.dateFormat = "MMM d, yyyy 'at' HH:mm"
+    df.locale = language.locale
+    df.dateFormat = language == .russian ? "d MMM yyyy, HH:mm" : "MMM d, yyyy 'at' HH:mm"
     return df.string(from: date)
 }
 
@@ -1885,10 +1950,10 @@ private struct MarkdownSummaryView: View {
     }
 }
 
-private func formatMeetingDuration(_ ms: Int) -> String {
+private func formatMeetingDuration(_ ms: Int, language: AppLanguage) -> String {
     let sec = max(1, ms / 1000)
-    if sec < 60 { return "\(sec)s" }
+    if sec < 60 { return language == .russian ? "\(sec)с" : "\(sec)s" }
     let m = sec / 60
     let s = sec % 60
-    return "\(m)m \(s)s"
+    return language == .russian ? "\(m)м \(s)с" : "\(m)m \(s)s"
 }

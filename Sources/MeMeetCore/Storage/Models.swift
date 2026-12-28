@@ -9,9 +9,9 @@ public enum LanguageMode: String, CaseIterable, Codable, Identifiable, Sendable 
 
     public var displayName: String {
         switch self {
-        case .ru: return "Русский (RU)"
+        case .ru: return L10n.tr("Russian (RU)", ru: "Русский (RU)")
         case .en: return "English (EN)"
-        case .auto: return "Авто (RU/EN)"
+        case .auto: return L10n.tr("Auto (RU/EN)", ru: "Авто (RU/EN)")
         }
     }
 
@@ -162,10 +162,10 @@ public enum TermSource: String, Codable, Sendable {
 
     public var badgeLabel: String {
         switch self {
-        case .manual: return "Вручную"
-        case .autoEdit: return "Авто-правка"
-        case .transcriptEdit: return "Из текста"
-        case .smartContext: return "Контекст"
+        case .manual: return L10n.tr("Manual", ru: "Вручную")
+        case .autoEdit: return L10n.tr("Auto-edit", ru: "Авто-правка")
+        case .transcriptEdit: return L10n.tr("From transcript", ru: "Из текста")
+        case .smartContext: return L10n.tr("Context", ru: "Контекст")
         }
     }
 }
@@ -343,8 +343,8 @@ public enum MeetingChannel: String, Codable, Sendable {
 
     public var defaultSpeakerLabel: String {
         switch self {
-        case .me: return "Я"
-        case .remote: return "Собеседник"
+        case .me: return L10n.tr("Me", ru: "Я")
+        case .remote: return L10n.tr("Speaker", ru: "Собеседник")
         }
     }
 }
@@ -494,7 +494,7 @@ public enum LLMProcessingMode: String, CaseIterable, Codable, Identifiable, Send
 
     public var displayName: String {
         switch self {
-        case .off: return "Выключено (только tinyasr)"
+        case .off: return L10n.tr("Off (tinyasr only)", ru: "Выключено (только tinyasr)")
         case .offlineLocal: return "Offline LLM (Ollama / MLX / LM Studio)"
         case .cloudHybrid: return "Hybrid Cloud API"
         }

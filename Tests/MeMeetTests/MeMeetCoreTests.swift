@@ -161,6 +161,10 @@ final class MeMeetCoreTests: XCTestCase {
     }
 
     func testSpeakerDiarizerClusteringAndVoiceProfiles() throws {
+        let prevLang = L10n.language
+        L10n.language = .english
+        defer { L10n.language = prevLang }
+
         // Synthetic orthogonal 256-dim speaker clusters for deterministic clustering + profile matching
         var spkA = [Float](repeating: 0, count: 256)
         spkA[0] = 0.95; spkA[1] = 0.31
@@ -199,7 +203,7 @@ final class MeMeetCoreTests: XCTestCase {
         XCTAssertEqual(refined.count, 2)
         XCTAssertEqual(refined[0].label, "Саша")
         XCTAssertEqual(refined[0].profileId, profile.id)
-        XCTAssertEqual(refined[1].label, "Собеседник 1")
+        XCTAssertEqual(refined[1].label, "Speaker 1")
     }
 
     func testCoreMLWeSpeakerEmbedderRunsOnTwoDistinctSynthesizedSignals() throws {
@@ -375,5 +379,48 @@ final class MeMeetCoreTests: XCTestCase {
         XCTAssertEqual(msgs.count, 2)
         XCTAssertEqual(msgs[0].role, .user)
         XCTAssertEqual(msgs[1].role, .assistant)
+    }
+
+    func testLocalizationDefaultAndLanguageSwitching() {
+        let prevLang = L10n.language
+        let hadStored = UserDefaults.standard.object(forKey: L10n.userDefaultsKey)
+        defer {
+            L10n.language = prevLang
+            if hadStored == nil {
+                UserDefaults.standard.removeObject(forKey: L10n.userDefaultsKey)
+            }
+        }
+
+        XCTAssertEqual(AppLanguage.allCases, [.english, .russian])
+        XCTAssertEqual(AppLanguage.english.displayName, "English")
+        XCTAssertEqual(AppLanguage.russian.displayName, "Русский")
+        XCTAssertEqual(AppLanguage.english.locale.identifier, "en_US")
+        XCTAssertEqual(AppLanguage.russian.locale.identifier, "ru_RU")
+
+        L10n.language = .english
+        XCTAssertEqual(L10n.tr("Hello", ru: "Привет"), "Hello")
+        XCTAssertEqual(MeetingChannel.me.defaultSpeakerLabel, "Me")
+        XCTAssertEqual(MeetingChannel.remote.defaultSpeakerLabel, "Speaker")
+        XCTAssertEqual(LanguageMode.auto.displayName, "Auto (RU/EN)")
+        XCTAssertEqual(TermSource.manual.badgeLabel, "Manual")
+        XCTAssertEqual(LLMProcessingMode.off.displayName, "Off (tinyasr only)")
+        XCTAssertEqual(UserDefaults.standard.string(forKey: L10n.userDefaultsKey), "en")
+
+        let diarizerEN = SpeakerDiarizer()
+        let firstEN = diarizerEN.assignOnline(embedding: nil, durationSec: 2.0, savedProfiles: [])
+        XCTAssertEqual(firstEN.label, "Speaker 1")
+
+        L10n.language = .russian
+        XCTAssertEqual(L10n.tr("Hello", ru: "Привет"), "Привет")
+        XCTAssertEqual(MeetingChannel.me.defaultSpeakerLabel, "Я")
+        XCTAssertEqual(MeetingChannel.remote.defaultSpeakerLabel, "Собеседник")
+        XCTAssertEqual(LanguageMode.auto.displayName, "Авто (RU/EN)")
+        XCTAssertEqual(TermSource.manual.badgeLabel, "Вручную")
+        XCTAssertEqual(LLMProcessingMode.off.displayName, "Выключено (только tinyasr)")
+        XCTAssertEqual(UserDefaults.standard.string(forKey: L10n.userDefaultsKey), "ru")
+
+        let diarizerRU = SpeakerDiarizer()
+        let firstRU = diarizerRU.assignOnline(embedding: nil, durationSec: 2.0, savedProfiles: [])
+        XCTAssertEqual(firstRU.label, "Собеседник 1")
     }
 }

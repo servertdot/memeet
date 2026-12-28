@@ -15,7 +15,10 @@ enum SnapshotRenderer {
         NSApplication.shared.setActivationPolicy(.accessory)
         NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
 
+        // Always render release screenshots in English regardless of local UserDefaults
+        L10n.language = .english
         let state = AppState(previewMode: true)
+        state.appLanguage = .english
 
         // 1. Main 3-column window (Dictations)
         state.selectedSection = .dictations
@@ -31,19 +34,18 @@ enum SnapshotRenderer {
         // 2. Meetings workspace (Formatted Summary + Transcript timeline views)
         state.selectedSection = .meetings
         state.meetings[0].summaryMarkdown = """
-        ## Краткое резюме
-        Протестировали двухканальную запись созвона через Core Audio Process Tap и локальную диаризацию спикеров на CoreML WeSpeaker. Все реплики корректно разделились между «Я», Сашей и вторым собеседником.
+        Tested dual-channel meeting recording via Core Audio Process Tap and on-device speaker diarization with CoreML WeSpeaker. All utterances separated cleanly between Me, Alex, and Speaker 2.
 
-        ## Ключевые решения
-        - Использовать **Core Audio Process Tap** без установки BlackHole.
-        - Сохранять голосовые профили в локальную SQLite-базу для автоматического узнавания на следующих созвонах.
+        ## Key Decisions
+        - Use native **Core Audio Process Tap** without installing BlackHole.
+        - Store voice profiles in local SQLite for automatic speaker recognition on future calls.
 
         ## Action Items
-        - [ ] **Я:** переименовать «Собеседник 2» в «Дима» и нажать «Запомнить голос».
-        - [ ] **Саша:** проверить качество распознавания в шумной комнате с AirPods.
+        - [ ] **Me:** Rename "Speaker 2" to "Sam" and click "Remember voice".
+        - [ ] **Alex:** Verify recognition quality in a noisy room with AirPods.
 
-        ## Детали и контекст
-        - Средняя задержка `tinyasr` INT4 на Apple Silicon — меньше `40 мс`.
+        ## Details & Context
+        - Average `tinyasr` INT4 latency on Apple Silicon stays under `40 ms`.
         """
         let summaryView = MainWindowView(appState: state)
             .preferredColorScheme(.dark)
@@ -54,7 +56,7 @@ enum SnapshotRenderer {
             to: outDir.appendingPathComponent("memeet-summary.png")
         )
 
-        // 2b. Meeting Chat tab (Start a Conversation + pinned unclipped composer)
+        // 2b. Meeting Chat tab (populated English Q&A + pinned unclipped composer)
         state.llmConfig.meetingSummaryMode = .cloudHybrid
         state.llmConfig.cloudBaseURL = "https://openrouter.ai/api/v1"
         state.llmConfig.cloudModel = "deepseek/deepseek-v4.1-flash"
@@ -78,7 +80,7 @@ enum SnapshotRenderer {
             to: outDir.appendingPathComponent("memeet-transcript.png")
         )
 
-        // 3. Standalone floating Settings window (General + AI)
+        // 3. Standalone floating Settings window (General with App Language picker + AI)
         state.selectedSettingsTab = .general
         let settingsView = SettingsView(appState: state)
             .preferredColorScheme(.dark)
@@ -106,8 +108,8 @@ enum SnapshotRenderer {
         // 4. Floating HUD pill in active recording state (with live caption + green waveform)
         state.dictationPhase = .recording
         state.waveformBars = [0.35, 0.72, 0.94, 0.58, 0.66, 0.85, 0.98, 0.74, 0.38]
-        state.liveCommittedText = "Смотри, я сейчас тестирую TinyASR и"
-        state.livePartialText = "режим самообучения в MeMeet..."
+        state.liveCommittedText = "Look, I'm testing TinyASR and"
+        state.livePartialText = "live auto-learning in MeMeet..."
         let hudView = ZStack {
             Color(hex: 0x0E0F18)
             FloatingHUDView(appState: state)
@@ -124,8 +126,8 @@ enum SnapshotRenderer {
         // 5. Learned replacement HUD pill preview (gray old -> green new)
         state.dictationPhase = .idle
         state.hudToast = .learned(
-            pairs: [AppState.LearnedPairDisplay(wrong: "хатки", right: "хоткеи")],
-            terms: ["хоткеи"]
+            pairs: [AppState.LearnedPairDisplay(wrong: "hatkeys", right: "hotkeys")],
+            terms: ["hotkeys"]
         )
         let learnedHudView = ZStack(alignment: .bottom) {
             Color(hex: 0x0E0F18)
@@ -148,7 +150,7 @@ enum SnapshotRenderer {
         state.liveMeetingMeLevel = 0.72
         state.liveMeetingRemoteLevel = 0.45
         state.liveRecordingSegments = state.activeMeetingSegments
-        state.liveMeetingRemotePartial = "Да, и очень удобно, что окно открывается вверх прямо над панелью..."
+        state.liveMeetingRemotePartial = "Yeah, and it's super handy that the drawer opens upward right above the bar..."
         state.meetingOverlayMode = .expanded
         let overlayView = ZStack {
             Color(hex: 0x0E0F18)

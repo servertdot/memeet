@@ -18,16 +18,25 @@ struct DictionaryView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Personal Dictionary")
+                Text(appState.tr("Personal Dictionary", ru: "Персональный словарь"))
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(MeMeetTheme.textPrimary)
-                Text("Эти слова передаются в Context Biasing (Aho-Corasick) движка tinyasr во время beam search. Пополняется вручную и автоматически из ваших правок.")
+                Text(appState.tr(
+                    "These phrases are passed into tinyasr's Aho-Corasick Context Biasing during beam search. Populated manually and automatically from your edits.",
+                    ru: "Эти слова передаются в Context Biasing (Aho-Corasick) движка tinyasr во время beam search. Пополняется вручную и автоматически из ваших правок."
+                ))
                     .font(.system(size: 12.5))
                     .foregroundStyle(MeMeetTheme.textSecondary)
             }
 
             HStack(spacing: 10) {
-                TextField("Добавить термин, имя или англицизм (например: TinyASR, Granola)…", text: $newPhrase)
+                TextField(
+                    appState.tr(
+                        "Add a term, name, or acronym (e.g. TinyASR, Granola)…",
+                        ru: "Добавить термин, имя или англицизм (например: TinyASR, Granola)…"
+                    ),
+                    text: $newPhrase
+                )
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .padding(.horizontal, 12)
@@ -40,7 +49,7 @@ struct DictionaryView: View {
                     .onSubmit(addTerm)
 
                 Button(action: addTerm) {
-                    Label("Add", systemImage: "plus")
+                    Label(appState.tr("Add", ru: "Добавить"), systemImage: "plus")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 14)
@@ -57,10 +66,13 @@ struct DictionaryView: View {
                     Image(systemName: "character.book.closed")
                         .font(.system(size: 30))
                         .foregroundStyle(MeMeetTheme.textMuted)
-                    Text("Словарь пока пуст")
+                    Text(appState.tr("Dictionary is empty", ru: "Словарь пока пуст"))
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(MeMeetTheme.textSecondary)
-                    Text("Добавьте нужные слова сверху или просто исправьте любую диктовку — MeMeet сам выучит термины.")
+                    Text(appState.tr(
+                        "Add terms above or edit any dictation — MeMeet learns new terms automatically.",
+                        ru: "Добавьте нужные слова сверху или просто исправьте любую диктовку — MeMeet сам выучит термины."
+                    ))
                         .font(.system(size: 12))
                         .foregroundStyle(MeMeetTheme.textMuted)
                     Spacer()
@@ -142,16 +154,19 @@ struct CorrectionsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Learned Corrections")
+                Text(appState.tr("Learned Corrections", ru: "Авто-замены"))
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(MeMeetTheme.textPrimary)
-                Text("Пары замен, выученные из ваших правок (например: «с пещеркой нишен» → «speech recognition», «Гранула» → «Granola»). Применяются мгновенно после распознавания.")
+                Text(appState.tr(
+                    "Replacement pairs learned from your edits (e.g. \"tiny a sr\" → \"TinyASR\"). Applied immediately after recognition.",
+                    ru: "Пары замен, выученные из ваших правок (например: «с пещеркой нишен» → «speech recognition», «Гранула» → «Granola»). Применяются мгновенно после распознавания."
+                ))
                     .font(.system(size: 12.5))
                     .foregroundStyle(MeMeetTheme.textSecondary)
             }
 
             HStack(spacing: 8) {
-                TextField("Ошибочно (напр. Гранула)", text: $wrongText)
+                TextField(appState.tr("Heard as (e.g. tiny a sr)", ru: "Ошибочно (напр. Гранула)"), text: $wrongText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .padding(.horizontal, 12)
@@ -166,7 +181,7 @@ struct CorrectionsView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(MeMeetTheme.textMuted)
 
-                TextField("Правильно (напр. Granola)", text: $rightText)
+                TextField(appState.tr("Replace with (e.g. TinyASR)", ru: "Правильно (напр. Granola)"), text: $rightText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .padding(.horizontal, 12)
@@ -179,7 +194,7 @@ struct CorrectionsView: View {
                     .onSubmit(addPair)
 
                 Button(action: addPair) {
-                    Label("Add Rule", systemImage: "plus")
+                    Label(appState.tr("Add Rule", ru: "Добавить"), systemImage: "plus")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 14)
@@ -196,10 +211,13 @@ struct CorrectionsView: View {
                     Image(systemName: "wand.and.stars")
                         .font(.system(size: 30))
                         .foregroundStyle(MeMeetTheme.textMuted)
-                    Text("Авто-замен пока нет")
+                    Text(appState.tr("No learned corrections yet", ru: "Авто-замен пока нет"))
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(MeMeetTheme.textSecondary)
-                    Text("Когда вы исправляете вставленный текст или транскрипт, MeMeet автоматически создаёт здесь правило.")
+                    Text(appState.tr(
+                        "Whenever you fix pasted text or a transcript, MeMeet automatically creates a rule here.",
+                        ru: "Когда вы исправляете вставленный текст или транскрипт, MeMeet автоматически создаёт здесь правило."
+                    ))
                         .font(.system(size: 12))
                         .foregroundStyle(MeMeetTheme.textMuted)
                     Spacer()
@@ -285,10 +303,13 @@ struct PeopleView: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("People & Voice Profiles")
+                    Text(appState.tr("People & Voice Profiles", ru: "Люди и голосовые профили"))
                         .font(.system(size: 20, weight: .bold))
                         .foregroundStyle(MeMeetTheme.textPrimary)
-                    Text("Локальные 256-мерные голосовые профили (CoreML WeSpeaker ResNet34). MeMeet автоматически узнаёт сохранённых собеседников на новых созвонах и добавляет их имена в Context Biasing.")
+                    Text(appState.tr(
+                        "Local 256-dim voiceprints (CoreML WeSpeaker ResNet34). MeMeet automatically recognizes saved speakers on future calls and adds their names to Context Biasing.",
+                        ru: "Локальные 256-мерные голосовые профили (CoreML WeSpeaker ResNet34). MeMeet автоматически узнаёт сохранённых собеседников на новых созвонах и добавляет их имена в Context Biasing."
+                    ))
                         .font(.system(size: 12.5))
                         .foregroundStyle(MeMeetTheme.textSecondary)
                 }
@@ -297,7 +318,9 @@ struct PeopleView: View {
                     Circle()
                         .fill(appState.isDiarizationReady ? MeMeetTheme.recordGreen : MeMeetTheme.warningAmber)
                         .frame(width: 7, height: 7)
-                    Text(appState.isDiarizationReady ? "WeSpeaker ANE Ready" : "Модели диаризации не загружены")
+                    Text(appState.isDiarizationReady
+                        ? appState.tr("WeSpeaker ANE Ready", ru: "WeSpeaker ANE готов")
+                        : appState.tr("Diarization models not loaded", ru: "Модели диаризации не загружены"))
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(MeMeetTheme.textSecondary)
                 }
@@ -316,10 +339,13 @@ struct PeopleView: View {
                     Image(systemName: "person.wave.2")
                         .font(.system(size: 32))
                         .foregroundStyle(MeMeetTheme.textMuted)
-                    Text("Сохранённых голосов пока нет")
+                    Text(appState.tr("No saved voice profiles yet", ru: "Сохранённых голосов пока нет"))
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(MeMeetTheme.textSecondary)
-                    Text("После созвона кликните по «Собеседник 1» в транскрипте, введите имя и отметьте «Запомнить голос» — профиль появится здесь.")
+                    Text(appState.tr(
+                        "After a call, click \"Speaker 1\" in the transcript, enter a name, and enable \"Remember voice\" — their profile will appear here.",
+                        ru: "После созвона кликните по «Собеседник 1» в транскрипте, введите имя и отметьте «Запомнить голос» — профиль появится здесь."
+                    ))
                         .font(.system(size: 12))
                         .foregroundStyle(MeMeetTheme.textMuted)
                         .multilineTextAlignment(.center)
@@ -351,7 +377,10 @@ struct PeopleView: View {
                                             .font(.system(size: 10.5))
                                             .foregroundStyle(color)
                                     }
-                                    Text("\(profile.sampleCount) голосовых фрагментов · \(profile.centroid.count)-dim WeSpeaker")
+                                    Text(appState.tr(
+                                        "\(profile.sampleCount) voice samples · \(profile.centroid.count)-dim WeSpeaker",
+                                        ru: "\(profile.sampleCount) голосовых фрагментов · \(profile.centroid.count)-dim WeSpeaker"
+                                    ))
                                         .font(.system(size: 11))
                                         .foregroundStyle(MeMeetTheme.textMuted)
                                 }
@@ -366,7 +395,7 @@ struct PeopleView: View {
                                         .foregroundStyle(MeMeetTheme.textMuted)
                                 }
                                 .buttonStyle(.plain)
-                                .help("Удалить голосовой профиль")
+                                .help(appState.tr("Delete voice profile", ru: "Удалить голосовой профиль"))
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 10)
@@ -431,7 +460,7 @@ struct SettingsView: View {
                                 .font(.system(size: 13.5, weight: .medium))
                                 .foregroundStyle(active ? .white : MeMeetTheme.accentBlue)
                                 .frame(width: 18)
-                            Text(tab.title)
+                            Text(tab.title(for: appState.appLanguage))
                                 .font(.system(size: 13, weight: active ? .semibold : .regular))
                                 .foregroundStyle(active ? .white : MeMeetTheme.textPrimary.opacity(0.9))
                             Spacer()
@@ -465,7 +494,7 @@ struct SettingsView: View {
             VStack(spacing: 0) {
                 // Slim top header bar aligned horizontally with native traffic lights
                 HStack {
-                    Text("Settings")
+                    Text(appState.tr("Settings", ru: "Настройки"))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.85))
                     Spacer()
@@ -507,10 +536,31 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var generalTab: some View {
-        settingsSection("Диктовка и звук", icon: "waveform") {
+        settingsSection(appState.tr("Language & Dictation", ru: "Язык и диктовка"), icon: "waveform") {
             settingsRow(
-                "Язык распознавания",
-                subtitle: "По умолчанию Авто (tinylid сам определяет RU / EN)"
+                appState.tr("App language", ru: "Язык интерфейса"),
+                subtitle: appState.tr(
+                    "Switches the UI language immediately without restarting",
+                    ru: "Переключает язык интерфейса сразу без перезапуска"
+                )
+            ) {
+                Picker("", selection: $appState.appLanguage) {
+                    ForEach(AppLanguage.allCases) { lang in
+                        Text(lang.displayName).tag(lang)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                appState.tr("Speech recognition language", ru: "Язык распознавания"),
+                subtitle: appState.tr(
+                    "Defaults to Auto (tinylid detects RU / EN automatically)",
+                    ru: "По умолчанию Авто (tinylid сам определяет RU / EN)"
+                )
             ) {
                 Picker("", selection: $appState.languageMode) {
                     ForEach(LanguageMode.allCases) { mode in
@@ -524,8 +574,11 @@ struct SettingsView: View {
             Divider().overlay(MeMeetTheme.border)
 
             settingsRow(
-                "Громкость системы при диктовке",
-                subtitle: "Приглушает звук на время речи и возвращает обратно (100% — без приглушения)"
+                appState.tr("System volume while dictating", ru: "Громкость системы при диктовке"),
+                subtitle: appState.tr(
+                    "Ducks system audio while speaking and restores afterward (100% = off)",
+                    ru: "Приглушает звук на время речи и возвращает обратно (100% — без приглушения)"
+                )
             ) {
                 HStack(spacing: 10) {
                     Slider(value: duckVolumeBinding, in: 0...100)
@@ -541,7 +594,7 @@ struct SettingsView: View {
 
             Divider().overlay(MeMeetTheme.border)
 
-            settingsRow("Показывать живой текст над HUD") {
+            settingsRow(appState.tr("Show live caption above HUD", ru: "Показывать живой текст над HUD")) {
                 Toggle("", isOn: $appState.showLiveCaptionAboveHUD)
                     .labelsHidden()
                     .toggleStyle(.switch)
@@ -551,8 +604,11 @@ struct SettingsView: View {
             Divider().overlay(MeMeetTheme.border)
 
             settingsRow(
-                "Show meeting overlay",
-                subtitle: "Плавающая панель поверх всех окон во время созвона с паузой, стопом и живым транскриптом"
+                appState.tr("Show meeting overlay", ru: "Показывать оверлей созвона"),
+                subtitle: appState.tr(
+                    "Floating bar above all windows during calls with pause, stop, and live transcript",
+                    ru: "Плавающая панель поверх всех окон во время созвона с паузой, стопом и живым транскриптом"
+                )
             ) {
                 Toggle("", isOn: $appState.showMeetingOverlay)
                     .labelsHidden()
@@ -561,8 +617,8 @@ struct SettingsView: View {
             }
         }
 
-        settingsSection("Самообучение и вставка", icon: "sparkles") {
-            settingsRow("Smart Context (чтение активного окна для tinyasr)") {
+        settingsSection(appState.tr("Auto-Learning & Insertion", ru: "Самообучение и вставка"), icon: "sparkles") {
+            settingsRow(appState.tr("Smart Context (read active window for tinyasr)", ru: "Smart Context (чтение активного окна для tinyasr)")) {
                 Toggle("", isOn: $appState.smartContextEnabled)
                     .labelsHidden()
                     .toggleStyle(.switch)
@@ -571,7 +627,7 @@ struct SettingsView: View {
 
             Divider().overlay(MeMeetTheme.border)
 
-            settingsRow("Auto-Learn (запоминать правки после вставки)") {
+            settingsRow(appState.tr("Auto-Learn (remember edits after pasting)", ru: "Auto-Learn (запоминать правки после вставки)")) {
                 Toggle("", isOn: $appState.autoLearnEnabled)
                     .labelsHidden()
                     .toggleStyle(.switch)
@@ -580,7 +636,7 @@ struct SettingsView: View {
 
             Divider().overlay(MeMeetTheme.border)
 
-            settingsRow("Автоматически вставлять текст в активное поле") {
+            settingsRow(appState.tr("Auto-paste text into active input", ru: "Автоматически вставлять текст в активное поле")) {
                 Toggle("", isOn: $appState.autoPasteEnabled)
                     .labelsHidden()
                     .toggleStyle(.switch)
@@ -593,14 +649,17 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var hotkeysTab: some View {
-        settingsSection("Режимы диктовки", icon: "keyboard") {
+        settingsSection(appState.tr("Dictation Modes", ru: "Режимы диктовки"), icon: "keyboard") {
             settingsRow(
-                "Удержание (Push-to-Talk)",
-                subtitle: "Зажмите клавишу и говорите — отпустите, чтобы вставить текст"
+                appState.tr("Push-to-Talk (Hold)", ru: "Удержание (Push-to-Talk)"),
+                subtitle: appState.tr(
+                    "Hold the key while speaking — release to paste text",
+                    ru: "Зажмите клавишу и говорите — отпустите, чтобы вставить текст"
+                )
             ) {
                 HotkeyRecorderButton(
                     binding: $appState.pushToTalkHotkey,
-                    placeholder: "Назначить…"
+                    placeholder: appState.tr("Set shortcut…", ru: "Назначить…")
                 ) { recording in
                     appState.isRecordingShortcut = recording
                 }
@@ -609,12 +668,15 @@ struct SettingsView: View {
             Divider().overlay(MeMeetTheme.border)
 
             settingsRow(
-                "Свободные руки (Toggle)",
-                subtitle: "Нажмите один раз — завершить можно повторно, одиночным тапом модификатора или ✓"
+                appState.tr("Hands-Free (Toggle)", ru: "Свободные руки (Toggle)"),
+                subtitle: appState.tr(
+                    "Press once to start — finish by pressing again, tapping the modifier, or clicking ✓",
+                    ru: "Нажмите один раз — завершить можно повторно, одиночным тапом модификатора или ✓"
+                )
             ) {
                 HotkeyRecorderButton(
                     binding: $appState.toggleHotkey,
-                    placeholder: "Назначить…"
+                    placeholder: appState.tr("Set shortcut…", ru: "Назначить…")
                 ) { recording in
                     appState.isRecordingShortcut = recording
                 }
@@ -623,12 +685,15 @@ struct SettingsView: View {
             Divider().overlay(MeMeetTheme.border)
 
             settingsRow(
-                "Отмена диктовки (опционально)",
-                subtitle: "Отменяет запись без вставки текста. Очистите ×, чтобы отключить"
+                appState.tr("Cancel dictation (optional)", ru: "Отмена диктовки (опционально)"),
+                subtitle: appState.tr(
+                    "Cancels recording without pasting. Click × to disable",
+                    ru: "Отменяет запись без вставки текста. Очистите ×, чтобы отключить"
+                )
             ) {
                 HotkeyRecorderButton(
                     binding: $appState.cancelHotkey,
-                    placeholder: "Не назначен",
+                    placeholder: appState.tr("Not set", ru: "Не назначен"),
                     allowEscapeAsBinding: true
                 ) { recording in
                     appState.isRecordingShortcut = recording
@@ -641,7 +706,10 @@ struct SettingsView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(MeMeetTheme.accentBlue)
                 .padding(.top, 1)
-            Text("Подсказка: в режиме Push-to-Talk нажмите Space (или вашу Toggle-комбинацию), чтобы зафиксировать запись в «Свободные руки» и убрать пальцы с клавиатуры.")
+            Text(appState.tr(
+                "Tip: While holding Push-to-Talk, press Space (or your Toggle shortcut) to lock into Hands-Free mode and lift your fingers.",
+                ru: "Подсказка: в режиме Push-to-Talk нажмите Space (или вашу Toggle-комбинацию), чтобы зафиксировать запись в «Свободные руки» и убрать пальцы с клавиатуры."
+            ))
                 .font(.system(size: 11.5))
                 .foregroundStyle(MeMeetTheme.textSecondary)
         }
@@ -658,10 +726,13 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var aiTab: some View {
-        settingsSection("Постобработка (Offline & Hybrid)", icon: "brain") {
+        settingsSection(appState.tr("Post-Processing (Offline & Hybrid)", ru: "Постобработка (Offline & Hybrid)"), icon: "brain") {
             settingsRow(
-                "Полировка диктовки",
-                subtitle: "Опциональный LLM-проход для чистки слов-паразитов и новых Ru+En терминов"
+                appState.tr("Dictation polishing", ru: "Полировка диктовки"),
+                subtitle: appState.tr(
+                    "Optional LLM pass to remove filler words and fix mixed-language terms",
+                    ru: "Опциональный LLM-проход для чистки слов-паразитов и новых Ru+En терминов"
+                )
             ) {
                 Picker("", selection: $appState.llmConfig.dictationMode) {
                     ForEach(LLMProcessingMode.allCases) { mode in
@@ -675,8 +746,11 @@ struct SettingsView: View {
             Divider().overlay(MeMeetTheme.border)
 
             settingsRow(
-                "Конспекты созвонов (Summary)",
-                subtitle: "Резюме, ключевые решения и Action Items после созвона"
+                appState.tr("Meeting summaries", ru: "Конспекты созвонов (Summary)"),
+                subtitle: appState.tr(
+                    "Overview, key decisions, and action items after a call",
+                    ru: "Резюме, ключевые решения и Action Items после созвона"
+                )
             ) {
                 Picker("", selection: $appState.llmConfig.meetingSummaryMode) {
                     ForEach(LLMProcessingMode.allCases) { mode in
@@ -691,8 +765,11 @@ struct SettingsView: View {
                 Divider().overlay(MeMeetTheme.border)
 
                 settingsRow(
-                    "Offline сервер (Ollama / LM Studio / MLX)",
-                    subtitle: "Локальный OpenAI-совместимый API без отправки данных в сеть"
+                    appState.tr("Offline server (Ollama / LM Studio / MLX)", ru: "Offline сервер (Ollama / LM Studio / MLX)"),
+                    subtitle: appState.tr(
+                        "Local OpenAI-compatible API — data never leaves your Mac",
+                        ru: "Локальный OpenAI-совместимый API без отправки данных в сеть"
+                    )
                 ) {
                     HStack(spacing: 6) {
                         presetChip("Ollama") {
@@ -724,7 +801,7 @@ struct SettingsView: View {
                         .padding(.vertical, 6)
                         .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
 
-                    Button("Тест") {
+                    Button(appState.tr("Test", ru: "Тест")) {
                         appState.testLLMConnection(mode: .offlineLocal)
                     }
                     .buttonStyle(.bordered)
@@ -737,7 +814,7 @@ struct SettingsView: View {
             if appState.llmConfig.dictationMode == .cloudHybrid || appState.llmConfig.meetingSummaryMode == .cloudHybrid {
                 Divider().overlay(MeMeetTheme.border)
 
-                settingsRow("Cloud провайдер") {
+                settingsRow(appState.tr("Cloud provider", ru: "Cloud провайдер")) {
                     Picker("", selection: Binding(
                         get: { appState.llmConfig.cloudProvider },
                         set: { newProvider in
@@ -757,7 +834,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     if appState.llmConfig.cloudProvider == .openAICompatible {
                         HStack(spacing: 6) {
-                            Text("Пресет:")
+                            Text(appState.tr("Preset:", ru: "Пресет:"))
                                 .font(.system(size: 11))
                                 .foregroundStyle(MeMeetTheme.textMuted)
                             presetChip("OpenAI") {
@@ -792,14 +869,17 @@ struct SettingsView: View {
                     }
 
                     HStack(spacing: 10) {
-                        SecureField("API Key (хранится в macOS Keychain)", text: $appState.cloudAPIKey)
+                        SecureField(
+                            appState.tr("API Key (stored in macOS Keychain)", ru: "API Key (хранится в macOS Keychain)"),
+                            text: $appState.cloudAPIKey
+                        )
                             .textFieldStyle(.plain)
                             .font(.system(size: 12, design: .monospaced))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
 
-                        Button("Тест") {
+                        Button(appState.tr("Test", ru: "Тест")) {
                             appState.testLLMConnection(mode: .cloudHybrid)
                         }
                         .buttonStyle(.bordered)
@@ -815,7 +895,7 @@ struct SettingsView: View {
                 HStack {
                     Text(status)
                         .font(.system(size: 11.5))
-                        .foregroundStyle(status.hasPrefix("Успешно") ? MeMeetTheme.recordGreen : MeMeetTheme.warningAmber)
+                        .foregroundStyle(appState.llmConnectionSucceeded ? MeMeetTheme.recordGreen : MeMeetTheme.warningAmber)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                     Spacer()
@@ -824,22 +904,22 @@ struct SettingsView: View {
             }
         }
 
-        settingsSection("Локальные модели на устройстве", icon: "cpu") {
-            settingsRow("Распознавание речи (tinyasr INT4)") {
+        settingsSection(appState.tr("On-Device Local Models", ru: "Локальные модели на устройстве"), icon: "cpu") {
+            settingsRow(appState.tr("Speech recognition (tinyasr INT4)", ru: "Распознавание речи (tinyasr INT4)")) {
                 statusPill(
                     granted: appState.isEngineReady,
                     okText: engineModelBadge,
-                    missingText: "Не загружена"
+                    missingText: appState.tr("Not loaded", ru: "Не загружена")
                 )
             }
 
             Divider().overlay(MeMeetTheme.border)
 
-            settingsRow("Диаризация спикеров (CoreML WeSpeaker ANE)") {
+            settingsRow(appState.tr("Speaker diarization (CoreML WeSpeaker ANE)", ru: "Диаризация спикеров (CoreML WeSpeaker ANE)")) {
                 statusPill(
                     granted: appState.isDiarizationReady,
-                    okText: "Активна",
-                    missingText: "Не найдена"
+                    okText: appState.tr("Active", ru: "Активна"),
+                    missingText: appState.tr("Not found", ru: "Не найдена")
                 )
             }
         }
@@ -849,15 +929,18 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var permissionsTab: some View {
-        settingsSection("Доступ macOS", icon: "lock.shield") {
+        settingsSection(appState.tr("macOS Permissions", ru: "Доступ macOS"), icon: "lock.shield") {
             settingsRow(
-                "Микрофон",
-                subtitle: "Голосовая диктовка и канал «Я» на созвонах"
+                appState.tr("Microphone", ru: "Микрофон"),
+                subtitle: appState.tr(
+                    "Voice dictation and \"Me\" channel on meetings",
+                    ru: "Голосовая диктовка и канал «Я» на созвонах"
+                )
             ) {
                 HStack(spacing: 10) {
                     statusPill(granted: appState.hasMicPermission)
                     if !appState.hasMicPermission {
-                        Button("Разрешить") { appState.requestMicPermission() }
+                        Button(appState.tr("Allow", ru: "Разрешить")) { appState.requestMicPermission() }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
                     }
@@ -868,12 +951,15 @@ struct SettingsView: View {
 
             settingsRow(
                 "Accessibility",
-                subtitle: "Автовставка текста, Smart Context и захват ваших правок"
+                subtitle: appState.tr(
+                    "Auto-paste, Smart Context, and capturing your edits",
+                    ru: "Автовставка текста, Smart Context и захват ваших правок"
+                )
             ) {
                 HStack(spacing: 10) {
                     statusPill(granted: appState.hasAccessibilityPermission)
                     if !appState.hasAccessibilityPermission {
-                        Button("Открыть настройки") { appState.requestAccessibilityPermission() }
+                        Button(appState.tr("Open Settings", ru: "Открыть настройки")) { appState.requestAccessibilityPermission() }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
                     }
@@ -884,9 +970,12 @@ struct SettingsView: View {
 
             settingsRow(
                 "System Audio Recording",
-                subtitle: "Захват голоса собеседников на созвонах через Core Audio Process Tap"
+                subtitle: appState.tr(
+                    "Capture remote speakers on calls via Core Audio Process Tap",
+                    ru: "Захват голоса собеседников на созвонах через Core Audio Process Tap"
+                )
             ) {
-                Button("Открыть настройки") {
+                Button(appState.tr("Open Settings", ru: "Открыть настройки")) {
                     appState.openSystemSettings(pane: "Privacy_AudioCapture")
                 }
                 .buttonStyle(.bordered)
@@ -899,7 +988,7 @@ struct SettingsView: View {
         if case .ready(let model, let threads, _) = appState.engineStatus {
             return "\(model.replacingOccurrences(of: ".tzf", with: "")) · \(threads)P"
         }
-        return "Готова"
+        return appState.tr("Ready", ru: "Готова")
     }
 
     private func settingsSection<Content: View>(
@@ -981,8 +1070,10 @@ struct SettingsView: View {
             .fixedSize()
     }
 
-    private func statusPill(granted: Bool, okText: String = "Разрешено", missingText: String = "Не выдано") -> some View {
-        Text(granted ? okText : missingText)
+    private func statusPill(granted: Bool, okText: String? = nil, missingText: String? = nil) -> some View {
+        let resolvedOk = okText ?? appState.tr("Granted", ru: "Разрешено")
+        let resolvedMissing = missingText ?? appState.tr("Not granted", ru: "Не выдано")
+        return Text(granted ? resolvedOk : resolvedMissing)
             .font(.system(size: 11.5, weight: .semibold))
             .foregroundStyle(granted ? MeMeetTheme.recordGreen : MeMeetTheme.warningAmber)
             .padding(.horizontal, 9)

@@ -63,14 +63,18 @@ enum SidebarSection: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var title: String {
+    func title(for language: AppLanguage) -> String {
         switch self {
-        case .meetings: return "Meetings"
-        case .dictations: return "Dictations"
-        case .people: return "People"
-        case .dictionary: return "Dictionary"
-        case .corrections: return "Corrections"
+        case .meetings: return L10n.tr("Meetings", ru: "Созвоны", language: language)
+        case .dictations: return L10n.tr("Dictations", ru: "Диктовки", language: language)
+        case .people: return L10n.tr("People", ru: "Люди", language: language)
+        case .dictionary: return L10n.tr("Dictionary", ru: "Словарь", language: language)
+        case .corrections: return L10n.tr("Corrections", ru: "Авто-замены", language: language)
         }
+    }
+
+    var title: String {
+        title(for: L10n.language)
     }
 
     var icon: String {
@@ -92,13 +96,17 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var title: String {
+    func title(for language: AppLanguage) -> String {
         switch self {
-        case .general: return "Общие"
-        case .hotkeys: return "Горячие клавиши"
-        case .ai: return "AI и модели"
-        case .permissions: return "Права macOS"
+        case .general: return L10n.tr("General", ru: "Общие", language: language)
+        case .hotkeys: return L10n.tr("Hotkeys", ru: "Горячие клавиши", language: language)
+        case .ai: return L10n.tr("AI & Models", ru: "AI и модели", language: language)
+        case .permissions: return L10n.tr("Permissions", ru: "Права macOS", language: language)
         }
+    }
+
+    var title: String {
+        title(for: L10n.language)
     }
 
     var icon: String {

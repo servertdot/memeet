@@ -10,9 +10,21 @@ public enum MicCaptureError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .permissionDenied: return "Нет доступа к микрофону. Разрешите доступ в Системных настройках."
-        case .formatCreationFailed: return "Не удалось создать аудиоформат 16 kHz mono."
-        case .converterCreationFailed: return "Не удалось инициализировать аудио-конвертер."
+        case .permissionDenied:
+            return L10n.tr(
+                "Microphone access denied. Enable it in System Settings.",
+                ru: "Нет доступа к микрофону. Разрешите доступ в Системных настройках."
+            )
+        case .formatCreationFailed:
+            return L10n.tr(
+                "Failed to create 16 kHz mono audio format.",
+                ru: "Не удалось создать аудиоформат 16 kHz mono."
+            )
+        case .converterCreationFailed:
+            return L10n.tr(
+                "Failed to initialize audio converter.",
+                ru: "Не удалось инициализировать аудио-конвертер."
+            )
         }
     }
 }

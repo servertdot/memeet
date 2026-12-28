@@ -122,6 +122,13 @@ struct MeetingOverlayRootView: View {
     enum OverlayTab: String, CaseIterable {
         case transcript = "Transcript"
         case notes = "Notes"
+
+        func title(for language: AppLanguage) -> String {
+            switch self {
+            case .transcript: return L10n.tr("Transcript", ru: "Транскрипт", language: language)
+            case .notes: return L10n.tr("Notes", ru: "Заметки", language: language)
+            }
+        }
     }
 
     @ObservedObject var appState: AppState
@@ -192,7 +199,7 @@ struct MeetingOverlayRootView: View {
             .shadow(color: .black.opacity(0.5), radius: 14, y: 5)
         }
         .buttonStyle(.plain)
-        .help("Развернуть панель записи созвона")
+        .help(appState.tr("Expand meeting recording bar", ru: "Развернуть панель записи созвона"))
     }
 
     // MARK: - State 2: Compact Control Pill
@@ -244,7 +251,9 @@ struct MeetingOverlayRootView: View {
                 )
             }
             .buttonStyle(.plain)
-            .help(isExpanded ? "Скрыть живой транскрипт" : "Открыть живой транскрипт вверх")
+            .help(isExpanded
+                ? appState.tr("Hide live transcript", ru: "Скрыть живой транскрипт")
+                : appState.tr("Open live transcript", ru: "Открыть живой транскрипт вверх"))
 
             // Pause / Resume
             Button {
@@ -257,7 +266,9 @@ struct MeetingOverlayRootView: View {
                     .background(Circle().fill(Color.white.opacity(0.07)))
             }
             .buttonStyle(.plain)
-            .help(appState.isMeetingPaused ? "Продолжить запись" : "Пауза")
+            .help(appState.isMeetingPaused
+                ? appState.tr("Resume recording", ru: "Продолжить запись")
+                : appState.tr("Pause", ru: "Пауза"))
 
             // Stop meeting completely
             Button {
@@ -270,7 +281,7 @@ struct MeetingOverlayRootView: View {
                     .background(Circle().fill(MeMeetTheme.recordRed))
             }
             .buttonStyle(.plain)
-            .help("Остановить запись созвона")
+            .help(appState.tr("Stop meeting recording", ru: "Остановить запись созвона"))
 
             // Collapse down to single mini button
             Button {
@@ -283,7 +294,7 @@ struct MeetingOverlayRootView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Свернуть в одну кнопку")
+            .help(appState.tr("Minimize to button", ru: "Свернуть в одну кнопку"))
         }
         .padding(.horizontal, 8)
         .frame(height: 36)
@@ -314,7 +325,7 @@ struct MeetingOverlayRootView: View {
                         Button {
                             activeTab = tab
                         } label: {
-                            Text(tab.rawValue)
+                            Text(tab.title(for: appState.appLanguage))
                                 .font(.system(size: 11.5, weight: active ? .semibold : .medium))
                                 .foregroundStyle(active ? MeMeetTheme.textPrimary : MeMeetTheme.textMuted)
                                 .padding(.horizontal, 9)
@@ -331,7 +342,7 @@ struct MeetingOverlayRootView: View {
                 Spacer()
 
                 if appState.isMeetingPaused {
-                    Text("PAUSED")
+                    Text(appState.tr("PAUSED", ru: "ПАУЗА"))
                         .font(.system(size: 9.5, weight: .bold))
                         .foregroundStyle(MeMeetTheme.warningAmber)
                         .padding(.horizontal, 6)
@@ -352,7 +363,7 @@ struct MeetingOverlayRootView: View {
                         .frame(width: 22, height: 22)
                 }
                 .buttonStyle(.plain)
-                .help("Открыть в окне MeMeet")
+                .help(appState.tr("Open in MeMeet window", ru: "Открыть в окне MeMeet"))
 
                 Button {
                     appState.meetingOverlayMode = .pill
@@ -363,7 +374,7 @@ struct MeetingOverlayRootView: View {
                         .frame(width: 22, height: 22)
                 }
                 .buttonStyle(.plain)
-                .help("Свернуть окно транскрипта")
+                .help(appState.tr("Collapse transcript drawer", ru: "Свернуть окно транскрипта"))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
@@ -402,10 +413,15 @@ struct MeetingOverlayRootView: View {
                         Image(systemName: "waveform")
                             .font(.system(size: 22))
                             .foregroundStyle(MeMeetTheme.textMuted)
-                        Text(appState.isMeetingPaused ? "Запись на паузе" : "Слушаю разговор…")
+                        Text(appState.isMeetingPaused
+                            ? appState.tr("Recording paused", ru: "Запись на паузе")
+                            : appState.tr("Listening to conversation…", ru: "Слушаю разговор…"))
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(MeMeetTheme.textSecondary)
-                        Text("Реплики «Я» и собеседников появятся здесь в реальном времени.")
+                        Text(appState.tr(
+                            "Turns from \"Me\" and remote speakers will appear here in real time.",
+                            ru: "Реплики «Я» и собеседников появятся здесь в реальном времени."
+                        ))
                             .font(.system(size: 11))
                             .foregroundStyle(MeMeetTheme.textMuted)
                             .multilineTextAlignment(.center)
@@ -510,7 +526,7 @@ struct MeetingOverlayRootView: View {
 
     private var overlayNotesView: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Заметки и контекст созвона")
+            Text(appState.tr("Meeting notes & context", ru: "Заметки и контекст созвона"))
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(MeMeetTheme.textMuted)
             TextEditor(text: $liveNotesDraft)

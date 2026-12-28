@@ -32,7 +32,7 @@ struct WindowTitlebarConfigurator: NSViewRepresentable {
 /// OR any standalone modifier key (e.g. Right ⌥, Right ⌘, Fn). Press Esc to cancel.
 struct HotkeyRecorderButton: View {
     @Binding var binding: HotkeyBinding?
-    var placeholder: String = "Назначить…"
+    var placeholder: String = L10n.tr("Set shortcut…", ru: "Назначить…")
     var allowEscapeAsBinding: Bool = false
     var onRecordingStateChange: ((Bool) -> Void)?
 
@@ -56,7 +56,7 @@ struct HotkeyRecorderButton: View {
                         Circle()
                             .fill(MeMeetTheme.accentBlue)
                             .frame(width: 6, height: 6)
-                        Text("Нажмите клавиши…")
+                        Text(L10n.tr("Press keys…", ru: "Нажмите клавиши…"))
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.white)
                     } else if let binding {
@@ -91,7 +91,7 @@ struct HotkeyRecorderButton: View {
                         .foregroundStyle(MeMeetTheme.textMuted)
                 }
                 .buttonStyle(.plain)
-                .help("Очистить хоткей")
+                .help(L10n.tr("Clear shortcut", ru: "Очистить хоткей"))
             }
         }
         .onDisappear {

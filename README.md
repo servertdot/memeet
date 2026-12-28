@@ -1,166 +1,174 @@
 # MeMeet
 
-**Нативное macOS-приложение для мгновенной голосовой диктовки и транскрибации созвонов — полностью локально на вашем Mac.**
+**A native macOS app for instant voice dictation and dual-channel meeting transcription — 100% local on your Mac.**
 
-MeMeet объединяет быстрое локальное распознавание речи ([tinyasr](https://github.com/dkaraush/tinyasr), INT4), двухканальную запись созвонов без виртуальных драйверов (Core Audio Process Tap), локальную диаризацию спикеров на Apple Neural Engine (CoreML WeSpeaker), самообучение под ваш словарь и гибридную AI-постобработку (Offline Ollama / LM Studio / MLX или Cloud API).
+MeMeet combines ultra-fast on-device speech recognition ([tinyasr](https://github.com/dkaraush/tinyasr), INT4), native dual-channel meeting capture without virtual audio drivers (**Core Audio Process Tap**), on-device speaker diarization on the Apple Neural Engine (**CoreML WeSpeaker**), adaptive self-learning for your vocabulary, and hybrid AI meeting notes & chat (**Offline Ollama / LM Studio / MLX** or **Cloud APIs**).
 
 <p align="center">
-  <img src="docs/screenshots/memeet-summary.png" alt="MeMeet — конспект созвона" width="960" />
+  <img src="docs/screenshots/memeet-summary.png" alt="MeMeet — Meeting Summary" width="960" />
 </p>
 
 ---
 
-## Возможности
+## Features
 
-### Запись созвонов и плавающий оверлей
-- **Два канала без BlackHole и без прав на запись экрана:** микрофон («Я») и системный звук («Собеседники») захватываются отдельно через нативный **Core Audio Process Tap** (macOS 14.2+), с автоматическим восстановлением при переключении AirPods или смене аудиоустройства.
-- **Плавающая панель поверх всех окон (Meeting Overlay):** компактная капсула с таймером, индикаторами уровней обоих каналов, паузой/стопом, сворачиванием в одну кнопку и выдвижной вверх лентой живого транскрипта и заметок.
-- **Экспорт и шаринг:** копирование в буфер обмена и экспорт конспекта/транскрипта в Markdown (`.md`) в один клик.
+### Dual-Channel Meeting Capture & Floating Overlay
+- **No BlackHole & no Screen Recording permission required:** captures your microphone (**Me**) and system audio (**Remote participants**) on separate channels natively via **Core Audio Process Tap** (macOS 14.2+), with automatic recovery when switching AirPods or audio output devices mid-call.
+- **Always-on-top Meeting Overlay:** compact floating control pill with elapsed timer, dual-channel level indicators, pause/resume, stop, minimize-to-button mode, and an upward-expanding live transcript & notes drawer.
+- **One-click Copy & Export:** copy or export formatted Markdown summaries and transcripts (`.md`) from the meeting header menu.
 
 <table>
   <tr>
     <td width="64%" valign="top">
-      <img src="docs/screenshots/memeet-transcript.png" alt="Таймлайн транскрипта созвона с разделением спикеров" />
-      <p align="center"><sub>Двухканальный таймлайн с фильтром по спикерам и поиском по репликам</sub></p>
+      <img src="docs/screenshots/memeet-transcript.png" alt="Dual-channel diarized meeting transcript" />
+      <p align="center"><sub>Dual-channel timeline with speaker filters and instant transcript search</sub></p>
     </td>
     <td width="36%" valign="top">
-      <img src="docs/screenshots/memeet-meeting-overlay.png" alt="Плавающий оверлей живого транскрипта во время созвона" />
-      <p align="center"><sub>Плавающий оверлей поверх Zoom / Meet / Telegram</sub></p>
+      <img src="docs/screenshots/memeet-meeting-overlay.png" alt="Always-on-top floating meeting overlay" />
+      <p align="center"><sub>Floating live transcript overlay over Zoom, Meet, or Slack</sub></p>
     </td>
   </tr>
 </table>
 
-### Локальная диаризация спикеров и голосовые профили
-- **CoreML WeSpeaker ResNet34 на Apple Neural Engine:** автоматически разделяет голоса собеседников в системном аудио на отдельные цветные кластеры.
-- **Запоминание коллег (People):** кликните по «Собеседник 2» в транскрипте, подпишите имя и включите «Запомнить голос» — 256-мерный голосовой профиль сохранится в локальную SQLite-базу, и на следующих созвонах MeMeet узнает человека автоматически (а его имя попадёт в Context Biasing).
+### Local Speaker Diarization & Voice Profiles
+- **CoreML WeSpeaker ResNet34 on Apple Neural Engine:** automatically separates remote speakers in system audio into distinct color-coded speaker clusters.
+- **Remember Colleagues (`People`):** click any unnamed speaker (`Speaker 2`) in a transcript to rename, merge clusters, or enable **Remember voice** — their 256-dim voice profile is stored in local SQLite so MeMeet recognizes them automatically on future calls and injects their names into Context Biasing.
 
-### Голосовая диктовка и самообучение
-- **Плавающий HUD внизу экрана:** 9-полосный FFT-эквалайзер (~47 FPS), живой стриминг текста над плашкой и автоматическое приглушение системной громкости на время речи (настраивается от 0% до 100%, по умолчанию 5%).
-- **Умная вставка и два режима записи:** удержание клавиши (**Push-to-Talk**) и свободные руки (**Hands-Free**) с возможностью зафиксировать PTT нажатием `Space`. Если активное поле недоступно для вставки, текст аккуратно копируется в буфер обмена.
-- **Smart Context & Auto-Learn:** читает контекст активного окна и ваш личный словарь (`Dictionary`), передавая термины напрямую в Aho-Corasick Context Biasing движка `tinyasr`. Если вы исправили слово после вставки или в окне MeMeet — `EditWatcher` и diff-движок автоматически запомнят замену (`Corrections`) и покажут короткую зелёную плашку.
-- **Импорт аудиофайлов:** расшифровка готовых записей `.wav`, `.m4a`, `.mp3`.
+### Meeting Summaries & Multi-Turn Meeting Chat (Offline & Hybrid AI)
+- **Rich Markdown Summaries:** generates clean, structured meeting notes with Key Decisions, Action Items checklists, and Details & Context.
+- **Meeting Chat:** ask follow-up questions about any recorded call with full transcript & summary context, multi-turn thread history persisted in SQLite, and one-click prompt suggestions.
+- **Offline or Cloud — your choice:** connect to a local OpenAI-compatible server (**Ollama**, **LM Studio**, **MLX**) for 100% offline processing, or use **OpenAI**, **OpenRouter**, **Anthropic (Claude)**, or **Google Gemini** with API keys stored securely in **macOS Keychain**.
 
 <p align="center">
-  <img src="docs/screenshots/memeet-dictations.png" alt="История диктовок и самообучение в MeMeet" width="960" />
+  <img src="docs/screenshots/memeet-chat.png" alt="MeMeet — Meeting Chat" width="720" />
+</p>
+
+### Voice Dictation, Floating HUD & Adaptive Self-Learning
+- **Ultra-compact Floating HUD:** bottom-center dark capsule with a 9-band vDSP FFT waveform (~47 FPS), live streaming caption above the pill, and automatic macOS system audio ducking during dictation (configurable 0–100%, 5% default).
+- **Push-to-Talk & Hands-Free:** hold a key (`Right ⌥`) to dictate or toggle hands-free (`⌥ Space`), lock Push-to-Talk into hands-free by tapping `Space`, or cancel cleanly with `Esc`. Automatically pastes into the active text field (or falls back to clipboard if no text input is focused).
+- **Smart Context & Auto-Learn:** reads active window context and your **Personal Dictionary** into `tinyasr`'s Aho-Corasick Context Biasing during beam search. Whenever you fix a word after pasting or inside MeMeet, `EditWatcher` and the diff-learning engine save the replacement pair (`Corrections`) automatically and flash a compact learned-diff pill.
+- **Audio File Import:** import and transcribe `.wav`, `.m4a`, or `.mp3` files directly.
+
+<p align="center">
+  <img src="docs/screenshots/memeet-dictations.png" alt="MeMeet — Dictations History and Save & Learn" width="960" />
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/memeet-hud.png" alt="Плавающий HUD диктовки" width="440" />
+  <img src="docs/screenshots/memeet-hud.png" alt="Floating Dictation HUD" width="440" />
   &nbsp;&nbsp;
-  <img src="docs/screenshots/memeet-learned-hud.png" alt="Уведомление о выученной замене" width="360" />
+  <img src="docs/screenshots/memeet-learned-hud.png" alt="Auto-Learned Replacement HUD Pill" width="360" />
 </p>
 
-### Гибридные AI-конспекты (Offline & Cloud)
-- **100% оффлайн-режим:** подключение к локальному OpenAI-совместимому серверу (**Ollama**, **LM Studio**, **MLX**) — ни один байт текста не покидает ваш Mac.
-- **Гибридный облачный режим:** встроенная поддержка **OpenAI**, **OpenRouter**, **Anthropic (Claude)** и **Google Gemini** (API-ключи хранятся в системном **macOS Keychain**).
-- **Раздельные настройки:** можно оставить диктовку полностью локальной (только `tinyasr`), а для итогов созвонов включить локальную или облачную LLM для генерации структурированных Markdown-конспектов с ключевыми решениями и Action Items.
+### Customizable Settings & Interface Languages
+- **English (default) & Russian UI:** switch the app language anytime in **Settings → General → App Language** without restarting.
+- **Independent Speech Recognition Language:** `Auto (RU/EN)` via `tinylid`, `English (EN)`, or `Russian (RU)` — including mixed bilingual technical speech.
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/memeet-settings.png" alt="Общие настройки MeMeet" />
-      <p align="center"><sub>Общие настройки: язык, приглушение звука, оверлей и самообучение</sub></p>
+      <img src="docs/screenshots/memeet-settings.png" alt="MeMeet General Settings" />
+      <p align="center"><sub>General settings: App Language, Recognition Language, Audio Ducking & Auto-Learn</sub></p>
     </td>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/memeet-settings-ai.png" alt="Настройки AI и локальных моделей" />
-      <p align="center"><sub>AI и модели: Offline LLM, OpenRouter/OpenAI/Claude/Gemini и статус моделей</sub></p>
+      <img src="docs/screenshots/memeet-settings-ai.png" alt="MeMeet AI and Models Settings" />
+      <p align="center"><sub>AI & Models: Offline LLM, OpenAI/OpenRouter/Claude/Gemini & on-device model status</sub></p>
     </td>
   </tr>
 </table>
 
 ---
 
-## Установка на macOS
+## Installation (macOS)
 
-### Требования
-- **macOS 14.2+** (для захвата системного звука на созвонах через Core Audio Process Tap; диктовка работает на macOS 14.0+).
-- **Apple Silicon (M1 / M2 / M3 / M4)** для готовой сборки из Releases (для Intel Mac используйте [сборку из исходников](#сборка-из-исходников)).
-- Все нейросетевые модели (`tinyasr en-ru-uk`, `silero_vad`, `tinylid`, `tinypar` и CoreML WeSpeaker) **уже вшиты в приложение (~65 МБ)** — дополнительная загрузка не требуется.
+### Requirements
+- **macOS 14.2+** (required for native system audio capture via Core Audio Process Tap; voice dictation works on macOS 14.0+).
+- **Apple Silicon (M1 / M2 / M3 / M4)** for prebuilt release binaries (Intel Macs can [build from source](#building-from-source)).
+- All on-device models (`tinyasr en-ru-uk`, `silero_vad`, `tinylid`, `tinypar`, and CoreML WeSpeaker) are **bundled inside `MeMeet.app` (~65 MB)** — no separate downloads required.
 
-### Шаг 1. Скачайте и скопируйте приложение
-1. Перейдите в раздел **[GitHub Releases](https://github.com/servertdot/memeet/releases/latest)** и скачайте **`MeMeet-0.1.0-arm64.dmg`** (или `.zip`).
-2. Откройте скачанный `.dmg` и перетащите **`MeMeet.app`** в папку **`Applications`** (`/Applications`).
+### Step 1. Download and Install
+1. Open **[GitHub Releases](https://github.com/servertdot/memeet/releases/latest)** and download **`MeMeet-0.1.0-arm64.dmg`** (or `.zip`).
+2. Open the `.dmg` and drag **`MeMeet.app`** into your **`Applications`** folder (`/Applications`).
 
-### Шаг 2. Активация приложения через `xattr` (обязательно)
+### Step 2. Activate the App with `xattr` (Required)
 
 > [!IMPORTANT]
-> Приложение распространяется с ad-hoc подписью без платной нотаризации Apple Developer ID. После скачивания из интернета macOS Gatekeeper добавляет к файлам атрибут карантина (`com.apple.quarantine`) и может блокировать запуск сообщением *«Приложение MeMeet повреждено и не может быть открыто»* или *«Не удаётся проверить разработчика»*.
+> MeMeet is distributed with an ad-hoc code signature (without paid Apple Developer ID notarization). When downloaded from the internet, macOS Gatekeeper attaches the `com.apple.quarantine` extended attribute and may block launch with *"MeMeet is damaged and can't be opened"* or *"Apple could not verify MeMeet"*.
 
-Для активации MeMeet откройте **Терминал** и выполните команду, снимающую карантин:
+To activate MeMeet, open **Terminal** and run `xattr` to clear the quarantine attribute:
 
 ```bash
 xattr -cr /Applications/MeMeet.app
 ```
 
-После этого запустите приложение обычным способом из Launchpad / Applications или командой:
+Then launch the app normally from Applications / Launchpad or via Terminal:
 
 ```bash
 open /Applications/MeMeet.app
 ```
 
-### Шаг 3. Выдайте разрешения macOS
-При первом использовании MeMeet запросит стандартные системные разрешения (их также можно проверить во вкладке **Settings → Права macOS**):
+### Step 3. Grant macOS Permissions
+On first use, MeMeet will prompt for the required macOS permissions (you can also check their status in **Settings → Permissions**):
 
-| Разрешение | Зачем нужно |
+| Permission | Purpose |
 |---|---|
-| **Микрофон (Microphone)** | Голосовая диктовка и запись вашей дорожки («Я») на созвонах |
-| **Запись системного аудио (System Audio Recording Only)** | Захват голосов собеседников на созвонах через Core Audio Process Tap (права на запись экрана не требуются) |
-| **Универсальный доступ (Accessibility)** | Глобальные хоткеи, авто-вставка текста в активное окно, Smart Context и автообучение на ваших правках |
+| **Microphone** | Voice dictation and capturing your voice ("Me") during meetings |
+| **System Audio Recording Only** | Capturing remote participants via Core Audio Process Tap (no Screen Recording permission needed) |
+| **Accessibility** | Global hotkeys, auto-paste into active apps, Smart Context reading, and Auto-Learn edit detection |
 
 ---
 
-## Горячие клавиши по умолчанию
+## Default Keyboard Shortcuts
 
-Все комбинации можно переназначить в **Settings → Горячие клавиши** (`⌘ ,`):
+All shortcuts can be customized in **Settings → Hotkeys** (`⌘ ,`):
 
-| Сочетание | Действие |
+| Shortcut | Action |
 |---|---|
-| `Right ⌥` *(удержание)* | **Push-to-Talk:** говорите, пока зажата клавиша; отпустите — текст вставится |
-| `Right ⌥` + `Space` | Зафиксировать активную Push-to-Talk запись в режим **Hands-Free** |
-| `⌥ Space` | **Hands-Free (Toggle):** начать / завершить диктовку (завершить также можно одиночным тапом модификатора или кнопкой `✓`) |
-| `Esc` | Отменить текущую диктовку без вставки текста (можно отключить в настройках) |
-| `⌘ ⇧ D` | Начать / остановить диктовку из меню-бара |
-| `⌘ ,` | Открыть окно настроек (**Settings**) |
+| `Right ⌥` *(hold)* | **Push-to-Talk:** hold to speak, release to insert text |
+| `Right ⌥` + `Space` | Lock active Push-to-Talk recording into **Hands-Free** mode |
+| `⌥ Space` | **Hands-Free (Toggle):** start/finish dictation (can also finish with a single modifier tap or `✓`) |
+| `Esc` | Cancel current dictation without pasting (optional, configurable in Settings) |
+| `⌘ ⇧ D` | Start / stop dictation from the Menu Bar |
+| `⌘ ,` | Open **Settings** |
 
 ---
 
-## Приватность
+## Privacy
 
-- **Аудио не покидает ваш Mac:** распознавание речи (`tinyasr` INT4 `en-ru-uk`), детектор речи (`silero_vad`), автоопределение языка (`tinylid`), расстановка абзацев (`tinypar`) и диаризация спикеров (CoreML WeSpeaker) работают **100% локально**.
-- История диктовок, созвоны, словарь, правила автозамен и голосовые профили хранятся в локальной базе SQLite в `~/Library/Application Support/MeMeet/`.
-- Внешние запросы выполняются **только** если вы явно включили `Hybrid Cloud API` для генерации конспектов или полировки текста; API-ключи хранятся в системном **macOS Keychain**.
+- **Audio never leaves your Mac:** speech recognition (`tinyasr` INT4 `en-ru-uk`), VAD (`silero_vad`), language detection (`tinylid`), paragraphing (`tinypar`), and speaker diarization (`CoreML WeSpeaker`) all run **100% locally on-device**.
+- Dictation history, meetings, transcripts, chats, personal dictionary, correction rules, and voice profiles are stored locally in SQLite at `~/Library/Application Support/MeMeet/`.
+- Network requests are only made if you explicitly enable **Hybrid Cloud API** for LLM summaries, meeting chat, or dictation polishing; API keys are stored in **macOS Keychain**.
 
 ---
 
-## Сборка из исходников
+## Building from Source
 
-Требования: macOS 14+, Apple Silicon или Intel (`x86_64`), Xcode / Swift 6+, Rust (`cargo`).
+Requirements: macOS 14+, Apple Silicon or Intel (`x86_64`), Xcode / Swift 6+, Rust (`cargo`).
 
 ```bash
-# 1. Собрать libtinyasr.a (с патчем расширенного лимита контекстных фраз)
+# 1. Build libtinyasr.a (with extended context-phrase limit patch)
 ./scripts/build-tinyasr.sh
 
-# 2. Скачать локальные модели ASR / VAD / LID / Diarization (~58 МБ)
+# 2. Download local ASR / VAD / LID / Diarization models (~58 MB)
 ./scripts/download-models.sh
 
-# 3. Запустить юнит-тесты ядра
+# 3. Run unit tests
 swift test
 
-# 4. Собрать готовый MeMeet.app и запустить
+# 4. Build MeMeet.app and launch
 ./scripts/bundle-app.sh
 open build/MeMeet.app
 ```
 
-Чтобы собрать релизные артефакты (`.dmg`, `.zip` и `SHA256SUMS.txt`) с ad-hoc подписью для публикации:
+To package reproducible macOS release artifacts (`.dmg`, `.zip`, and `SHA256SUMS.txt`) with ad-hoc signing:
 
 ```bash
 ./scripts/package-release.sh 0.1.0
 ```
 
-Подробная архитектура и технические детали описаны в [PLAN.md](PLAN.md).
+See [PLAN.md](PLAN.md) for the detailed architecture and roadmap.
 
 ---
 
-## Лицензия
+## License
 
-Проект использует [tinyasr](https://github.com/dkaraush/tinyasr) (GPLv3), поэтому распространяется под совместимой лицензией **GNU GPL v3.0 or later**.
+MeMeet uses [tinyasr](https://github.com/dkaraush/tinyasr) (GPLv3) and is therefore licensed under the compatible **GNU GPL v3.0 or later**.

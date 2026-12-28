@@ -71,7 +71,7 @@ public final class SpeakerDiarizer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        // Short interjections ("угу", "да") inherit the last active remote speaker instead of spawning noise clusters.
+        // Short interjections ("yeah", "uh-huh") inherit the last active remote speaker instead of spawning noise clusters.
         guard let emb = embedding, !emb.isEmpty else {
             return lastAssignment ?? defaultFirstSpeaker()
         }
@@ -131,7 +131,7 @@ public final class SpeakerDiarizer: @unchecked Sendable {
         let num = nextSpeakerNumber
         nextSpeakerNumber += 1
         let cid = "spk_\(num)"
-        let label = "Собеседник \(num)"
+        let label = L10n.tr("Speaker \(num)", ru: "Собеседник \(num)")
         clusters.append(OnlineCluster(id: cid, label: label, profileId: nil, centroid: emb, count: 1))
         let assigned = SpeakerAssignment(clusterId: cid, label: label, profileId: nil, confidence: 1.0)
         lastAssignment = assigned
@@ -209,7 +209,9 @@ public final class SpeakerDiarizer: @unchecked Sendable {
                 let idx = anonymousIndex
                 anonymousIndex += 1
                 clusterId = "spk_\(idx)"
-                label = groups.count == 1 ? "Собеседник" : "Собеседник \(idx)"
+                label = groups.count == 1
+                    ? L10n.tr("Speaker", ru: "Собеседник")
+                    : L10n.tr("Speaker \(idx)", ru: "Собеседник \(idx)")
                 profileId = nil
             }
 
@@ -245,7 +247,7 @@ public final class SpeakerDiarizer: @unchecked Sendable {
         if let first = clusters.first {
             return SpeakerAssignment(clusterId: first.id, label: first.label, profileId: first.profileId)
         }
-        return SpeakerAssignment(clusterId: "spk_1", label: "Собеседник 1", profileId: nil)
+        return SpeakerAssignment(clusterId: "spk_1", label: L10n.tr("Speaker 1", ru: "Собеседник 1"), profileId: nil)
     }
 
     private func bestMatchingProfile(for embedding: [Float], in profiles: [SpeakerProfile]) -> (profile: SpeakerProfile, similarity: Float)? {

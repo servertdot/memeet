@@ -40,7 +40,7 @@ cat > "$CONTENTS/Info.plist" << EOF
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
-    <string>ru</string>
+    <string>en</string>
     <key>CFBundleExecutable</key>
     <string>MeMeet</string>
     <key>CFBundleIdentifier</key>
@@ -62,9 +62,9 @@ cat > "$CONTENTS/Info.plist" << EOF
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>MeMeet использует микрофон для локальной голосовой диктовки и расшифровки созвонов через tinyasr.</string>
+    <string>MeMeet uses the microphone for local voice dictation and meeting transcription with tinyasr.</string>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>MeMeet использует системный звук для расшифровки речи собеседников на созвонах.</string>
+    <string>MeMeet uses system audio to transcribe remote speakers during meetings.</string>
 </dict>
 </plist>
 EOF

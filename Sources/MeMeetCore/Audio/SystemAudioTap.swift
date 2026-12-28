@@ -15,17 +15,35 @@ public enum SystemAudioTapError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .unsupportedOS:
-            return "Захват системного звука требует macOS 14.2 или новее."
+            return L10n.tr(
+                "System audio capture requires macOS 14.2 or later.",
+                ru: "Захват системного звука требует macOS 14.2 или новее."
+            )
         case .tapCreationFailed(let s):
-            return "Не удалось создать Core Audio Process Tap (OSStatus \(s)). Проверьте разрешение System Audio Recording в Системных настройках."
+            return L10n.tr(
+                "Failed to create Core Audio Process Tap (OSStatus \(s)). Check System Audio Recording permission in System Settings.",
+                ru: "Не удалось создать Core Audio Process Tap (OSStatus \(s)). Проверьте разрешение System Audio Recording в Системных настройках."
+            )
         case .aggregateCreationFailed(let s):
-            return "Не удалось создать агрегатное аудиоустройство (OSStatus \(s))."
+            return L10n.tr(
+                "Failed to create aggregate audio device (OSStatus \(s)).",
+                ru: "Не удалось создать агрегатное аудиоустройство (OSStatus \(s))."
+            )
         case .formatUnavailable(let s):
-            return "Не удалось прочитать аудиоформат системного потока (OSStatus \(s))."
+            return L10n.tr(
+                "Failed to read system audio stream format (OSStatus \(s)).",
+                ru: "Не удалось прочитать аудиоформат системного потока (OSStatus \(s))."
+            )
         case .ioProcFailed(let s):
-            return "Не удалось подключить обработчик системного аудио (OSStatus \(s))."
+            return L10n.tr(
+                "Failed to attach system audio IO handler (OSStatus \(s)).",
+                ru: "Не удалось подключить обработчик системного аудио (OSStatus \(s))."
+            )
         case .startFailed(let s):
-            return "Не удалось запустить захват системного звука (OSStatus \(s))."
+            return L10n.tr(
+                "Failed to start system audio capture (OSStatus \(s)).",
+                ru: "Не удалось запустить захват системного звука (OSStatus \(s))."
+            )
         }
     }
 }

@@ -37,7 +37,10 @@ private final class ASRSessionWorker: @unchecked Sendable {
     func loadModels(completion: @escaping @Sendable (Result<(TinyASREngine, String, Bool), Error>) -> Void) {
         queue.async {
             guard let paths = ModelManager.locateModels() else {
-                completion(.failure(TinyASRError.modelNotFound("Запустите scripts/download-models.sh для загрузки en-ru-uk.tzf и silero_vad.onnx")))
+                completion(.failure(TinyASRError.modelNotFound(L10n.tr(
+                    "Run scripts/download-models.sh to download en-ru-uk.tzf and silero_vad.onnx",
+                    ru: "Запустите scripts/download-models.sh для загрузки en-ru-uk.tzf и silero_vad.onnx"
+                ))))
                 return
             }
             do {
@@ -167,7 +170,10 @@ private final class ASRSessionWorker: @unchecked Sendable {
     ) {
         queue.async {
             guard let engine = self.engine else {
-                completion(.failure(TinyASRError.invalidState("Модель tinyasr ещё не загружена")))
+                completion(.failure(TinyASRError.invalidState(L10n.tr(
+                    "tinyasr model is not loaded yet",
+                    ru: "Модель tinyasr ещё не загружена"
+                ))))
                 return
             }
             do {
@@ -363,6 +369,7 @@ final class AppState: ObservableObject {
     @Published var isSendingChatMessage: Bool = false
     @Published var chatError: String?
     @Published var llmConnectionStatus: String?
+    @Published var llmConnectionSucceeded: Bool = false
     @Published var isTestingLLMConnection: Bool = false
 
     // Permissions
@@ -370,6 +377,9 @@ final class AppState: ObservableObject {
     @Published var hasAccessibilityPermission: Bool = false
 
     // Persisted user preferences
+    @Published var appLanguage: AppLanguage {
+        didSet { L10n.language = appLanguage }
+    }
     @Published var languageMode: LanguageMode {
         didSet { UserDefaults.standard.set(languageMode.rawValue, forKey: "memeet.languageMode") }
     }
@@ -445,6 +455,12 @@ final class AppState: ObservableObject {
 
     init(previewMode: Bool = false) {
         let ud = UserDefaults.standard
+        if previewMode {
+            L10n.language = .english
+            self.appLanguage = .english
+        } else {
+            self.appLanguage = L10n.language
+        }
         self.languageMode = LanguageMode(rawValue: ud.string(forKey: "memeet.languageMode") ?? "") ?? .auto
         self.pushToTalkHotkey = Self.loadHotkey(key: "memeet.hotkey.pushToTalk", fallback: .defaultPushToTalk)
         self.toggleHotkey = Self.loadHotkey(key: "memeet.hotkey.toggle", fallback: .defaultToggle)
@@ -475,11 +491,11 @@ final class AppState: ObservableObject {
                 DictationRecord(
                     id: 1,
                     title: "Dictation 18:10",
-                    rawText: "Смотри, появился пакетик Tiny ASR от команды Telegram. Я использую приложение Гранула, оно потихонечку учится.",
-                    finalText: "Смотри, появился пакетик TinyASR от команды Telegram. Я использую приложение Granola, оно потихонечку учится.",
+                    rawText: "Check this out, the Telegram team released Tiny ASR. I also use Granola and it gradually learns my vocabulary.",
+                    finalText: "Check this out, the Telegram team released TinyASR. I also use Granola and it gradually learns my vocabulary.",
                     appName: "Telegram",
                     appBundleId: "ru.keepcoder.Telegram",
-                    language: "ru",
+                    language: "en",
                     durationMs: 14_200,
                     contextPhrasesCount: 18,
                     appliedCorrectionsCount: 2,
@@ -488,11 +504,11 @@ final class AppState: ObservableObject {
                 DictationRecord(
                     id: 2,
                     title: "Dictation 17:42",
-                    rawText: "Нужно поднять локальный Core Audio Process Tap на следующем этапе, чтобы разделять микрофон и системный звук.",
-                    finalText: "Нужно поднять локальный Core Audio Process Tap на следующем этапе, чтобы разделять микрофон и системный звук.",
+                    rawText: "Next up, let's wire native Core Audio Process Tap so we separate microphone and system audio with zero virtual drivers.",
+                    finalText: "Next up, let's wire native Core Audio Process Tap so we separate microphone and system audio with zero virtual drivers.",
                     appName: "Cursor",
                     appBundleId: "com.todesktop.230313mzl4w4u92",
-                    language: "ru",
+                    language: "en",
                     durationMs: 9_600,
                     contextPhrasesCount: 14,
                     appliedCorrectionsCount: 0,
@@ -519,50 +535,89 @@ final class AppState: ObservableObject {
                     title: "Product Sync · TinyASR",
                     startedAt: now.addingTimeInterval(-1800),
                     endedAt: now.addingTimeInterval(-320),
-                    language: "ru",
-                    contextHint: "Саша, Дима, MeMeet, Core Audio Process Tap, Ollama",
+                    language: "en",
+                    contextHint: "Alex, Sam, MeMeet, Core Audio Process Tap, Ollama",
                     summaryMarkdown: """
-                    ## Краткое резюме
-                    Обсудили архитектуру MeMeet на базе локального движка TinyASR и переход на двухканальную запись созвонов.
+                    Tested dual-channel meeting recording via Core Audio Process Tap and on-device speaker diarization with CoreML WeSpeaker. All utterances separated cleanly between Me, Alex, and Speaker 2.
 
-                    ## Ключевые решения
-                    - Используем нативный Core Audio Process Tap без BlackHole и без прав на запись экрана.
-                    - Делаем независимый выбор Offline LLM (Ollama / MLX) и Hybrid Cloud API.
+                    ## Key Decisions
+                    - Use native **Core Audio Process Tap** without installing BlackHole or requesting Screen Recording permission.
+                    - Store 256-dim voiceprints in local SQLite for automatic speaker recognition on future calls.
 
                     ## Action Items
-                    - **Я**: Проверить качество разделения «Я / Собеседник» на реальном созвоне.
-                    - **Собеседник**: Подготовить список терминов для словаря проекта.
+                    - [ ] **Me:** Rename "Speaker 2" to "Sam" and click "Remember voice".
+                    - [ ] **Alex:** Verify recognition quality in a noisy room with AirPods.
+
+                    ## Details & Context
+                    - Average `tinyasr` INT4 latency on Apple Silicon stays under `40 ms`.
                     """,
                     status: .completed,
                     durationMs: 1_480_000,
                     segmentCount: 4,
-                    previewText: "Привет! Давай протестируем двухканальную запись в MeMeet..."
+                    previewText: "Hey! Let's test dual-channel recording and diarization in MeMeet..."
                 ),
                 MeetingRecord(
                     id: 2,
                     title: "Design Review 14:00",
                     startedAt: now.addingTimeInterval(-86_400),
                     endedAt: now.addingTimeInterval(-84_600),
-                    language: "ru",
+                    language: "en",
                     contextHint: "UI, NavigationSplitView, HUD",
                     summaryMarkdown: "",
                     status: .completed,
                     durationMs: 1_800_000,
                     segmentCount: 2,
-                    previewText: "Сделали тонкий хедер и два отдельных хоткея для диктовки."
+                    previewText: "Refined the compact header and separated Push-to-Talk and Hands-Free hotkeys."
                 )
             ]
             self.selectedMeetingId = 1
             self.isDiarizationReady = true
             self.speakerProfiles = [
-                SpeakerProfile(id: 1, name: "Саша", centroid: [Float](repeating: 0.06, count: 256), sampleCount: 12, notes: "Product / Tech Lead"),
-                SpeakerProfile(id: 2, name: "Дима", centroid: [Float](repeating: -0.06, count: 256), sampleCount: 7, notes: "iOS / Audio")
+                SpeakerProfile(id: 1, name: "Alex", centroid: [Float](repeating: 0.06, count: 256), sampleCount: 12, notes: "Product / Tech Lead"),
+                SpeakerProfile(id: 2, name: "Sam", centroid: [Float](repeating: -0.06, count: 256), sampleCount: 7, notes: "macOS / Audio")
             ]
             self.activeMeetingSegments = [
-                MeetingSegment(id: 1, meetingId: 1, channel: .me, speakerClusterId: "me", speakerLabel: "Я", startSec: 3.2, endSec: 9.8, rawText: "Привет! Давай протестируем двухканальную запись и диаризацию в MeMeet."),
-                MeetingSegment(id: 2, meetingId: 1, channel: .remote, speakerClusterId: "profile_1", speakerProfileId: 1, speakerLabel: "Саша", startSec: 10.4, endSec: 18.9, rawText: "Да, отлично слышно! Круто, что системный звук захватывается через Core Audio Process Tap без BlackHole."),
-                MeetingSegment(id: 3, meetingId: 1, channel: .remote, speakerClusterId: "spk_2", speakerLabel: "Собеседник 2", startSec: 19.6, endSec: 27.1, rawText: "А я подключился вторым — проверь, выделит ли WeSpeaker меня отдельным цветом и даст запомнить голос."),
-                MeetingSegment(id: 4, meetingId: 1, channel: .me, speakerClusterId: "me", speakerLabel: "Я", startSec: 28.0, endSec: 35.4, rawText: "Ага, всё разделилось! Сейчас кликну по «Собеседник 2», подпишу «Дима» и нажму «Запомнить голос».")
+                MeetingSegment(id: 1, meetingId: 1, channel: .me, speakerClusterId: "me", speakerLabel: "Me", startSec: 3.2, endSec: 9.8, rawText: "Hey! Let's test dual-channel recording and speaker diarization in MeMeet."),
+                MeetingSegment(id: 2, meetingId: 1, channel: .remote, speakerClusterId: "profile_1", speakerProfileId: 1, speakerLabel: "Alex", startSec: 10.4, endSec: 18.9, rawText: "Sounds crystal clear! Love that system audio is captured via Core Audio Process Tap without BlackHole."),
+                MeetingSegment(id: 3, meetingId: 1, channel: .remote, speakerClusterId: "spk_2", speakerLabel: "Speaker 2", startSec: 19.6, endSec: 27.1, rawText: "I just joined second — check if WeSpeaker highlights me in a separate color and lets you save my voice."),
+                MeetingSegment(id: 4, meetingId: 1, channel: .me, speakerClusterId: "me", speakerLabel: "Me", startSec: 28.0, endSec: 35.4, rawText: "Yep, everything split cleanly! I'll click \"Speaker 2\", label it \"Sam\", and save the voice profile.")
+            ]
+            let previewThread = MeetingChatThread(
+                id: 1,
+                meetingId: 1,
+                title: "What are the action items?",
+                createdAt: now.addingTimeInterval(-120),
+                updatedAt: now.addingTimeInterval(-60)
+            )
+            self.activeMeetingChatThreads = [previewThread]
+            self.selectedChatThreadId = previewThread.id
+            self.activeChatMessages = [
+                MeetingChatMessage(
+                    id: 1,
+                    meetingId: 1,
+                    threadId: previewThread.id,
+                    role: .user,
+                    text: "What are the action items and key technical decisions from this call?",
+                    createdAt: now.addingTimeInterval(-110)
+                ),
+                MeetingChatMessage(
+                    id: 2,
+                    meetingId: 1,
+                    threadId: previewThread.id,
+                    role: .assistant,
+                    text: """
+                    Here are the main takeaways from **Product Sync · TinyASR**:
+
+                    ## Key Decisions
+                    - Capture remote audio natively with **Core Audio Process Tap** (no BlackHole driver or Screen Recording permission).
+                    - Save 256-dim **WeSpeaker** voiceprints locally in SQLite so returning colleagues are recognized automatically.
+
+                    ## Action Items
+                    - [ ] **Me** (`00:28`): Rename **Speaker 2** to **Sam** and enable *Remember voice*.
+                    - [ ] **Alex**: Test dictation accuracy with AirPods in a noisy room.
+                    """,
+                    createdAt: now.addingTimeInterval(-95)
+                )
             ]
             self.dictionaryTerms = [
                 DictionaryTerm(id: 1, phrase: "TinyASR", usageCount: 6, source: .autoEdit),
@@ -570,10 +625,10 @@ final class AppState: ObservableObject {
                 DictionaryTerm(id: 3, phrase: "MeMeet", usageCount: 3, source: .manual)
             ]
             self.correctionPairs = [
-                CorrectionPair(id: 1, wrongText: "Гранула", rightText: "Granola", confirmCount: 3),
-                CorrectionPair(id: 2, wrongText: "с пещеркой нишен", rightText: "speech recognition", confirmCount: 2)
+                CorrectionPair(id: 1, wrongText: "Tiny ASR", rightText: "TinyASR", confirmCount: 3),
+                CorrectionPair(id: 2, wrongText: "hatkeys", rightText: "hotkeys", confirmCount: 2)
             ]
-            self.lastLearningBanner = "Гранула → Granola, Тини АСР → TinyASR"
+            self.lastLearningBanner = "Tiny ASR → TinyASR, hatkeys → hotkeys"
             return
         }
 
@@ -595,6 +650,10 @@ final class AppState: ObservableObject {
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
             ducker.restore()
         }
+    }
+
+    func tr(_ en: String, ru: String) -> String {
+        appLanguage == .russian ? ru : en
     }
 
     var isEngineReady: Bool {
@@ -698,7 +757,7 @@ final class AppState: ObservableObject {
     var primaryHotkeySummary: String {
         if let t = toggleHotkey { return t.displayString }
         if let p = pushToTalkHotkey { return p.displayString }
-        return "не назначен"
+        return tr("Not set", ru: "не назначен")
     }
 
     private func configureCallbacks() {
@@ -869,13 +928,14 @@ final class AppState: ObservableObject {
 
     func createNewChatThread(for meetingId: Int64) {
         chatError = nil
-        if let database, let created = try? database.createChatThread(meetingId: meetingId, title: "New Chat") {
+        let defaultTitle = tr("New Chat", ru: "Новый чат")
+        if let database, let created = try? database.createChatThread(meetingId: meetingId, title: defaultTitle) {
             activeMeetingChatThreads.insert(created, at: 0)
             selectedChatThreadId = created.id
             activeChatMessages = []
         } else {
             let localId = Int64(Date().timeIntervalSince1970 * 1000)
-            let created = MeetingChatThread(id: localId, meetingId: meetingId, title: "New Chat")
+            let created = MeetingChatThread(id: localId, meetingId: meetingId, title: defaultTitle)
             activeMeetingChatThreads.insert(created, at: 0)
             selectedChatThreadId = created.id
             activeChatMessages = []
@@ -906,22 +966,26 @@ final class AppState: ObservableObject {
             ? llmConfig.meetingSummaryMode
             : llmConfig.dictationMode
         guard activeMode != .off else {
-            chatError = "Подключите модель (Offline LLM или Hybrid Cloud API) в Settings → AI и модели."
+            chatError = tr(
+                "Configure a model (Offline LLM or Hybrid Cloud API) in Settings → AI & Models.",
+                ru: "Подключите модель (Offline LLM или Hybrid Cloud API) в Settings → AI и модели."
+            )
             return
         }
 
         // Ensure we have an active chat thread for this meeting
+        let defaultTitle = tr("New Chat", ru: "Новый чат")
         let threadId: Int64
         if let existingId = selectedChatThreadId,
            activeMeetingChatThreads.contains(where: { $0.id == existingId && $0.meetingId == meeting.id }) {
             threadId = existingId
-        } else if let database, let created = try? database.createChatThread(meetingId: meeting.id, title: "New Chat") {
+        } else if let database, let created = try? database.createChatThread(meetingId: meeting.id, title: defaultTitle) {
             activeMeetingChatThreads.insert(created, at: 0)
             selectedChatThreadId = created.id
             threadId = created.id
         } else {
             let fallbackId = Int64(Date().timeIntervalSince1970 * 1000)
-            let created = MeetingChatThread(id: fallbackId, meetingId: meeting.id, title: "New Chat")
+            let created = MeetingChatThread(id: fallbackId, meetingId: meeting.id, title: defaultTitle)
             activeMeetingChatThreads.insert(created, at: 0)
             selectedChatThreadId = fallbackId
             threadId = fallbackId
@@ -929,7 +993,7 @@ final class AppState: ObservableObject {
 
         // Auto-title the thread from the first user prompt
         if let idx = activeMeetingChatThreads.firstIndex(where: { $0.id == threadId }),
-           activeMeetingChatThreads[idx].title == "New Chat" {
+           (activeMeetingChatThreads[idx].title == "New Chat" || activeMeetingChatThreads[idx].title == "Новый чат") {
             let shortTitle = String(prompt.prefix(44)) + (prompt.count > 44 ? "…" : "")
             activeMeetingChatThreads[idx].title = shortTitle
             try? database?.updateChatThreadTitle(id: threadId, title: shortTitle)
@@ -1028,11 +1092,11 @@ final class AppState: ObservableObject {
     func startDictation(trigger: DictationTrigger = .handsFree) {
         guard dictationPhase == .idle else { return }
         if isMeetingRecording {
-            showHUDToast("Сначала остановите запись созвона")
+            showHUDToast(tr("Stop meeting recording first", ru: "Сначала остановите запись созвона"))
             return
         }
         guard isEngineReady else {
-            showHUDToast("Модель tinyasr ещё загружается…")
+            showHUDToast(tr("tinyasr model is still loading…", ru: "Модель tinyasr ещё загружается…"))
             return
         }
 
@@ -1047,7 +1111,7 @@ final class AppState: ObservableObject {
                     if granted {
                         self.startDictationInternal()
                     } else {
-                        self.showHUDToast("Нужен доступ к микрофону")
+                        self.showHUDToast(self.tr("Microphone access required", ru: "Нужен доступ к микрофону"))
                     }
                 }
             }
@@ -1210,7 +1274,8 @@ final class AppState: ObservableObject {
         let bundleId = snapshot.appBundleId.isEmpty ? nil : snapshot.appBundleId
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm"
-        let title = "Dictation \(formatter.string(from: Date()))"
+        let timeStr = formatter.string(from: Date())
+        let title = tr("Dictation \(timeStr)", ru: "Диктовка \(timeStr)")
 
         let record = DictationRecord(
             title: title,
@@ -1247,13 +1312,13 @@ final class AppState: ObservableObject {
                 }
             } else {
                 // Fallback: copied to clipboard -> notify in the HUD spot
-                showHUDToast("Текст скопирован в буфер")
+                showHUDToast(tr("Copied to clipboard", ru: "Текст скопирован в буфер"))
             }
         } else {
             // No editable input focused (or auto-paste disabled) -> copy to clipboard and show compact HUD pill
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(finalText, forType: .string)
-            showHUDToast("Текст скопирован в буфер")
+            showHUDToast(tr("Copied to clipboard", ru: "Текст скопирован в буфер"))
         }
     }
 
@@ -1273,7 +1338,7 @@ final class AppState: ObservableObject {
             cancelDictation()
         }
         guard let engine = asrWorker.currentEngine() else {
-            showHUDToast("Модель tinyasr ещё загружается…")
+            showHUDToast(tr("tinyasr model is still loading…", ru: "Модель tinyasr ещё загружается…"))
             return
         }
 
@@ -1285,7 +1350,7 @@ final class AppState: ObservableObject {
                     if granted {
                         self.startMeetingInternal(engine: engine)
                     } else {
-                        self.showHUDToast("Нужен доступ к микрофону")
+                        self.showHUDToast(self.tr("Microphone access required", ru: "Нужен доступ к микрофону"))
                     }
                 }
             }
@@ -1300,9 +1365,16 @@ final class AppState: ObservableObject {
 
         let df = DateFormatter()
         df.dateFormat = "HH:mm"
-        let title = "Meeting \(df.string(from: Date()))"
+        let timeStr = df.string(from: Date())
+        let title = tr("Meeting \(timeStr)", ru: "Созвон \(timeStr)")
         let hint = preMeetingContextHint.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lang = languageMode == .en ? "en" : "ru"
+        let lang: String = {
+            switch languageMode {
+            case .en: return "en"
+            case .ru: return "ru"
+            case .auto: return appLanguage == .russian ? "ru" : "en"
+            }
+        }()
 
         let newMeeting = MeetingRecord(
             title: title,
@@ -1356,7 +1428,10 @@ final class AppState: ObservableObject {
             }
         } catch {
             try? database.deleteMeeting(id: saved.id)
-            showHUDToast("Не удалось начать запись созвона: \(error.localizedDescription)")
+            showHUDToast(tr(
+                "Failed to start meeting recording: \(error.localizedDescription)",
+                ru: "Не удалось начать запись созвона: \(error.localizedDescription)"
+            ))
         }
     }
 
@@ -1462,7 +1537,7 @@ final class AppState: ObservableObject {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let database else { return }
         try? database.renameMeetingChannelSpeaker(meetingId: meetingId, channel: channel, newLabel: trimmed)
-        if trimmed != "Я" && trimmed != "Собеседник" {
+        if trimmed != "Я" && trimmed != "Собеседник" && trimmed != "Me" && trimmed != "Speaker" {
             _ = try? database.upsertTerm(phrase: trimmed, source: .manual)
         }
         reloadData()
@@ -1492,12 +1567,12 @@ final class AppState: ObservableObject {
                 targetLabel: trimmed,
                 targetProfileId: pid
             )
-            showHUDToast("Голос «\(trimmed)» сохранён в People")
+            showHUDToast(tr("Voice \"\(trimmed)\" saved to People", ru: "Голос «\(trimmed)» сохранён в People"))
         } else {
             try? database.renameSpeakerCluster(meetingId: meetingId, clusterId: clusterId, newLabel: trimmed)
         }
 
-        if trimmed != "Я" && !trimmed.hasPrefix("Собеседник") {
+        if trimmed != "Я" && trimmed != "Me" && !trimmed.hasPrefix("Собеседник") && !trimmed.hasPrefix("Speaker") {
             _ = try? database.upsertTerm(phrase: trimmed, source: .manual)
         }
         reloadData()
@@ -1571,11 +1646,17 @@ final class AppState: ObservableObject {
         guard !isGeneratingSummary else { return }
         let segments = (try? database?.fetchMeetingSegments(meetingId: meeting.id)) ?? activeMeetingSegments
         guard !segments.isEmpty else {
-            summaryError = "В созвоне пока нет реплик для генерации конспекта."
+            summaryError = tr(
+                "No transcript segments yet to generate a summary.",
+                ru: "В созвоне пока нет реплик для генерации конспекта."
+            )
             return
         }
         guard llmConfig.meetingSummaryMode != .off else {
-            summaryError = "Выберите режим Offline LLM или Hybrid Cloud API в Settings → AI."
+            summaryError = tr(
+                "Select Offline LLM or Hybrid Cloud API in Settings → AI & Models.",
+                ru: "Выберите режим Offline LLM или Hybrid Cloud API в Settings → AI и модели."
+            )
             return
         }
 
@@ -1614,7 +1695,7 @@ final class AppState: ObservableObject {
             lines.append("---")
             lines.append("")
         }
-        lines.append("## Transcript")
+        lines.append("## \(tr("Transcript", ru: "Транскрипт"))")
         lines.append("")
         for seg in segments {
             lines.append("- **[\(LLMService.formatTimestamp(seg.startSec))] \(seg.speakerLabel):** \(seg.displayText)")
@@ -1626,13 +1707,13 @@ final class AppState: ObservableObject {
         let md = exportMeetingMarkdown(meeting: meeting)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(md, forType: .string)
-        showHUDToast("Скопировано в буфер обмена")
+        showHUDToast(tr("Copied to clipboard", ru: "Скопировано в буфер обмена"))
     }
 
     func exportMeetingToFile(meeting: MeetingRecord) {
         let md = exportMeetingMarkdown(meeting: meeting)
         let panel = NSSavePanel()
-        panel.title = "Экспорт документа"
+        panel.title = tr("Export Document", ru: "Экспорт документа")
         panel.canCreateDirectories = true
         let safeTitle = meeting.title
             .replacingOccurrences(of: "/", with: "-")
@@ -1648,9 +1729,12 @@ final class AppState: ObservableObject {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             try md.write(to: url, atomically: true, encoding: .utf8)
-            showHUDToast("Сохранено: \(url.lastPathComponent)")
+            showHUDToast(tr("Saved: \(url.lastPathComponent)", ru: "Сохранено: \(url.lastPathComponent)"))
         } catch {
-            showHUDToast("Ошибка сохранения: \(error.localizedDescription)", icon: "exclamationmark.triangle.fill")
+            showHUDToast(
+                tr("Save failed: \(error.localizedDescription)", ru: "Ошибка сохранения: \(error.localizedDescription)"),
+                icon: "exclamationmark.triangle.fill"
+            )
         }
     }
 
@@ -1658,6 +1742,7 @@ final class AppState: ObservableObject {
         guard !isTestingLLMConnection else { return }
         isTestingLLMConnection = true
         llmConnectionStatus = nil
+        llmConnectionSucceeded = false
         let cfg = llmConfig
         let apiKey = cloudAPIKey
         let service = llmService
@@ -1667,10 +1752,12 @@ final class AppState: ObservableObject {
             do {
                 let reply = try await service.testConnection(mode: mode, config: cfg, apiKey: apiKey)
                 self.isTestingLLMConnection = false
-                self.llmConnectionStatus = "Успешно: \(reply)"
+                self.llmConnectionSucceeded = true
+                self.llmConnectionStatus = self.tr("Success: \(reply)", ru: "Успешно: \(reply)")
             } catch {
                 self.isTestingLLMConnection = false
-                self.llmConnectionStatus = "Ошибка: \(error.localizedDescription)"
+                self.llmConnectionSucceeded = false
+                self.llmConnectionStatus = self.tr("Error: \(error.localizedDescription)", ru: "Ошибка: \(error.localizedDescription)")
             }
         }
     }
@@ -1679,14 +1766,14 @@ final class AppState: ObservableObject {
 
     func importAndTranscribeAudioFile() {
         let panel = NSOpenPanel()
-        panel.title = "Выберите аудиофайл для расшифровки"
+        panel.title = tr("Choose an audio file to transcribe", ru: "Выберите аудиофайл для расшифровки")
         panel.allowedContentTypes = [.wav, .mpeg4Audio, .mp3, .aiff]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
         guard isEngineReady else {
-            showHUDToast("Модель tinyasr ещё не загружена")
+            showHUDToast(tr("tinyasr model is not loaded yet", ru: "Модель tinyasr ещё не загружена"))
             return
         }
 
@@ -1698,7 +1785,7 @@ final class AppState: ObservableObject {
                 switch result {
                 case .success(let (raw, lang, durationMs)):
                     guard !raw.isEmpty else {
-                        self.showHUDToast("Речь в файле не обнаружена")
+                        self.showHUDToast(self.tr("No speech detected in file", ru: "Речь в файле не обнаружена"))
                         return
                     }
                     let pairs = (try? self.database?.fetchCorrections(onlyAutoApply: true)) ?? []
@@ -1707,7 +1794,7 @@ final class AppState: ObservableObject {
                         title: url.deletingPathExtension().lastPathComponent,
                         rawText: raw,
                         finalText: corrected.text,
-                        appName: "Imported File",
+                        appName: self.tr("Imported File", ru: "Импорт файла"),
                         language: lang,
                         durationMs: durationMs,
                         appliedCorrectionsCount: corrected.appliedCount
@@ -1718,7 +1805,10 @@ final class AppState: ObservableObject {
                         self.selectedSection = .dictations
                     }
                 case .failure(let error):
-                    self.showHUDToast("Ошибка файла: \(error.localizedDescription)")
+                    self.showHUDToast(self.tr(
+                        "File error: \(error.localizedDescription)",
+                        ru: "Ошибка файла: \(error.localizedDescription)"
+                    ))
                 }
             }
         }

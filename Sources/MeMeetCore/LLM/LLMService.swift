@@ -10,12 +10,21 @@ public enum LLMError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .disabled: return "LLM-обработка выключена в настройках."
-        case .missingAPIKey(let provider): return "Не задан API-ключ для \(provider)."
-        case .invalidURL(let u): return "Некорректный URL сервера: \(u)"
-        case .httpError(let code, let body): return "HTTP \(code): \(body.prefix(240))"
-        case .reasoningTruncated: return "Модель израсходовала лимит токенов на рассуждение (reasoning) и не вернула текст. Попробуйте не-reasoning модель или проверьте лимиты провайдера."
-        case .emptyResponse: return "Модель вернула пустой ответ."
+        case .disabled:
+            return L10n.tr("LLM processing is disabled in Settings.", ru: "LLM-обработка выключена в настройках.")
+        case .missingAPIKey(let provider):
+            return L10n.tr("API key is not set for \(provider).", ru: "Не задан API-ключ для \(provider).")
+        case .invalidURL(let u):
+            return L10n.tr("Invalid server URL: \(u)", ru: "Некорректный URL сервера: \(u)")
+        case .httpError(let code, let body):
+            return "HTTP \(code): \(body.prefix(240))"
+        case .reasoningTruncated:
+            return L10n.tr(
+                "The model exhausted its token limit on reasoning and returned no text. Try a non-reasoning model or increase provider limits.",
+                ru: "Модель израсходовала лимит токенов на рассуждение (reasoning) и не вернула текст. Попробуйте не-reasoning модель или проверьте лимиты провайдера."
+            )
+        case .emptyResponse:
+            return L10n.tr("The model returned an empty response.", ru: "Модель вернула пустой ответ.")
         }
     }
 }
@@ -50,7 +59,7 @@ public final class LLMService: @unchecked Sendable {
         You are an ultra-fast, faithful voice-dictation post-processor for Russian and English (including mixed Ru+En tech speech).
         Rules:
         1. Fix obvious speech-recognition typos, English technical terms/brands, punctuation, and capitalization.
-        2. Remove verbal fillers ("ээ", "мм", "ну типа") only if they are pure hesitation; preserve the speaker's exact meaning, language, and tone.
+        2. Remove verbal fillers ("um", "uh", "ээ", "мм", "ну типа") only if they are pure hesitation; preserve the speaker's exact meaning, language, and tone.
         3. NEVER add commentary, explanations, quotes, or prefixes. Return ONLY the cleaned text.
         """
         if !dictList.isEmpty {
@@ -96,22 +105,22 @@ public final class LLMService: @unchecked Sendable {
         }.joined(separator: "\n")
 
         let system = """
-        Ты — ассистент для конспектов созвонов (как Granola). Отвечай на основном языке созвона (обычно русский, сохраняя английские термины в оригинале).
-        Формат ответа (чистый Markdown, без воды):
-        1. Начни СРАЗУ с 2–3 лаконичных предложений о сути разговора — БЕЗ заголовка «Краткое резюме» или «Summary»!
-        2. Ниже добавь только те разделы, по которым реально было содержание (пустые разделы полностью пропускай):
-        ## Ключевые решения
+        You are a meeting notes assistant (like Granola). Write the summary in the primary language spoken in the meeting, keeping technical terms and proper names in their original spelling.
+        Output format (clean Markdown, concise, no fluff):
+        1. Start IMMEDIATELY with 2–3 concise sentences capturing the essence of the conversation — WITHOUT a "Summary" or "Overview" heading!
+        2. Below, include only the sections that actually have content from the transcript (omit empty sections completely), using headings in the meeting's language:
+        ## Key Decisions
         ## Action Items
-        (используй чеклист `- [ ] **Ответственный:** задача`)
-        ## Детали и контекст
-        Опирайся строго на факты из транскрипта, ничего не придумывай.
+        (use a checklist `- [ ] **Owner:** task`)
+        ## Details & Context
+        Rely strictly on facts from the transcript; never fabricate details.
         """
 
-        var user = "Встреча: \(title)\n"
+        var user = "Meeting: \(title)\n"
         if !contextHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            user += "Контекст / участники: \(contextHint)\n"
+            user += "Context / participants: \(contextHint)\n"
         }
-        user += "\nТранскрипт:\n\(transcript)"
+        user += "\nTranscript:\n\(transcript)"
 
         return try await complete(
             mode: config.meetingSummaryMode,
@@ -146,25 +155,25 @@ public final class LLMService: @unchecked Sendable {
         }.joined(separator: "\n")
 
         var system = """
-        Ты — умный AI-ассистент внутри приложения MeMeet. Ты отвечаешь на вопросы пользователя строго по содержанию конкретного созвона.
-        Правила:
-        1. Отвечай на языке вопроса пользователя (обычно русский), чётко, по делу, с аккуратным Markdown-форматированием.
-        2. Опирайся на факты и цитаты из транскрипта и заметок. Если какой-то информации в записи не было — честно скажи об этом, не выдумывай.
-        3. Когда ссылаешься на конкретный момент, можно коротко указывать спикера или таймкод.
+        You are a helpful AI assistant inside MeMeet. Answer the user's questions strictly based on the contents of this specific meeting.
+        Rules:
+        1. Reply in the language of the user's question, concisely and clearly, with clean Markdown formatting.
+        2. Ground every answer in facts and quotes from the transcript and notes. If something was not mentioned in the recording, say so honestly instead of guessing.
+        3. When referencing a specific moment, briefly cite the speaker or timestamp.
 
-        === ДАННЫЕ СОЗВОНА ===
-        Название: \(title)
+        === MEETING DATA ===
+        Title: \(title)
         """
         if !contextHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            system += "\nКонтекст / заметки: \(contextHint)"
+            system += "\nContext / notes: \(contextHint)"
         }
         if !summaryMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            system += "\n\nКонспект:\n\(summaryMarkdown)"
+            system += "\n\nSummary:\n\(summaryMarkdown)"
         }
         if !transcript.isEmpty {
-            system += "\n\nТранскрипт:\n\(transcript)"
+            system += "\n\nTranscript:\n\(transcript)"
         } else {
-            system += "\n\nТранскрипт пока пуст."
+            system += "\n\nTranscript is currently empty."
         }
 
         let turns = history.suffix(20).map { (role: $0.role.rawValue, content: $0.text) }
@@ -183,7 +192,7 @@ public final class LLMService: @unchecked Sendable {
         )
     }
 
-    /// Quick connectivity check for Settings ("Проверить подключение").
+    /// Quick connectivity check for Settings ("Test Connection").
     public func testConnection(mode: LLMProcessingMode, config: LLMConfiguration, apiKey: String) async throws -> String {
         let reply = try await complete(
             mode: mode,

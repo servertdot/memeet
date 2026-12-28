@@ -9,9 +9,15 @@ public enum SpeakerEmbedderError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .modelsMissing:
-            return "CoreML модели диаризации (FBank.mlmodelc / Embedding.mlmodelc) не найдены."
+            return L10n.tr(
+                "CoreML diarization models (FBank.mlmodelc / Embedding.mlmodelc) not found.",
+                ru: "CoreML модели диаризации (FBank.mlmodelc / Embedding.mlmodelc) не найдены."
+            )
         case .predictionFailed(let msg):
-            return "Ошибка извлечения голосового эмбеддинга: \(msg)"
+            return L10n.tr(
+                "Failed to extract speaker embedding: \(msg)",
+                ru: "Ошибка извлечения голосового эмбеддинга: \(msg)"
+            )
         }
     }
 }

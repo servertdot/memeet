@@ -52,30 +52,46 @@ struct MenuBarContentView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Button(appState.dictationPhase == .recording ? "Остановить диктовку" : "Начать диктовку (\(appState.primaryHotkeySummary))") {
+        Button(
+            appState.dictationPhase == .recording
+                ? appState.tr("Stop Dictation", ru: "Остановить диктовку")
+                : appState.tr("Start Dictation (\(appState.primaryHotkeySummary))", ru: "Начать диктовку (\(appState.primaryHotkeySummary))")
+        ) {
             appState.toggleDictation()
         }
         .keyboardShortcut("d", modifiers: [.command, .shift])
 
-        Button(appState.isMeetingRecording ? "Остановить запись созвона" : "Записать созвон (Я + Собеседник)") {
+        Button(
+            appState.isMeetingRecording
+                ? appState.tr("Stop Meeting Recording", ru: "Остановить запись созвона")
+                : appState.tr("Record Meeting (Me + Speaker)", ru: "Записать созвон (Я + Собеседник)")
+        ) {
             appState.toggleMeetingRecording()
             openWindow(id: "main")
             NSApp.activate(ignoringOtherApps: true)
         }
 
         if appState.isMeetingRecording {
-            Button(appState.isMeetingPaused ? "Продолжить запись созвона" : "Пауза записи созвона") {
+            Button(
+                appState.isMeetingPaused
+                    ? appState.tr("Resume Meeting Recording", ru: "Продолжить запись созвона")
+                    : appState.tr("Pause Meeting Recording", ru: "Пауза записи созвона")
+            ) {
                 appState.toggleMeetingPause()
             }
 
-            Button(appState.showMeetingOverlay ? "Скрыть плавающий оверлей" : "Показать плавающий оверлей") {
+            Button(
+                appState.showMeetingOverlay
+                    ? appState.tr("Hide Floating Overlay", ru: "Скрыть плавающий оверлей")
+                    : appState.tr("Show Floating Overlay", ru: "Показать плавающий оверлей")
+            ) {
                 appState.showMeetingOverlay.toggle()
             }
         }
 
         Divider()
 
-        Menu("Язык: \(appState.languageMode.displayName)") {
+        Menu(appState.tr("Speech Language: \(appState.languageMode.displayName)", ru: "Язык речи: \(appState.languageMode.displayName)")) {
             ForEach(LanguageMode.allCases) { mode in
                 Button {
                     appState.languageMode = mode
@@ -89,12 +105,12 @@ struct MenuBarContentView: View {
             }
         }
 
-        Button("Открыть MeMeet") {
+        Button(appState.tr("Open MeMeet", ru: "Открыть MeMeet")) {
             openWindow(id: "main")
             NSApp.activate(ignoringOtherApps: true)
         }
 
-        Button("Настройки…") {
+        Button(appState.tr("Settings…", ru: "Настройки…")) {
             openWindow(id: "settings")
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -102,13 +118,16 @@ struct MenuBarContentView: View {
 
         Divider()
 
-        Text("Словарь: \(appState.dictionaryTerms.count) · Авто-замен: \(appState.correctionPairs.count)")
+        Text(appState.tr(
+            "Dictionary: \(appState.dictionaryTerms.count) · Corrections: \(appState.correctionPairs.count)",
+            ru: "Словарь: \(appState.dictionaryTerms.count) · Авто-замен: \(appState.correctionPairs.count)"
+        ))
             .font(.caption)
             .foregroundStyle(.secondary)
 
         Divider()
 
-        Button("Выйти из MeMeet") {
+        Button(appState.tr("Quit MeMeet", ru: "Выйти из MeMeet")) {
             NSApp.terminate(nil)
         }
         .keyboardShortcut("q")
@@ -121,7 +140,7 @@ struct MeMeetCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .appSettings) {
-            Button("Settings…") {
+            Button(appState.tr("Settings…", ru: "Настройки…")) {
                 openWindow(id: "settings")
                 NSApp.activate(ignoringOtherApps: true)
             }

@@ -10,7 +10,8 @@ struct DictationListView: View {
     private var groupedDictations: [(label: String, items: [DictationRecord])] {
         let cal = Calendar.current
         let df = DateFormatter()
-        df.dateFormat = "MMM d, yyyy"
+        df.locale = appState.appLanguage.locale
+        df.dateFormat = appState.appLanguage == .russian ? "d MMM yyyy" : "MMM d, yyyy"
 
         var groups: [(String, [DictationRecord])] = []
         var indexByKey: [String: Int] = [:]
@@ -18,11 +19,11 @@ struct DictationListView: View {
         for item in appState.filteredDictations {
             let label: String
             if cal.isDateInToday(item.createdAt) {
-                label = "TODAY"
+                label = appState.tr("TODAY", ru: "СЕГОДНЯ")
             } else if cal.isDateInYesterday(item.createdAt) {
-                label = "YESTERDAY"
+                label = appState.tr("YESTERDAY", ru: "ВЧЕРА")
             } else {
-                label = df.string(from: item.createdAt).uppercased()
+                label = df.string(from: item.createdAt).uppercased(with: appState.appLanguage.locale)
             }
 
             if let idx = indexByKey[label] {
@@ -38,7 +39,7 @@ struct DictationListView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("All Dictations")
+                Text(appState.tr("All Dictations", ru: "Все диктовки"))
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(MeMeetTheme.textPrimary)
                 Spacer()
@@ -60,10 +61,13 @@ struct DictationListView: View {
                     Image(systemName: "waveform")
                         .font(.system(size: 28))
                         .foregroundStyle(MeMeetTheme.textMuted)
-                    Text("Нет диктовок")
+                    Text(appState.tr("No dictations yet", ru: "Нет диктовок"))
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(MeMeetTheme.textSecondary)
-                    Text("Нажмите Record или \(appState.primaryHotkeySummary),\nчтобы начать говорить.")
+                    Text(appState.tr(
+                        "Click Record or press \(appState.primaryHotkeySummary)\nto start speaking.",
+                        ru: "Нажмите Запись или \(appState.primaryHotkeySummary),\nчтобы начать говорить."
+                    ))
                         .font(.system(size: 12))
                         .foregroundStyle(MeMeetTheme.textMuted)
                         .multilineTextAlignment(.center)
@@ -116,11 +120,11 @@ struct DictationListView: View {
                 HStack(spacing: 5) {
                     Text(formatTime(record.createdAt))
                     Text("·")
-                    Text(formatDuration(record.durationMs))
+                    Text(formatDuration(record.durationMs, language: appState.appLanguage))
                     Text("·")
                     Text(record.language.uppercased())
                     if record.editedText != nil {
-                        Text("· Edited")
+                        Text(appState.tr("· Edited", ru: "· Изменено"))
                             .foregroundStyle(MeMeetTheme.accentBlue)
                     }
                 }
@@ -191,9 +195,12 @@ struct DictationDetailView: View {
                 icon: "mic.slash.fill",
                 tint: MeMeetTheme.warningAmber,
                 background: MeMeetTheme.warningBg,
-                title: "Нужен доступ к микрофону",
-                subtitle: "Разрешите MeMeet доступ к микрофону, чтобы записывать голос для локальной расшифровки через tinyasr.",
-                buttonTitle: "Разрешить микрофон"
+                title: appState.tr("Microphone access required", ru: "Нужен доступ к микрофону"),
+                subtitle: appState.tr(
+                    "Allow MeMeet to access your microphone for local speech transcription with tinyasr.",
+                    ru: "Разрешите MeMeet доступ к микрофону, чтобы записывать голос для локальной расшифровки через tinyasr."
+                ),
+                buttonTitle: appState.tr("Allow Microphone", ru: "Разрешить микрофон")
             ) {
                 appState.requestMicPermission()
             }
@@ -202,9 +209,15 @@ struct DictationDetailView: View {
                 icon: "hand.raised.fill",
                 tint: MeMeetTheme.warningAmber,
                 background: MeMeetTheme.warningBg,
-                title: "Включите Accessibility для автовставки и автообучения",
-                subtitle: "Без Accessibility текст будет копироваться в буфер. С разрешением MeMeet сам вставляет текст, читает Smart Context и запоминает ваши правки.",
-                buttonTitle: "Открыть настройки Accessibility"
+                title: appState.tr(
+                    "Enable Accessibility for auto-paste & auto-learning",
+                    ru: "Включите Accessibility для автовставки и автообучения"
+                ),
+                subtitle: appState.tr(
+                    "Without Accessibility, text is copied to your clipboard. With it enabled, MeMeet pastes directly, reads Smart Context, and learns from your edits.",
+                    ru: "Без Accessibility текст будет копироваться в буфер. С разрешением MeMeet сам вставляет текст, читает Smart Context и запоминает ваши правки."
+                ),
+                buttonTitle: appState.tr("Open Accessibility Settings", ru: "Открыть настройки Accessibility")
             ) {
                 appState.requestAccessibilityPermission()
             }
@@ -219,10 +232,13 @@ struct DictationDetailView: View {
                 .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 3) {
-                Text("MeMeet запомнил правку")
+                Text(appState.tr("MeMeet learned from your edit", ru: "MeMeet запомнил правку"))
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(MeMeetTheme.textPrimary)
-                Text("Добавлено в словарь и авто-замены: \(summary)")
+                Text(appState.tr(
+                    "Added to dictionary and auto-corrections: \(summary)",
+                    ru: "Добавлено в словарь и авто-замены: \(summary)"
+                ))
                     .font(.system(size: 12))
                     .foregroundStyle(MeMeetTheme.textSecondary)
             }
@@ -306,9 +322,9 @@ struct DictationDetailView: View {
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(record.displayText, forType: .string)
-                    appState.showHUDToast("Скопировано в буфер")
+                    appState.showHUDToast(appState.tr("Copied to clipboard", ru: "Скопировано в буфер"))
                 } label: {
-                    Label("Copy", systemImage: "doc.on.doc")
+                    Label(appState.tr("Copy", ru: "Копировать"), systemImage: "doc.on.doc")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(MeMeetTheme.textPrimary)
                         .padding(.horizontal, 10)
@@ -330,22 +346,22 @@ struct DictationDetailView: View {
                         .padding(6)
                 }
                 .buttonStyle(.plain)
-                .help("Удалить запись")
+                .help(appState.tr("Delete dictation", ru: "Удалить запись"))
             }
 
             // Metadata row
             HStack(spacing: 14) {
-                Label(formatDateTime(record.createdAt), systemImage: "calendar")
-                Label(formatDuration(record.durationMs), systemImage: "clock")
+                Label(formatDateTime(record.createdAt, language: appState.appLanguage), systemImage: "calendar")
+                Label(formatDuration(record.durationMs, language: appState.appLanguage), systemImage: "clock")
                 Label(record.language.uppercased(), systemImage: "globe")
                 if let app = record.appName, !app.isEmpty {
                     Label(app, systemImage: "app.dashed")
                 }
                 if record.contextPhrasesCount > 0 {
-                    Label("Context: \(record.contextPhrasesCount)", systemImage: "text.magnifyingglass")
+                    Label(appState.tr("Context: \(record.contextPhrasesCount)", ru: "Контекст: \(record.contextPhrasesCount)"), systemImage: "text.magnifyingglass")
                 }
                 if record.appliedCorrectionsCount > 0 {
-                    Label("Auto-fixed: \(record.appliedCorrectionsCount)", systemImage: "wand.and.stars")
+                    Label(appState.tr("Auto-fixed: \(record.appliedCorrectionsCount)", ru: "Авто-замены: \(record.appliedCorrectionsCount)"), systemImage: "wand.and.stars")
                         .foregroundStyle(MeMeetTheme.waveformGreen)
                 }
             }
@@ -360,11 +376,14 @@ struct DictationDetailView: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Transcript")
+                Text(appState.tr("Transcript", ru: "Транскрипт"))
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(MeMeetTheme.textPrimary)
                 Spacer()
-                Text("Отредактируйте ошибку и нажмите Save & Learn")
+                Text(appState.tr(
+                    "Fix any typo and click Save & Learn",
+                    ru: "Отредактируйте ошибку и нажмите «Сохранить и обучить»"
+                ))
                     .font(.system(size: 11.5))
                     .foregroundStyle(MeMeetTheme.textMuted)
             }
@@ -386,7 +405,7 @@ struct DictationDetailView: View {
 
             HStack {
                 Spacer()
-                Button("Cancel") {
+                Button(appState.tr("Cancel", ru: "Отмена")) {
                     draftText = record.displayText
                 }
                 .buttonStyle(.plain)
@@ -407,7 +426,7 @@ struct DictationDetailView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "sparkles")
                             .font(.system(size: 11))
-                        Text("Save & Learn")
+                        Text(appState.tr("Save & Learn", ru: "Сохранить и обучить"))
                     }
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.white)
@@ -432,7 +451,10 @@ struct DictationDetailView: View {
                 HStack(spacing: 6) {
                     Image(systemName: showRawDiff ? "chevron.down" : "chevron.right")
                         .font(.system(size: 10.5, weight: .semibold))
-                    Text("Исходный вывод tinyasr (до правок и авто-замен)")
+                    Text(appState.tr(
+                        "Raw tinyasr output (before edits and auto-corrections)",
+                        ru: "Исходный вывод tinyasr (до правок и авто-замен)"
+                    ))
                         .font(.system(size: 12, weight: .medium))
                     Spacer()
                 }
@@ -468,10 +490,13 @@ struct DictationDetailView: View {
             Image(systemName: "waveform.and.mic")
                 .font(.system(size: 40))
                 .foregroundStyle(MeMeetTheme.recordGreen.opacity(0.8))
-            Text("Готов к диктовке")
+            Text(appState.tr("Ready to dictate", ru: "Готов к диктовке"))
                 .font(.system(size: 18, weight: .bold))
                 .foregroundStyle(MeMeetTheme.textPrimary)
-            Text("Нажмите зелёную кнопку Record слева или \(appState.primaryHotkeySummary) в любом приложении.\nИсправляйте слова — MeMeet автоматически запомнит их в словаре.")
+            Text(appState.tr(
+                "Click the green Record button on the left or press \(appState.primaryHotkeySummary) in any app.\nFix any word — MeMeet automatically learns it in your dictionary.",
+                ru: "Нажмите зелёную кнопку Запись слева или \(appState.primaryHotkeySummary) в любом приложении.\nИсправляйте слова — MeMeet автоматически запомнит их в словаре."
+            ))
                 .font(.system(size: 13))
                 .foregroundStyle(MeMeetTheme.textSecondary)
                 .multilineTextAlignment(.center)
@@ -489,16 +514,17 @@ private func formatTime(_ date: Date) -> String {
     return df.string(from: date)
 }
 
-private func formatDateTime(_ date: Date) -> String {
+private func formatDateTime(_ date: Date, language: AppLanguage) -> String {
     let df = DateFormatter()
-    df.dateFormat = "MMM d, yyyy 'at' HH:mm"
+    df.locale = language.locale
+    df.dateFormat = language == .russian ? "d MMM yyyy, HH:mm" : "MMM d, yyyy 'at' HH:mm"
     return df.string(from: date)
 }
 
-private func formatDuration(_ ms: Int) -> String {
+private func formatDuration(_ ms: Int, language: AppLanguage) -> String {
     let sec = max(1, ms / 1000)
-    if sec < 60 { return "\(sec)s" }
+    if sec < 60 { return language == .russian ? "\(sec)с" : "\(sec)s" }
     let m = sec / 60
     let s = sec % 60
-    return "\(m)m \(s)s"
+    return language == .russian ? "\(m)м \(s)с" : "\(m)m \(s)s"
 }
