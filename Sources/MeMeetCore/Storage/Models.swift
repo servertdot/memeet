@@ -333,3 +333,191 @@ public struct LearningResult: Equatable, Sendable {
         }
     }
 }
+
+// MARK: - Stage 2: Meetings & Offline/Hybrid LLM Models
+
+public enum MeetingChannel: String, Codable, Sendable {
+    case me = "me"
+    case remote = "remote"
+
+    public var defaultSpeakerLabel: String {
+        switch self {
+        case .me: return "Я"
+        case .remote: return "Собеседник"
+        }
+    }
+}
+
+public enum MeetingStatus: String, Codable, Sendable {
+    case recording = "recording"
+    case completed = "completed"
+}
+
+public struct MeetingRecord: Identifiable, Equatable, Sendable {
+    public var id: Int64
+    public var title: String
+    public var startedAt: Date
+    public var endedAt: Date?
+    public var language: String
+    public var contextHint: String
+    public var summaryMarkdown: String
+    public var status: MeetingStatus
+    public var durationMs: Int
+    public var segmentCount: Int
+    public var previewText: String
+
+    public init(
+        id: Int64 = 0,
+        title: String,
+        startedAt: Date = Date(),
+        endedAt: Date? = nil,
+        language: String = "ru",
+        contextHint: String = "",
+        summaryMarkdown: String = "",
+        status: MeetingStatus = .recording,
+        durationMs: Int = 0,
+        segmentCount: Int = 0,
+        previewText: String = ""
+    ) {
+        self.id = id
+        self.title = title
+        self.startedAt = startedAt
+        self.endedAt = endedAt
+        self.language = language
+        self.contextHint = contextHint
+        self.summaryMarkdown = summaryMarkdown
+        self.status = status
+        self.durationMs = durationMs
+        self.segmentCount = segmentCount
+        self.previewText = previewText
+    }
+}
+
+public struct MeetingSegment: Identifiable, Equatable, Sendable {
+    public var id: Int64
+    public var meetingId: Int64
+    public var channel: MeetingChannel
+    public var speakerLabel: String
+    public var startSec: Double
+    public var endSec: Double
+    public var rawText: String
+    public var editedText: String?
+    public var createdAt: Date
+
+    public init(
+        id: Int64 = 0,
+        meetingId: Int64,
+        channel: MeetingChannel,
+        speakerLabel: String? = nil,
+        startSec: Double,
+        endSec: Double,
+        rawText: String,
+        editedText: String? = nil,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.meetingId = meetingId
+        self.channel = channel
+        self.speakerLabel = speakerLabel ?? channel.defaultSpeakerLabel
+        self.startSec = startSec
+        self.endSec = endSec
+        self.rawText = rawText
+        self.editedText = editedText
+        self.createdAt = createdAt
+    }
+
+    public var displayText: String {
+        if let edited = editedText, !edited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return edited
+        }
+        return rawText
+    }
+}
+
+public enum LLMProcessingMode: String, CaseIterable, Codable, Identifiable, Sendable {
+    case off = "off"
+    case offlineLocal = "offline_local"
+    case cloudHybrid = "cloud_hybrid"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: return "Выключено (только tinyasr)"
+        case .offlineLocal: return "Offline LLM (Ollama / MLX / LM Studio)"
+        case .cloudHybrid: return "Hybrid Cloud API"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .off: return "Off"
+        case .offlineLocal: return "Offline LLM"
+        case .cloudHybrid: return "Cloud API"
+        }
+    }
+}
+
+public enum CloudLLMProvider: String, CaseIterable, Codable, Identifiable, Sendable {
+    case openAICompatible = "openai"
+    case anthropic = "anthropic"
+    case gemini = "gemini"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .openAICompatible: return "OpenAI / Compatible"
+        case .anthropic: return "Anthropic (Claude)"
+        case .gemini: return "Google Gemini"
+        }
+    }
+
+    public var defaultBaseURL: String {
+        switch self {
+        case .openAICompatible: return "https://api.openai.com/v1"
+        case .anthropic: return "https://api.anthropic.com/v1"
+        case .gemini: return "https://generativelanguage.googleapis.com/v1beta"
+        }
+    }
+
+    public var defaultModel: String {
+        switch self {
+        case .openAICompatible: return "gpt-4o-mini"
+        case .anthropic: return "claude-sonnet-4-20250514"
+        case .gemini: return "gemini-2.5-flash"
+        }
+    }
+}
+
+public struct LLMConfiguration: Codable, Equatable, Sendable {
+    public var dictationMode: LLMProcessingMode
+    public var meetingSummaryMode: LLMProcessingMode
+
+    // Offline local OpenAI-compatible server (Ollama / LM Studio / MLX)
+    public var localBaseURL: String
+    public var localModel: String
+
+    // Hybrid cloud provider
+    public var cloudProvider: CloudLLMProvider
+    public var cloudBaseURL: String
+    public var cloudModel: String
+
+    public init(
+        dictationMode: LLMProcessingMode = .off,
+        meetingSummaryMode: LLMProcessingMode = .offlineLocal,
+        localBaseURL: String = "http://127.0.0.1:11434/v1",
+        localModel: String = "qwen2.5:7b",
+        cloudProvider: CloudLLMProvider = .openAICompatible,
+        cloudBaseURL: String = CloudLLMProvider.openAICompatible.defaultBaseURL,
+        cloudModel: String = CloudLLMProvider.openAICompatible.defaultModel
+    ) {
+        self.dictationMode = dictationMode
+        self.meetingSummaryMode = meetingSummaryMode
+        self.localBaseURL = localBaseURL
+        self.localModel = localModel
+        self.cloudProvider = cloudProvider
+        self.cloudBaseURL = cloudBaseURL
+        self.cloudModel = cloudModel
+    }
+}

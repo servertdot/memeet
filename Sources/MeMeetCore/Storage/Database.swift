@@ -95,6 +95,32 @@ public final class MeMeetDatabase: @unchecked Sendable {
             created_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_dictations_created ON dictations(created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS meetings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            started_at REAL NOT NULL,
+            ended_at REAL,
+            language TEXT NOT NULL DEFAULT 'ru',
+            context_hint TEXT NOT NULL DEFAULT '',
+            summary_md TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'recording',
+            duration_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_meetings_started ON meetings(started_at DESC);
+
+        CREATE TABLE IF NOT EXISTS meeting_segments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+            channel TEXT NOT NULL,
+            speaker_label TEXT NOT NULL,
+            start_sec REAL NOT NULL,
+            end_sec REAL NOT NULL,
+            raw_text TEXT NOT NULL,
+            edited_text TEXT,
+            created_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_segments_meeting_time ON meeting_segments(meeting_id, start_sec ASC, id ASC);
         """)
     }
 
@@ -572,6 +598,264 @@ public final class MeMeetDatabase: @unchecked Sendable {
                 ))
             }
             return out
+        }
+    }
+
+    // MARK: - Meetings & Segments
+
+    @discardableResult
+    public func insertMeeting(_ meeting: MeetingRecord) throws -> MeetingRecord {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql = """
+            INSERT INTO meetings (title, started_at, ended_at, language, context_hint, summary_md, status, duration_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, meeting.title, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(stmt, 2, meeting.startedAt.timeIntervalSince1970)
+            if let ended = meeting.endedAt {
+                sqlite3_bind_double(stmt, 3, ended.timeIntervalSince1970)
+            } else {
+                sqlite3_bind_null(stmt, 3)
+            }
+            sqlite3_bind_text(stmt, 4, meeting.language, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 5, meeting.contextHint, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 6, meeting.summaryMarkdown, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 7, meeting.status.rawValue, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int(stmt, 8, Int32(meeting.durationMs))
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            var saved = meeting
+            saved.id = sqlite3_last_insert_rowid(db)
+            return saved
+        }
+    }
+
+    public func finishMeeting(id: Int64, endedAt: Date, durationMs: Int) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql = "UPDATE meetings SET ended_at = ?, duration_ms = ?, status = 'completed' WHERE id = ?;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_double(stmt, 1, endedAt.timeIntervalSince1970)
+            sqlite3_bind_int(stmt, 2, Int32(durationMs))
+            sqlite3_bind_int64(stmt, 3, id)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    public func updateMeetingMeta(id: Int64, title: String? = nil, contextHint: String? = nil, summaryMarkdown: String? = nil) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            if let title {
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, "UPDATE meetings SET title = ? WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK {
+                    defer { sqlite3_finalize(stmt) }
+                    sqlite3_bind_text(stmt, 1, title, -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_int64(stmt, 2, id)
+                    _ = sqlite3_step(stmt)
+                }
+            }
+            if let contextHint {
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, "UPDATE meetings SET context_hint = ? WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK {
+                    defer { sqlite3_finalize(stmt) }
+                    sqlite3_bind_text(stmt, 1, contextHint, -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_int64(stmt, 2, id)
+                    _ = sqlite3_step(stmt)
+                }
+            }
+            if let summaryMarkdown {
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, "UPDATE meetings SET summary_md = ? WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK {
+                    defer { sqlite3_finalize(stmt) }
+                    sqlite3_bind_text(stmt, 1, summaryMarkdown, -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_int64(stmt, 2, id)
+                    _ = sqlite3_step(stmt)
+                }
+            }
+        }
+    }
+
+    public func deleteMeeting(id: Int64) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "DELETE FROM meetings WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, id)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    public func fetchMeetings(search: String = "", limit: Int = 200) throws -> [MeetingRecord] {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let trimmed = search.trimmingCharacters(in: .whitespacesAndNewlines)
+            let whereClause = trimmed.isEmpty
+                ? ""
+                : """
+                  WHERE m.title LIKE ? OR m.summary_md LIKE ? OR m.context_hint LIKE ?
+                     OR EXISTS (
+                        SELECT 1 FROM meeting_segments s
+                        WHERE s.meeting_id = m.id AND (s.raw_text LIKE ? OR s.edited_text LIKE ?)
+                     )
+                  """
+            let sql = """
+            SELECT m.id, m.title, m.started_at, m.ended_at, m.language, m.context_hint, m.summary_md, m.status, m.duration_ms,
+                   (SELECT COUNT(*) FROM meeting_segments s WHERE s.meeting_id = m.id) AS seg_count,
+                   COALESCE(
+                       (SELECT COALESCE(s.edited_text, s.raw_text) FROM meeting_segments s
+                        WHERE s.meeting_id = m.id ORDER BY s.start_sec ASC, s.id ASC LIMIT 1),
+                       ''
+                   ) AS preview_text
+            FROM meetings m
+            \(whereClause)
+            ORDER BY m.started_at DESC
+            LIMIT ?;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            if trimmed.isEmpty {
+                sqlite3_bind_int(stmt, 1, Int32(limit))
+            } else {
+                let pattern = "%\(trimmed)%"
+                for i in 1...5 {
+                    sqlite3_bind_text(stmt, Int32(i), pattern, -1, SQLITE_TRANSIENT)
+                }
+                sqlite3_bind_int(stmt, 6, Int32(limit))
+            }
+            var out: [MeetingRecord] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let endedAt: Date? = sqlite3_column_type(stmt, 3) == SQLITE_NULL
+                    ? nil
+                    : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
+                out.append(MeetingRecord(
+                    id: sqlite3_column_int64(stmt, 0),
+                    title: columnString(stmt, 1),
+                    startedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 2)),
+                    endedAt: endedAt,
+                    language: columnString(stmt, 4),
+                    contextHint: columnString(stmt, 5),
+                    summaryMarkdown: columnString(stmt, 6),
+                    status: MeetingStatus(rawValue: columnString(stmt, 7)) ?? .completed,
+                    durationMs: Int(sqlite3_column_int(stmt, 8)),
+                    segmentCount: Int(sqlite3_column_int(stmt, 9)),
+                    previewText: columnString(stmt, 10)
+                ))
+            }
+            return out
+        }
+    }
+
+    @discardableResult
+    public func insertMeetingSegment(_ segment: MeetingSegment) throws -> MeetingSegment {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql = """
+            INSERT INTO meeting_segments (meeting_id, channel, speaker_label, start_sec, end_sec, raw_text, edited_text, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, segment.meetingId)
+            sqlite3_bind_text(stmt, 2, segment.channel.rawValue, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 3, segment.speakerLabel, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(stmt, 4, segment.startSec)
+            sqlite3_bind_double(stmt, 5, segment.endSec)
+            sqlite3_bind_text(stmt, 6, segment.rawText, -1, SQLITE_TRANSIENT)
+            bindOptionalText(stmt, 7, segment.editedText)
+            sqlite3_bind_double(stmt, 8, segment.createdAt.timeIntervalSince1970)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            var saved = segment
+            saved.id = sqlite3_last_insert_rowid(db)
+            return saved
+        }
+    }
+
+    public func fetchMeetingSegments(meetingId: Int64) throws -> [MeetingSegment] {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql = """
+            SELECT id, meeting_id, channel, speaker_label, start_sec, end_sec, raw_text, edited_text, created_at
+            FROM meeting_segments
+            WHERE meeting_id = ?
+            ORDER BY start_sec ASC, id ASC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, meetingId)
+
+            var out: [MeetingSegment] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                out.append(MeetingSegment(
+                    id: sqlite3_column_int64(stmt, 0),
+                    meetingId: sqlite3_column_int64(stmt, 1),
+                    channel: MeetingChannel(rawValue: columnString(stmt, 2)) ?? .me,
+                    speakerLabel: columnString(stmt, 3),
+                    startSec: sqlite3_column_double(stmt, 4),
+                    endSec: sqlite3_column_double(stmt, 5),
+                    rawText: columnString(stmt, 6),
+                    editedText: columnOptionalString(stmt, 7),
+                    createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 8))
+                ))
+            }
+            return out
+        }
+    }
+
+    public func updateMeetingSegmentEdit(id: Int64, editedText: String) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "UPDATE meeting_segments SET edited_text = ? WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, editedText, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int64(stmt, 2, id)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    public func renameMeetingChannelSpeaker(meetingId: Int64, channel: MeetingChannel, newLabel: String) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(
+                db,
+                "UPDATE meeting_segments SET speaker_label = ? WHERE meeting_id = ? AND channel = ?;",
+                -1, &stmt, nil
+            ) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, newLabel, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int64(stmt, 2, meetingId)
+            sqlite3_bind_text(stmt, 3, channel.rawValue, -1, SQLITE_TRANSIENT)
+            _ = sqlite3_step(stmt)
         }
     }
 

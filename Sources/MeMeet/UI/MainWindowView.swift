@@ -57,10 +57,14 @@ struct MainWindowView: View {
             // Primary Record button + Import Audio button (matching reference layout)
             HStack(spacing: 8) {
                 Button {
-                    appState.toggleDictation()
+                    if appState.selectedSection == .meetings || appState.isMeetingRecording {
+                        appState.toggleMeetingRecording()
+                    } else {
+                        appState.toggleDictation()
+                    }
                 } label: {
                     HStack(spacing: 7) {
-                        Image(systemName: appState.dictationPhase == .recording ? "stop.circle.fill" : "record.circle")
+                        Image(systemName: isPrimaryRecording ? "stop.circle.fill" : "record.circle")
                             .font(.system(size: 14, weight: .semibold))
                         Text(recordButtonTitle)
                             .font(.system(size: 13.5, weight: .semibold))
@@ -70,7 +74,7 @@ struct MainWindowView: View {
                     .frame(height: 36)
                     .background(
                         Capsule()
-                            .fill(appState.dictationPhase == .recording ? MeMeetTheme.recordRed : MeMeetTheme.recordGreen)
+                            .fill(isPrimaryRecording ? MeMeetTheme.recordRed : MeMeetTheme.recordGreen)
                     )
                 }
                 .buttonStyle(.plain)
@@ -147,11 +151,19 @@ struct MainWindowView: View {
         }
     }
 
+    private var isPrimaryRecording: Bool {
+        appState.isMeetingRecording || appState.dictationPhase == .recording
+    }
+
     private var recordButtonTitle: String {
+        if appState.isMeetingRecording { return "Stop Meeting" }
         switch appState.dictationPhase {
-        case .idle: return "Record"
-        case .recording: return "Stop"
-        case .finalizing: return "Finishing…"
+        case .idle:
+            return appState.selectedSection == .meetings ? "Record Call" : "Record"
+        case .recording:
+            return "Stop"
+        case .finalizing:
+            return "Finishing…"
         }
     }
 
@@ -170,16 +182,10 @@ struct MainWindowView: View {
                     .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
                     .foregroundStyle(isSelected ? .white : MeMeetTheme.textPrimary.opacity(0.85))
 
-                if section == .meetings {
-                    Text("Stage 2")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(MeMeetTheme.warningAmber)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(MeMeetTheme.warningBg)
-                        )
+                if section == .meetings && appState.isMeetingRecording {
+                    Circle()
+                        .fill(MeMeetTheme.recordRed)
+                        .frame(width: 7, height: 7)
                 }
 
                 Spacer()
@@ -204,6 +210,7 @@ struct MainWindowView: View {
     private func badgeCount(for section: SidebarSection) -> Int? {
         switch section {
         case .dictations: return appState.dictations.count
+        case .meetings: return appState.meetings.count
         case .dictionary: return appState.dictionaryTerms.count
         case .corrections: return appState.correctionPairs.count
         default: return nil
@@ -284,7 +291,7 @@ struct MainWindowView: View {
                     .background(MeMeetTheme.detailBg)
             }
         case .meetings:
-            MeetingsPlaceholderView()
+            MeetingsWorkspaceView(appState: appState)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(MeMeetTheme.detailBg)
         case .dictionary:

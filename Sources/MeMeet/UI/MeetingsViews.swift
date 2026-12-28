@@ -1,0 +1,878 @@
+import SwiftUI
+import AppKit
+import MeMeetCore
+
+// MARK: - Meetings 2-Pane Workspace (Middle List + Right Detail)
+
+struct MeetingsWorkspaceView: View {
+    @ObservedObject var appState: AppState
+
+    var body: some View {
+        HStack(spacing: 0) {
+            MeetingListView(appState: appState)
+                .frame(width: 290)
+                .background(MeMeetTheme.listBg)
+
+            Rectangle()
+                .fill(MeMeetTheme.border)
+                .frame(width: 1)
+
+            MeetingDetailView(appState: appState)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(MeMeetTheme.detailBg)
+        }
+    }
+}
+
+// MARK: - Middle Column: Meetings List
+
+struct MeetingListView: View {
+    @ObservedObject var appState: AppState
+
+    private var groupedMeetings: [(label: String, items: [MeetingRecord])] {
+        let cal = Calendar.current
+        let df = DateFormatter()
+        df.dateFormat = "MMM d, yyyy"
+
+        var groups: [(String, [MeetingRecord])] = []
+        var indexByKey: [String: Int] = [:]
+
+        for item in appState.filteredMeetings {
+            let label: String
+            if cal.isDateInToday(item.startedAt) {
+                label = "TODAY"
+            } else if cal.isDateInYesterday(item.startedAt) {
+                label = "YESTERDAY"
+            } else {
+                label = df.string(from: item.startedAt).uppercased()
+            }
+            if let idx = indexByKey[label] {
+                groups[idx].1.append(item)
+            } else {
+                indexByKey[label] = groups.count
+                groups.append((label, [item]))
+            }
+        }
+        return groups
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("All Meetings")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(MeMeetTheme.textPrimary)
+                Text("\(appState.filteredMeetings.count)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(MeMeetTheme.textSecondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.white.opacity(0.08)))
+                Spacer()
+                Button {
+                    appState.toggleMeetingRecording()
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(appState.isMeetingRecording ? Color.white : MeMeetTheme.recordGreen)
+                            .frame(width: 6, height: 6)
+                        Text(appState.isMeetingRecording ? "Stop" : "Start")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .foregroundStyle(appState.isMeetingRecording ? .white : MeMeetTheme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule()
+                            .fill(appState.isMeetingRecording ? MeMeetTheme.recordRed : Color.white.opacity(0.08))
+                            .overlay(Capsule().stroke(MeMeetTheme.border, lineWidth: 1))
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+
+            // Pre-meeting context input (fed into both tinyasr channels on Start)
+            if !appState.isMeetingRecording {
+                HStack(spacing: 6) {
+                    Image(systemName: "person.2")
+                        .font(.system(size: 11))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                    TextField("Участники / тема (для словаря)…", text: $appState.preMeetingContextHint)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MeMeetTheme.textPrimary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(Color.white.opacity(0.04))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border))
+                )
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            if appState.filteredMeetings.isEmpty {
+                VStack(spacing: 10) {
+                    Spacer()
+                    Image(systemName: "person.2.wave.2")
+                        .font(.system(size: 28))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                    Text("Созвонов пока нет")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.textSecondary)
+                    Text("Нажмите Start или Record Meeting,\nчтобы записать «Я» + системный звук.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                        .multilineTextAlignment(.center)
+                    Spacer()
+                }
+                .padding()
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        ForEach(groupedMeetings, id: \.label) { group in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(group.label)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(MeMeetTheme.textMuted)
+                                    .padding(.horizontal, 10)
+
+                                ForEach(group.items) { meeting in
+                                    meetingRow(meeting)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 10)
+                }
+            }
+        }
+    }
+
+    private func meetingRow(_ meeting: MeetingRecord) -> some View {
+        let isSelected = appState.selectedMeeting?.id == meeting.id
+        let isLive = appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id
+
+        return Button {
+            appState.selectMeeting(id: meeting.id)
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(meeting.title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.textPrimary)
+                        .lineLimit(1)
+                    Spacer()
+                    if isLive {
+                        Text("LIVE")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(MeMeetTheme.recordRed))
+                    } else if !meeting.summaryMarkdown.isEmpty {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(MeMeetTheme.accentBlue)
+                    }
+                }
+
+                HStack(spacing: 5) {
+                    Text(formatMeetingTime(meeting.startedAt))
+                    Text("·")
+                    Text(isLive ? LLMService.formatTimestamp(Double(appState.meetingElapsedSeconds)) : formatMeetingDuration(meeting.durationMs))
+                    if meeting.segmentCount > 0 {
+                        Text("·")
+                        Text("\(meeting.segmentCount) репл.")
+                    }
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(MeMeetTheme.textMuted)
+
+                if !meeting.previewText.isEmpty {
+                    Text(meeting.previewText)
+                        .font(.system(size: 12))
+                        .foregroundStyle(MeMeetTheme.textSecondary)
+                        .lineLimit(2)
+                        .padding(.top, 2)
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(isSelected ? MeMeetTheme.selectedRowBg : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Right Column: Meeting Detail (Summary & Dual-Channel Transcript)
+
+struct MeetingDetailView: View {
+    enum DetailTab: String, CaseIterable {
+        case summary = "Summary"
+        case transcript = "Transcript"
+    }
+
+    @ObservedObject var appState: AppState
+    @State private var selectedTab: DetailTab = .transcript
+    @State private var editableTitle: String = ""
+    @State private var editableSummary: String = ""
+    @State private var editingSegmentId: Int64?
+    @State private var segmentDraftText: String = ""
+    @State private var remoteRenameInput: String = ""
+    @State private var showRenamePopover: Bool = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let meeting = appState.selectedMeeting {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        meetingHeader(meeting)
+
+                        if appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id {
+                            liveDualChannelBar
+                        }
+
+                        if let warning = appState.systemAudioWarning,
+                           appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id {
+                            systemAudioWarningCard(warning)
+                        }
+
+                        if let banner = appState.lastLearningBanner {
+                            learnedBanner(banner)
+                        }
+
+                        tabBar
+
+                        switch selectedTab {
+                        case .summary:
+                            summaryTab(meeting)
+                        case .transcript:
+                            transcriptTab(meeting)
+                        }
+                    }
+                    .padding(24)
+                }
+                .onAppear { syncDrafts(from: meeting) }
+                .onChange(of: meeting.id) { _, _ in syncDrafts(from: meeting) }
+                .onChange(of: meeting.summaryMarkdown) { _, newVal in
+                    if newVal != editableSummary { editableSummary = newVal }
+                }
+            } else {
+                emptyMeetingsState
+            }
+        }
+    }
+
+    private func syncDrafts(from meeting: MeetingRecord) {
+        editableTitle = meeting.title
+        editableSummary = meeting.summaryMarkdown
+        editingSegmentId = nil
+        if appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id {
+            selectedTab = .transcript
+        } else if !meeting.summaryMarkdown.isEmpty {
+            selectedTab = .summary
+        } else {
+            selectedTab = .transcript
+        }
+    }
+
+    // MARK: - Header & Live Audio Bar
+
+    private func meetingHeader(_ meeting: MeetingRecord) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: "person.2.wave.2.fill")
+                    .font(.system(size: 16))
+                    .foregroundStyle(MeMeetTheme.accentBlue)
+
+                TextField("Название созвона", text: $editableTitle)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(MeMeetTheme.textPrimary)
+                    .onSubmit {
+                        let t = editableTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !t.isEmpty && t != meeting.title {
+                            appState.updateMeetingMeta(id: meeting.id, title: t)
+                        }
+                    }
+
+                Spacer()
+
+                Button {
+                    let md = appState.exportMeetingMarkdown(meeting: meeting)
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(md, forType: .string)
+                    appState.showHUDToast("Markdown созвона скопирован")
+                } label: {
+                    Label("Export MD", systemImage: "doc.on.doc")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(MeMeetTheme.textPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(Color.white.opacity(0.06))
+                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border))
+                        )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    appState.deleteMeeting(meeting)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                        .padding(6)
+                }
+                .buttonStyle(.plain)
+                .help("Удалить созвон")
+            }
+
+            HStack(spacing: 14) {
+                Label(formatMeetingDateTime(meeting.startedAt), systemImage: "calendar")
+                Label(
+                    appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id
+                        ? LLMService.formatTimestamp(Double(appState.meetingElapsedSeconds))
+                        : formatMeetingDuration(meeting.durationMs),
+                    systemImage: "clock"
+                )
+                Label(meeting.language.uppercased(), systemImage: "globe")
+                Label("\(appState.activeMeetingSegments.count) реплик", systemImage: "text.bubble")
+                if !meeting.contextHint.isEmpty {
+                    Label(meeting.contextHint, systemImage: "tag")
+                        .lineLimit(1)
+                }
+            }
+            .font(.system(size: 11.5))
+            .foregroundStyle(MeMeetTheme.textSecondary)
+        }
+    }
+
+    private var liveDualChannelBar: some View {
+        HStack(spacing: 16) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(MeMeetTheme.recordRed)
+                    .frame(width: 8, height: 8)
+                Text("REC \(LLMService.formatTimestamp(Double(appState.meetingElapsedSeconds)))")
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white)
+            }
+
+            Divider().frame(height: 18).overlay(MeMeetTheme.border)
+
+            channelMeter(label: "Я (микрофон)", level: appState.liveMeetingMeLevel, color: MeMeetTheme.recordGreen)
+
+            channelMeter(
+                label: appState.systemAudioActive ? "Собеседник (система)" : "Собеседник (нет доступа)",
+                level: appState.liveMeetingRemoteLevel,
+                color: appState.systemAudioActive ? MeMeetTheme.accentBlue : MeMeetTheme.warningAmber
+            )
+
+            Spacer()
+
+            Button {
+                appState.stopMeeting()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 10))
+                    Text("Остановить")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(MeMeetTheme.recordRed))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(MeMeetTheme.cardBg)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .stroke(MeMeetTheme.recordRed.opacity(0.4), lineWidth: 1)
+                )
+        )
+    }
+
+    private func channelMeter(label: String, level: Float, color: Color) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(MeMeetTheme.textSecondary)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.08))
+                    Capsule()
+                        .fill(color)
+                        .frame(width: max(4, geo.size.width * CGFloat(min(1, max(0, level)))))
+                        .animation(.easeOut(duration: 0.1), value: level)
+                }
+            }
+            .frame(width: 58, height: 6)
+        }
+    }
+
+    private func systemAudioWarningCard(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "speaker.slash.fill")
+                .foregroundStyle(MeMeetTheme.warningAmber)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Системный звук не захвачен (пишется только ваш микрофон)")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(MeMeetTheme.warningAmber)
+                Text(message)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MeMeetTheme.textSecondary)
+            }
+            Spacer()
+            Button("Открыть настройки") {
+                appState.openSystemSettings(pane: "Privacy_ListenEvent")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(MeMeetTheme.warningBg)
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(MeMeetTheme.warningAmber.opacity(0.35)))
+        )
+    }
+
+    private func learnedBanner(_ summary: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "sparkles")
+                .foregroundStyle(MeMeetTheme.waveformGreen)
+            Text("Выучено из правки: \(summary)")
+                .font(.system(size: 12))
+                .foregroundStyle(MeMeetTheme.textPrimary)
+            Spacer()
+            Button { appState.lastLearningBanner = nil } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(MeMeetTheme.textMuted)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 9)
+                .fill(MeMeetTheme.infoBg)
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(MeMeetTheme.accentBlue.opacity(0.3)))
+        )
+    }
+
+    // MARK: - Segmented Tabs (matching Screenshot 2)
+
+    private var tabBar: some View {
+        HStack(spacing: 22) {
+            ForEach(DetailTab.allCases, id: \.self) { tab in
+                let active = selectedTab == tab
+                Button {
+                    selectedTab = tab
+                } label: {
+                    VStack(spacing: 6) {
+                        Text(tab.rawValue)
+                            .font(.system(size: 14, weight: active ? .semibold : .regular))
+                            .foregroundStyle(active ? MeMeetTheme.textPrimary : MeMeetTheme.textSecondary)
+                        Rectangle()
+                            .fill(active ? Color.white : Color.clear)
+                            .frame(height: 2)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer()
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(MeMeetTheme.border).frame(height: 1)
+        }
+    }
+
+    // MARK: - Summary Tab
+
+    private func summaryTab(_ meeting: MeetingRecord) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Button {
+                    appState.generateMeetingSummary(for: meeting)
+                } label: {
+                    HStack(spacing: 6) {
+                        if appState.isGeneratingSummary {
+                            ProgressView().controlSize(.small).tint(.white)
+                        } else {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 12))
+                        }
+                        Text(appState.isGeneratingSummary ? "Генерация…" : (meeting.summaryMarkdown.isEmpty ? "Сгенерировать конспект" : "Перегенерировать"))
+                            .font(.system(size: 12.5, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(MeMeetTheme.accentBlue))
+                }
+                .buttonStyle(.plain)
+                .disabled(appState.isGeneratingSummary)
+
+                // Active LLM mode pill
+                Button {
+                    appState.selectedSection = .settings
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: appState.llmConfig.meetingSummaryMode == .offlineLocal ? "desktopcomputer" : "cloud")
+                            .font(.system(size: 11))
+                        Text(llmModeSummaryLabel)
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(MeMeetTheme.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule()
+                            .fill(Color.white.opacity(0.05))
+                            .overlay(Capsule().stroke(MeMeetTheme.border))
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Настроить Offline / Hybrid LLM в Settings")
+
+                Spacer()
+
+                if editableSummary != meeting.summaryMarkdown {
+                    Button("Save Notes") {
+                        appState.updateMeetingMeta(id: meeting.id, summaryMarkdown: editableSummary)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            }
+
+            if let err = appState.summaryError {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(MeMeetTheme.warningAmber)
+                    Text(err)
+                        .font(.system(size: 12))
+                        .foregroundStyle(MeMeetTheme.textPrimary)
+                    Spacer()
+                    Button("Настройки AI") {
+                        appState.selectedSection = .settings
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(12)
+                .background(
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(MeMeetTheme.warningBg)
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(MeMeetTheme.warningAmber.opacity(0.35)))
+                )
+            }
+
+            if editableSummary.isEmpty && !appState.isGeneratingSummary {
+                VStack(spacing: 10) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.system(size: 28))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                    Text("Конспект ещё не создан")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.textSecondary)
+                    Text("Нажмите «Сгенерировать конспект», чтобы получить Краткое резюме, Решения и Action Items через локальную Ollama/MLX или облачный API.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 440)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 48)
+                .background(
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(MeMeetTheme.cardBg.opacity(0.6))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(MeMeetTheme.border))
+                )
+            } else {
+                TextEditor(text: $editableSummary)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(MeMeetTheme.textPrimary)
+                    .scrollContentBackground(.hidden)
+                    .padding(14)
+                    .frame(minHeight: 320)
+                    .background(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(MeMeetTheme.cardBg)
+                            .overlay(RoundedRectangle(cornerRadius: 11).stroke(MeMeetTheme.border))
+                    )
+            }
+        }
+    }
+
+    private var llmModeSummaryLabel: String {
+        switch appState.llmConfig.meetingSummaryMode {
+        case .off: return "LLM выключена"
+        case .offlineLocal: return "Offline · \(appState.llmConfig.localModel)"
+        case .cloudHybrid: return "Hybrid · \(appState.llmConfig.cloudModel)"
+        }
+    }
+
+    // MARK: - Transcript Tab (Dual-Channel Dialogue + Inline Learning)
+
+    private func transcriptTab(_ meeting: MeetingRecord) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Кликните по любой реплике, чтобы исправить слово и обучить словарь")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MeMeetTheme.textMuted)
+                Spacer()
+                Button {
+                    remoteRenameInput = appState.activeMeetingSegments.first(where: { $0.channel == .remote })?.speakerLabel ?? "Собеседник"
+                    showRenamePopover.toggle()
+                } label: {
+                    Label("Имя собеседника", systemImage: "person.badge.key")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(MeMeetTheme.textSecondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(0.05))
+                                .overlay(Capsule().stroke(MeMeetTheme.border))
+                        )
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showRenamePopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Переименовать собеседника")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        TextField("Например: Саша", text: $remoteRenameInput)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 200)
+                            .onSubmit {
+                                appState.renameMeetingSpeaker(meetingId: meeting.id, channel: .remote, newName: remoteRenameInput)
+                                showRenamePopover = false
+                            }
+                        HStack {
+                            Spacer()
+                            Button("Сохранить") {
+                                appState.renameMeetingSpeaker(meetingId: meeting.id, channel: .remote, newName: remoteRenameInput)
+                                showRenamePopover = false
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(14)
+                }
+            }
+
+            if appState.activeMeetingSegments.isEmpty && appState.liveMeetingMePartial.isEmpty && appState.liveMeetingRemotePartial.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 26))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                    Text(appState.isMeetingRecording ? "Слушаю микрофон и системный звук…" : "Нет записанных реплик")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(MeMeetTheme.textSecondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 44)
+            } else {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(appState.activeMeetingSegments) { segment in
+                        segmentCard(segment)
+                    }
+
+                    // Live streaming partials during active meeting
+                    if appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id {
+                        if !appState.liveMeetingMePartial.isEmpty {
+                            livePartialCard(channel: .me, text: appState.liveMeetingMePartial)
+                        }
+                        if !appState.liveMeetingRemotePartial.isEmpty {
+                            livePartialCard(channel: .remote, text: appState.liveMeetingRemotePartial)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func segmentCard(_ segment: MeetingSegment) -> some View {
+        let isEditing = editingSegmentId == segment.id
+        let accent = segment.channel == .me ? MeMeetTheme.recordGreen : MeMeetTheme.accentBlue
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(segment.speakerLabel)
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(accent.opacity(0.14)))
+
+                Text(LLMService.formatTimestamp(segment.startSec))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(MeMeetTheme.textMuted)
+
+                if segment.editedText != nil {
+                    Text("Edited")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(MeMeetTheme.accentBlue)
+                }
+                Spacer()
+            }
+
+            if isEditing {
+                VStack(alignment: .trailing, spacing: 8) {
+                    TextField("", text: $segmentDraftText, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(MeMeetTheme.textPrimary)
+                        .padding(8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(Color.black.opacity(0.25))
+                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.accentBlue.opacity(0.6)))
+                        )
+                    HStack(spacing: 8) {
+                        Button("Cancel") {
+                            editingSegmentId = nil
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundStyle(MeMeetTheme.textSecondary)
+
+                        Button {
+                            appState.saveMeetingSegmentEdit(segment: segment, editedText: segmentDraftText)
+                            editingSegmentId = nil
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "sparkles").font(.system(size: 10.5))
+                                Text("Save & Learn")
+                            }
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(MeMeetTheme.accentBlue))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else {
+                Text(segment.displayText)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(MeMeetTheme.textPrimary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        segmentDraftText = segment.displayText
+                        editingSegmentId = segment.id
+                    }
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(MeMeetTheme.cardBg)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(isEditing ? MeMeetTheme.accentBlue.opacity(0.5) : MeMeetTheme.border, lineWidth: 1)
+                )
+        )
+    }
+
+    private func livePartialCard(channel: MeetingChannel, text: String) -> some View {
+        let accent = channel == .me ? MeMeetTheme.recordGreen : MeMeetTheme.accentBlue
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Circle().fill(accent).frame(width: 6, height: 6)
+                Text("\(channel.defaultSpeakerLabel) · говорит…")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(accent)
+            }
+            Text(text)
+                .font(.system(size: 13.5))
+                .foregroundStyle(MeMeetTheme.textSecondary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(accent.opacity(0.06))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(accent.opacity(0.25), style: StrokeStyle(lineWidth: 1, dash: [4])))
+        )
+    }
+
+    private var emptyMeetingsState: some View {
+        VStack(spacing: 14) {
+            Spacer()
+            Image(systemName: "person.2.wave.2.fill")
+                .font(.system(size: 40))
+                .foregroundStyle(MeMeetTheme.accentBlue.opacity(0.85))
+            Text("Двухканальная запись созвонов")
+                .font(.system(size: 18, weight: .bold))
+                .foregroundStyle(MeMeetTheme.textPrimary)
+            Text("MeMeet одновременно слушает ваш микрофон («Я») и системный звук («Собеседник») через нативный macOS Core Audio Process Tap — без BlackHole и записи экрана.")
+                .font(.system(size: 13))
+                .foregroundStyle(MeMeetTheme.textSecondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 460)
+            Button {
+                appState.startMeeting()
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "record.circle")
+                    Text("Начать запись созвона")
+                        .font(.system(size: 13.5, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 9)
+                .background(Capsule().fill(MeMeetTheme.recordGreen))
+            }
+            .buttonStyle(.plain)
+            Spacer()
+        }
+        .padding(32)
+    }
+}
+
+private func formatMeetingTime(_ date: Date) -> String {
+    let df = DateFormatter()
+    df.dateFormat = "HH:mm"
+    return df.string(from: date)
+}
+
+private func formatMeetingDateTime(_ date: Date) -> String {
+    let df = DateFormatter()
+    df.dateFormat = "MMM d, yyyy 'at' HH:mm"
+    return df.string(from: date)
+}
+
+private func formatMeetingDuration(_ ms: Int) -> String {
+    let sec = max(1, ms / 1000)
+    if sec < 60 { return "\(sec)s" }
+    let m = sec / 60
+    let s = sec % 60
+    return "\(m)m \(s)s"
+}

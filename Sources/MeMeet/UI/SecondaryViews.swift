@@ -382,6 +382,151 @@ struct SettingsView: View {
                     }
                 }
 
+                settingsSection("AI и постобработка (Offline & Hybrid)") {
+                    settingsRow(
+                        "Полировка диктовки",
+                        subtitle: "Чистка Ru+En терминов и слов-паразитов с учётом ваших правок"
+                    ) {
+                        Picker("", selection: $appState.llmConfig.dictationMode) {
+                            ForEach(LLMProcessingMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+
+                    Divider().overlay(MeMeetTheme.border)
+
+                    settingsRow(
+                        "Конспекты созвонов (Summary)",
+                        subtitle: "Резюме, решения и Action Items после созвона"
+                    ) {
+                        Picker("", selection: $appState.llmConfig.meetingSummaryMode) {
+                            ForEach(LLMProcessingMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+
+                    if appState.llmConfig.dictationMode == .offlineLocal || appState.llmConfig.meetingSummaryMode == .offlineLocal {
+                        Divider().overlay(MeMeetTheme.border)
+
+                        settingsRow(
+                            "Offline сервер (Ollama / LM Studio / MLX)",
+                            subtitle: "Локальный OpenAI-совместимый API без отправки данных в сеть"
+                        ) {
+                            HStack(spacing: 6) {
+                                presetChip("Ollama") {
+                                    appState.llmConfig.localBaseURL = "http://127.0.0.1:11434/v1"
+                                    appState.llmConfig.localModel = "qwen2.5:7b"
+                                }
+                                presetChip("LM Studio") {
+                                    appState.llmConfig.localBaseURL = "http://127.0.0.1:1234/v1"
+                                }
+                                presetChip("MLX") {
+                                    appState.llmConfig.localBaseURL = "http://127.0.0.1:8080/v1"
+                                }
+                            }
+                        }
+
+                        HStack(spacing: 10) {
+                            TextField("http://127.0.0.1:11434/v1", text: $appState.llmConfig.localBaseURL)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12, design: .monospaced))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
+
+                            TextField("qwen2.5:7b", text: $appState.llmConfig.localModel)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12, design: .monospaced))
+                                .frame(width: 170)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
+
+                            Button("Тест") {
+                                appState.testLLMConnection(mode: .offlineLocal)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(appState.isTestingLLMConnection)
+                        }
+                        .padding(.bottom, 10)
+                    }
+
+                    if appState.llmConfig.dictationMode == .cloudHybrid || appState.llmConfig.meetingSummaryMode == .cloudHybrid {
+                        Divider().overlay(MeMeetTheme.border)
+
+                        settingsRow("Cloud провайдер") {
+                            Picker("", selection: Binding(
+                                get: { appState.llmConfig.cloudProvider },
+                                set: { newProvider in
+                                    appState.llmConfig.cloudProvider = newProvider
+                                    appState.llmConfig.cloudBaseURL = newProvider.defaultBaseURL
+                                    appState.llmConfig.cloudModel = newProvider.defaultModel
+                                }
+                            )) {
+                                ForEach(CloudLLMProvider.allCases) { p in
+                                    Text(p.displayName).tag(p)
+                                }
+                            }
+                            .labelsHidden()
+                            .fixedSize()
+                        }
+
+                        VStack(spacing: 8) {
+                            HStack(spacing: 10) {
+                                TextField("Base URL", text: $appState.llmConfig.cloudBaseURL)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
+
+                                TextField("Model", text: $appState.llmConfig.cloudModel)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .frame(width: 190)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
+                            }
+
+                            HStack(spacing: 10) {
+                                SecureField("API Key (хранится в macOS Keychain)", text: $appState.cloudAPIKey)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.05)).overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border)))
+
+                                Button("Тест") {
+                                    appState.testLLMConnection(mode: .cloudHybrid)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(appState.isTestingLLMConnection)
+                            }
+                        }
+                        .padding(.bottom, 10)
+                    }
+
+                    if let status = appState.llmConnectionStatus {
+                        Divider().overlay(MeMeetTheme.border)
+                        HStack {
+                            Text(status)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(status.hasPrefix("Успешно") ? MeMeetTheme.recordGreen : MeMeetTheme.warningAmber)
+                            Spacer()
+                        }
+                        .padding(.vertical, 8)
+                    }
+                }
+
                 settingsSection("Права macOS") {
                     settingsRow("Микрофон") {
                         HStack(spacing: 10) {
@@ -452,6 +597,20 @@ struct SettingsView: View {
                 .frame(alignment: .trailing)
         }
         .padding(.vertical, 10)
+    }
+
+    private func presetChip(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(MeMeetTheme.textPrimary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(Color.white.opacity(0.07))
+                    .overlay(Capsule().stroke(MeMeetTheme.border))
+            )
     }
 
     private func statusPill(granted: Bool) -> some View {

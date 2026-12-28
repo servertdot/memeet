@@ -30,7 +30,7 @@ struct MeMeetApp: App {
         MenuBarExtra {
             MenuBarContentView(appState: appState)
         } label: {
-            Image(systemName: appState.dictationPhase == .recording ? "waveform.circle.fill" : "waveform")
+            Image(systemName: (appState.dictationPhase == .recording || appState.isMeetingRecording) ? "waveform.circle.fill" : "waveform")
                 .symbolRenderingMode(.hierarchical)
         }
     }
@@ -45,6 +45,12 @@ struct MenuBarContentView: View {
             appState.toggleDictation()
         }
         .keyboardShortcut("d", modifiers: [.command, .shift])
+
+        Button(appState.isMeetingRecording ? "Остановить запись созвона" : "Записать созвон (Я + Собеседник)") {
+            appState.toggleMeetingRecording()
+            openWindow(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
+        }
 
         Divider()
 

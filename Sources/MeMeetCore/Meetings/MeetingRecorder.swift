@@ -1,0 +1,267 @@
+import Foundation
+
+/// Suppresses acoustic echo bleed when remote speaker audio leaks from loudspeakers into the microphone.
+public final class EchoDeduplicator: @unchecked Sendable {
+    private struct RecentUtterance {
+        let normalizedTokens: Set<String>
+        let normalizedText: String
+        let startSec: Double
+        let endSec: Double
+    }
+
+    private let lock = NSLock()
+    private var recentRemote: [RecentUtterance] = []
+    private let windowSec: Double
+    private let similarityThreshold: Double
+
+    public init(windowSec: Double = 3.0, similarityThreshold: Double = 0.65) {
+        self.windowSec = windowSec
+        self.similarityThreshold = similarityThreshold
+    }
+
+    public func recordRemote(text: String, startSec: Double, endSec: Double) {
+        let tokens = Self.tokenize(text)
+        guard !tokens.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        recentRemote.append(RecentUtterance(
+            normalizedTokens: tokens,
+            normalizedText: Self.normalize(text),
+            startSec: startSec,
+            endSec: endSec
+        ))
+        // Keep last 40 remote utterances
+        if recentRemote.count > 40 {
+            recentRemote.removeFirst(recentRemote.count - 40)
+        }
+    }
+
+    /// Returns true if the mic (`me`) utterance closely matches a recent remote utterance within the echo window.
+    public func isLikelyEchoOfRemote(text: String, startSec: Double, endSec: Double) -> Bool {
+        let tokens = Self.tokenize(text)
+        guard !tokens.isEmpty else { return false }
+        let normText = Self.normalize(text)
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        for remote in recentRemote.reversed() {
+            // Check temporal overlap or close proximity (mic captures speaker bleed slightly after or during playback)
+            let withinTime = (startSec <= remote.endSec + windowSec) && (endSec >= remote.startSec - windowSec)
+            guard withinTime else { continue }
+
+            if normText == remote.normalizedText {
+                return true
+            }
+            if normText.count >= 8 && (remote.normalizedText.contains(normText) || normText.contains(remote.normalizedText)) {
+                return true
+            }
+
+            let overlap = tokens.intersection(remote.normalizedTokens).count
+            let denom = min(tokens.count, remote.normalizedTokens.count)
+            if denom > 0 && Double(overlap) / Double(denom) >= similarityThreshold {
+                return true
+            }
+        }
+        return false
+    }
+
+    public func reset() {
+        lock.lock()
+        recentRemote.removeAll()
+        lock.unlock()
+    }
+
+    private static func normalize(_ text: String) -> String {
+        text.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    private static func tokenize(_ text: String) -> Set<String> {
+        Set(
+            text.lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { $0.count >= 2 }
+        )
+    }
+}
+
+/// Orchestrates dual-channel live meeting transcription:
+/// - Channel A (`me`): Microphone (`MicCapture`) -> `TinyASRSession`
+/// - Channel B (`remote`): System Audio (`SystemAudioTap`) -> `TinyASRSession`
+/// Both channels share one loaded `TinyASREngine` instance and synchronize timestamps to a shared monotonic clock.
+public final class MeetingRecorder: @unchecked Sendable {
+    public var onCommittedSegment: ((MeetingSegment) -> Void)?
+    public var onPartialText: ((MeetingChannel, String) -> Void)?
+    public var onAudioLevel: ((MeetingChannel, Float) -> Void)?
+    public var onSystemAudioStatus: ((Bool, String?) -> Void)?
+
+    private let micCapture = MicCapture()
+    private let systemTap = SystemAudioTap()
+    private let echoDeduplicator = EchoDeduplicator()
+
+    private let meQueue = DispatchQueue(label: "com.memeet.meeting.me", qos: .userInteractive)
+    private let remoteQueue = DispatchQueue(label: "com.memeet.meeting.remote", qos: .userInteractive)
+
+    private var meetingId: Int64 = 0
+    private var startedUptime: TimeInterval = 0
+    private var meSession: TinyASRSession?
+    private var remoteSession: TinyASRSession?
+    private var meCommittedWordCount = 0
+    private var remoteCommittedWordCount = 0
+    private var activeCorrections: [CorrectionPair] = []
+    private var isRecording = false
+
+    public init() {}
+
+    public func start(
+        meetingId: Int64,
+        engine: TinyASREngine,
+        language: String,
+        contextPhrases: [String],
+        corrections: [CorrectionPair]
+    ) throws {
+        stop(discardPending: true)
+
+        self.meetingId = meetingId
+        self.startedUptime = ProcessInfo.processInfo.systemUptime
+        self.activeCorrections = corrections
+        self.meCommittedWordCount = 0
+        self.remoteCommittedWordCount = 0
+        self.echoDeduplicator.reset()
+
+        let resolvedLang = (language == "auto" || !engine.languages.contains(language)) ? "ru" : language
+
+        let meSess = try engine.makeSession(language: resolvedLang, beam: 4, lowCPU: false)
+        let remSess = try engine.makeSession(language: resolvedLang, beam: 4, lowCPU: false)
+
+        if !contextPhrases.isEmpty {
+            meSess.setContextPhrases(contextPhrases, score: 1.45)
+            remSess.setContextPhrases(contextPhrases, score: 1.45)
+        }
+
+        meQueue.sync { self.meSession = meSess }
+        remoteQueue.sync { self.remoteSession = remSess }
+
+        // Wire Microphone -> Channel A ("Я")
+        micCapture.onWaveformBars = { [weak self] bars in
+            let avg = bars.isEmpty ? 0 : bars.reduce(0, +) / Float(bars.count)
+            self?.onAudioLevel?(.me, avg)
+        }
+        micCapture.onAudioChunk = { [weak self] samples in
+            self?.handleAudio(channel: .me, samples: samples)
+        }
+
+        // Wire System Audio Process Tap -> Channel B ("Собеседник")
+        systemTap.onLevel = { [weak self] level in
+            self?.onAudioLevel?(.remote, level)
+        }
+        systemTap.onAudioChunk = { [weak self] samples in
+            self?.handleAudio(channel: .remote, samples: samples)
+        }
+
+        try micCapture.start()
+
+        do {
+            try systemTap.start()
+            onSystemAudioStatus?(true, nil)
+        } catch {
+            // Continue recording microphone cleanly even if System Audio permission isn't granted yet
+            onSystemAudioStatus?(false, error.localizedDescription)
+        }
+
+        isRecording = true
+    }
+
+    public func stop(discardPending: Bool = false) {
+        micCapture.stop()
+        systemTap.stop()
+        guard isRecording else {
+            meQueue.sync { self.meSession = nil }
+            remoteQueue.sync { self.remoteSession = nil }
+            return
+        }
+        isRecording = false
+
+        if !discardPending {
+            let group = DispatchGroup()
+            group.enter()
+            meQueue.async { [weak self] in
+                defer { group.leave() }
+                guard let self, let sess = self.meSession else { return }
+                let update = sess.finish()
+                self.drainCommitted(channel: .me, update: update)
+                self.meSession = nil
+            }
+            group.enter()
+            remoteQueue.async { [weak self] in
+                defer { group.leave() }
+                guard let self, let sess = self.remoteSession else { return }
+                let update = sess.finish()
+                self.drainCommitted(channel: .remote, update: update)
+                self.remoteSession = nil
+            }
+            _ = group.wait(timeout: .now() + 4.0)
+        } else {
+            meQueue.sync { self.meSession = nil }
+            remoteQueue.sync { self.remoteSession = nil }
+        }
+
+        onPartialText?(.me, "")
+        onPartialText?(.remote, "")
+        onAudioLevel?(.me, 0)
+        onAudioLevel?(.remote, 0)
+    }
+
+    private func handleAudio(channel: MeetingChannel, samples: [Float]) {
+        let queue = channel == .me ? meQueue : remoteQueue
+        queue.async { [weak self] in
+            guard let self else { return }
+            let sess = channel == .me ? self.meSession : self.remoteSession
+            guard let sess else { return }
+
+            let update = sess.push(samples: samples)
+            self.drainCommitted(channel: channel, update: update)
+            self.onPartialText?(channel, update.partialText)
+        }
+    }
+
+    private func drainCommitted(channel: MeetingChannel, update: TranscriptUpdate) {
+        let words = update.committedWords
+        let prevCount = channel == .me ? meCommittedWordCount : remoteCommittedWordCount
+        guard words.count > prevCount else { return }
+
+        let newWords = Array(words[prevCount...])
+        if channel == .me {
+            meCommittedWordCount = words.count
+        } else {
+            remoteCommittedWordCount = words.count
+        }
+
+        let rawJoined = ASRWord.joinWords(newWords)
+        guard !rawJoined.isEmpty else { return }
+
+        let corrected = DiffLearningEngine.applyCorrections(to: rawJoined, pairs: activeCorrections)
+        let nowRel = max(0, ProcessInfo.processInfo.systemUptime - startedUptime)
+        let startSec = newWords.first?.start ?? max(0, nowRel - 1.0)
+        let endSec = newWords.last?.end ?? nowRel
+
+        if channel == .remote {
+            echoDeduplicator.recordRemote(text: corrected.text, startSec: startSec, endSec: endSec)
+        } else if echoDeduplicator.isLikelyEchoOfRemote(text: corrected.text, startSec: startSec, endSec: endSec) {
+            return
+        }
+
+        let segment = MeetingSegment(
+            meetingId: meetingId,
+            channel: channel,
+            speakerLabel: channel.defaultSpeakerLabel,
+            startSec: startSec,
+            endSec: endSec,
+            rawText: corrected.text
+        )
+        onCommittedSegment?(segment)
+    }
+}

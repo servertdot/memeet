@@ -27,7 +27,18 @@ enum SnapshotRenderer {
             to: outDir.appendingPathComponent("memeet-main.png")
         )
 
-        // 2. Settings view (dual hotkey binders + right-aligned controls)
+        // 2. Meetings workspace (dual-channel transcript + summary)
+        state.selectedSection = .meetings
+        let meetingsView = MainWindowView(appState: state)
+            .preferredColorScheme(.dark)
+            .frame(width: 1120, height: 700)
+        renderToPNG(
+            view: meetingsView,
+            size: NSSize(width: 1120, height: 700),
+            to: outDir.appendingPathComponent("memeet-meetings.png")
+        )
+
+        // 3. Settings view (dual hotkey binders + Offline/Hybrid AI)
         state.selectedSection = .settings
         let settingsView = MainWindowView(appState: state)
             .preferredColorScheme(.dark)

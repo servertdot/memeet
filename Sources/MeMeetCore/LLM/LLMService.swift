@@ -1,0 +1,363 @@
+import Foundation
+
+public enum LLMError: LocalizedError {
+    case disabled
+    case missingAPIKey(String)
+    case invalidURL(String)
+    case httpError(Int, String)
+    case emptyResponse
+
+    public var errorDescription: String? {
+        switch self {
+        case .disabled: return "LLM-обработка выключена в настройках."
+        case .missingAPIKey(let provider): return "Не задан API-ключ для \(provider)."
+        case .invalidURL(let u): return "Некорректный URL сервера: \(u)"
+        case .httpError(let code, let body): return "HTTP \(code): \(body.prefix(180))"
+        case .emptyResponse: return "Модель вернула пустой ответ."
+        }
+    }
+}
+
+public final class LLMService: @unchecked Sendable {
+    private let session: URLSession
+
+    public init(timeoutSeconds: TimeInterval = 45) {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = timeoutSeconds
+        cfg.timeoutIntervalForResource = timeoutSeconds + 15
+        self.session = URLSession(configuration: cfg)
+    }
+
+    /// Polishes a voice dictation using user's dictionary and recent learned correction pairs as few-shot context.
+    public func polishDictation(
+        text: String,
+        config: LLMConfiguration,
+        apiKey: String,
+        dictionaryTerms: [String],
+        recentCorrections: [CorrectionPair],
+        appContext: String?
+    ) async throws -> String {
+        guard config.dictationMode != .off else { return text }
+
+        let dictList = dictionaryTerms.prefix(40).joined(separator: ", ")
+        let fewShot = recentCorrections.prefix(15)
+            .map { "- \"\($0.wrongText)\" -> \"\($0.rightText)\"" }
+            .joined(separator: "\n")
+
+        var system = """
+        You are an ultra-fast, faithful voice-dictation post-processor for Russian and English (including mixed Ru+En tech speech).
+        Rules:
+        1. Fix obvious speech-recognition typos, English technical terms/brands, punctuation, and capitalization.
+        2. Remove verbal fillers ("ээ", "мм", "ну типа") only if they are pure hesitation; preserve the speaker's exact meaning, language, and tone.
+        3. NEVER add commentary, explanations, quotes, or prefixes. Return ONLY the cleaned text.
+        """
+        if !dictList.isEmpty {
+            system += "\nUser personal dictionary (prefer exact spelling): \(dictList)"
+        }
+        if !fewShot.isEmpty {
+            system += "\nUser's past corrections (apply similar patterns):\n\(fewShot)"
+        }
+        if let appContext, !appContext.isEmpty {
+            system += "\nActive app context: \(appContext)"
+        }
+
+        let cleaned = try await complete(
+            mode: config.dictationMode,
+            config: config,
+            apiKey: apiKey,
+            systemPrompt: system,
+            userPrompt: text,
+            temperature: 0.1,
+            maxTokens: 1024
+        )
+        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? text : trimmed
+    }
+
+    /// Generates structured meeting notes (Summary, Decisions, Action Items, Open Questions) from speaker-labeled segments.
+    public func generateMeetingSummary(
+        title: String,
+        contextHint: String,
+        segments: [MeetingSegment],
+        config: LLMConfiguration,
+        apiKey: String
+    ) async throws -> String {
+        guard config.meetingSummaryMode != .off else {
+            throw LLMError.disabled
+        }
+        guard !segments.isEmpty else {
+            throw LLMError.emptyResponse
+        }
+
+        let transcript = segments.map { seg in
+            "[\(Self.formatTimestamp(seg.startSec))] \(seg.speakerLabel): \(seg.displayText)"
+        }.joined(separator: "\n")
+
+        let system = """
+        Ты — ассистент для конспектов созвонов (как Granola). Отвечай на основном языке созвона (обычно русский, сохраняя английские термины в оригинале).
+        Сделай чёткий, лаконичный и полезный конспект в Markdown со следующими разделами (пропускай раздел, если по нему ничего не было):
+        ## Краткое резюме
+        ## Ключевые решения
+        ## Action Items (с указанием ответственного: Я / Собеседник, если понятно)
+        ## Открытые вопросы и детали
+        Опирайся строго на факты из транскрипта, ничего не придумывай.
+        """
+
+        var user = "Встреча: \(title)\n"
+        if !contextHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            user += "Контекст / участники: \(contextHint)\n"
+        }
+        user += "\nТранскрипт:\n\(transcript)"
+
+        return try await complete(
+            mode: config.meetingSummaryMode,
+            config: config,
+            apiKey: apiKey,
+            systemPrompt: system,
+            userPrompt: user,
+            temperature: 0.25,
+            maxTokens: 2048
+        )
+    }
+
+    /// Quick connectivity check for Settings ("Проверить подключение").
+    public func testConnection(mode: LLMProcessingMode, config: LLMConfiguration, apiKey: String) async throws -> String {
+        let reply = try await complete(
+            mode: mode,
+            config: config,
+            apiKey: apiKey,
+            systemPrompt: "Reply with exactly: OK",
+            userPrompt: "Ping",
+            temperature: 0.0,
+            maxTokens: 16
+        )
+        return reply.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - Provider Dispatch
+
+    private func complete(
+        mode: LLMProcessingMode,
+        config: LLMConfiguration,
+        apiKey: String,
+        systemPrompt: String,
+        userPrompt: String,
+        temperature: Double,
+        maxTokens: Int
+    ) async throws -> String {
+        switch mode {
+        case .off:
+            throw LLMError.disabled
+        case .offlineLocal:
+            return try await callOpenAICompatible(
+                baseURL: config.localBaseURL,
+                model: config.localModel,
+                apiKey: nil,
+                systemPrompt: systemPrompt,
+                userPrompt: userPrompt,
+                temperature: temperature,
+                maxTokens: maxTokens
+            )
+        case .cloudHybrid:
+            let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else {
+                throw LLMError.missingAPIKey(config.cloudProvider.displayName)
+            }
+            switch config.cloudProvider {
+            case .openAICompatible:
+                return try await callOpenAICompatible(
+                    baseURL: config.cloudBaseURL,
+                    model: config.cloudModel,
+                    apiKey: key,
+                    systemPrompt: systemPrompt,
+                    userPrompt: userPrompt,
+                    temperature: temperature,
+                    maxTokens: maxTokens
+                )
+            case .anthropic:
+                return try await callAnthropic(
+                    baseURL: config.cloudBaseURL,
+                    model: config.cloudModel,
+                    apiKey: key,
+                    systemPrompt: systemPrompt,
+                    userPrompt: userPrompt,
+                    temperature: temperature,
+                    maxTokens: maxTokens
+                )
+            case .gemini:
+                return try await callGemini(
+                    baseURL: config.cloudBaseURL,
+                    model: config.cloudModel,
+                    apiKey: key,
+                    systemPrompt: systemPrompt,
+                    userPrompt: userPrompt,
+                    temperature: temperature,
+                    maxTokens: maxTokens
+                )
+            }
+        }
+    }
+
+    private func callOpenAICompatible(
+        baseURL: String,
+        model: String,
+        apiKey: String?,
+        systemPrompt: String,
+        userPrompt: String,
+        temperature: Double,
+        maxTokens: Int
+    ) async throws -> String {
+        let trimmedBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let endpoint = trimmedBase.hasSuffix("/chat/completions") ? trimmedBase : "\(trimmedBase)/chat/completions"
+        guard let url = URL(string: endpoint) else {
+            throw LLMError.invalidURL(endpoint)
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let apiKey, !apiKey.isEmpty {
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+
+        let payload: [String: Any] = [
+            "model": model,
+            "temperature": temperature,
+            "max_tokens": maxTokens,
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": userPrompt]
+            ]
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response) = try await session.data(for: req)
+        try validateHTTP(response: response, data: data)
+
+        struct OAIResponse: Decodable {
+            struct Choice: Decodable {
+                struct Message: Decodable { let content: String? }
+                let message: Message
+            }
+            let choices: [Choice]
+        }
+        let decoded = try JSONDecoder().decode(OAIResponse.self, from: data)
+        guard let text = decoded.choices.first?.message.content, !text.isEmpty else {
+            throw LLMError.emptyResponse
+        }
+        return text
+    }
+
+    private func callAnthropic(
+        baseURL: String,
+        model: String,
+        apiKey: String,
+        systemPrompt: String,
+        userPrompt: String,
+        temperature: Double,
+        maxTokens: Int
+    ) async throws -> String {
+        let trimmedBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let endpoint = trimmedBase.hasSuffix("/messages") ? trimmedBase : "\(trimmedBase)/messages"
+        guard let url = URL(string: endpoint) else {
+            throw LLMError.invalidURL(endpoint)
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+
+        let payload: [String: Any] = [
+            "model": model,
+            "max_tokens": maxTokens,
+            "temperature": temperature,
+            "system": systemPrompt,
+            "messages": [
+                ["role": "user", "content": userPrompt]
+            ]
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response) = try await session.data(for: req)
+        try validateHTTP(response: response, data: data)
+
+        struct AnthropicResponse: Decodable {
+            struct Block: Decodable { let text: String? }
+            let content: [Block]
+        }
+        let decoded = try JSONDecoder().decode(AnthropicResponse.self, from: data)
+        let text = decoded.content.compactMap(\.text).joined(separator: "\n")
+        guard !text.isEmpty else { throw LLMError.emptyResponse }
+        return text
+    }
+
+    private func callGemini(
+        baseURL: String,
+        model: String,
+        apiKey: String,
+        systemPrompt: String,
+        userPrompt: String,
+        temperature: Double,
+        maxTokens: Int
+    ) async throws -> String {
+        let trimmedBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let endpoint = "\(trimmedBase)/models/\(model):generateContent"
+        guard let url = URL(string: endpoint) else {
+            throw LLMError.invalidURL(endpoint)
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+
+        let payload: [String: Any] = [
+            "system_instruction": ["parts": [["text": systemPrompt]]],
+            "contents": [["role": "user", "parts": [["text": userPrompt]]]],
+            "generationConfig": [
+                "temperature": temperature,
+                "maxOutputTokens": maxTokens
+            ]
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response) = try await session.data(for: req)
+        try validateHTTP(response: response, data: data)
+
+        struct GeminiResponse: Decodable {
+            struct Candidate: Decodable {
+                struct Content: Decodable {
+                    struct Part: Decodable { let text: String? }
+                    let parts: [Part]?
+                }
+                let content: Content?
+            }
+            let candidates: [Candidate]?
+        }
+        let decoded = try JSONDecoder().decode(GeminiResponse.self, from: data)
+        let text = decoded.candidates?.first?.content?.parts?.compactMap(\.text).joined() ?? ""
+        guard !text.isEmpty else { throw LLMError.emptyResponse }
+        return text
+    }
+
+    private func validateHTTP(response: URLResponse, data: Data) throws {
+        guard let http = response as? HTTPURLResponse else { return }
+        guard (200..<300).contains(http.statusCode) else {
+            let body = String(data: data, encoding: .utf8) ?? ""
+            throw LLMError.httpError(http.statusCode, body)
+        }
+    }
+
+    public static func formatTimestamp(_ sec: Double) -> String {
+        let total = max(0, Int(sec))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
+    }
+}

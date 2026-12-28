@@ -98,4 +98,65 @@ final class MeMeetCoreTests: XCTestCase {
         let decoded = try JSONDecoder().decode(HotkeyBinding.self, from: encoded)
         XCTAssertEqual(decoded, tog)
     }
+
+    func testMeetingStorageSegmentsAndSpeakerRename() throws {
+        let tmpPath = NSTemporaryDirectory() + "memeet-meetings-\(UUID().uuidString).sqlite"
+        defer { try? FileManager.default.removeItem(atPath: tmpPath) }
+
+        let db = try MeMeetDatabase(path: tmpPath)
+        let meeting = try db.insertMeeting(MeetingRecord(title: "Sync 18:00", language: "ru", contextHint: "Саша, TinyASR"))
+        XCTAssertGreaterThan(meeting.id, 0)
+
+        let s1 = try db.insertMeetingSegment(MeetingSegment(meetingId: meeting.id, channel: .me, startSec: 1.0, endSec: 4.0, rawText: "Привет!"))
+        let s2 = try db.insertMeetingSegment(MeetingSegment(meetingId: meeting.id, channel: .remote, startSec: 4.5, endSec: 9.0, rawText: "Привет, тестируем Гранулу"))
+        XCTAssertGreaterThan(s1.id, 0)
+        XCTAssertGreaterThan(s2.id, 0)
+
+        try db.updateMeetingSegmentEdit(id: s2.id, editedText: "Привет, тестируем Granola")
+        try db.renameMeetingChannelSpeaker(meetingId: meeting.id, channel: .remote, newLabel: "Саша")
+        try db.finishMeeting(id: meeting.id, endedAt: Date(), durationMs: 60_000)
+
+        let fetched = try db.fetchMeetingSegments(meetingId: meeting.id)
+        XCTAssertEqual(fetched.count, 2)
+        XCTAssertEqual(fetched[1].speakerLabel, "Саша")
+        XCTAssertEqual(fetched[1].displayText, "Привет, тестируем Granola")
+
+        let meetings = try db.fetchMeetings(search: "Granola")
+        XCTAssertEqual(meetings.count, 1)
+        XCTAssertEqual(meetings[0].segmentCount, 2)
+
+        try db.deleteMeeting(id: meeting.id)
+        XCTAssertTrue(try db.fetchMeetingSegments(meetingId: meeting.id).isEmpty)
+    }
+
+    func testEchoDeduplicatorSuppressesSpeakerBleedOnly() {
+        let dedup = EchoDeduplicator()
+        dedup.recordRemote(text: "Да, отлично слышно, давай обсудим релиз завтра", startSec: 10.0, endSec: 14.0)
+
+        // Bleed of remote speech picked up by mic 0.3s later -> suppressed
+        XCTAssertTrue(dedup.isLikelyEchoOfRemote(text: "отлично слышно давай обсудим релиз завтра", startSec: 10.3, endSec: 14.2))
+        // Different user reply at the same time -> kept
+        XCTAssertFalse(dedup.isLikelyEchoOfRemote(text: "Супер, тогда я закрою задачу сегодня вечером", startSec: 14.5, endSec: 17.0))
+        // Same phrase much later (user intentionally quoting) -> kept
+        XCTAssertFalse(dedup.isLikelyEchoOfRemote(text: "отлично слышно давай обсудим релиз завтра", startSec: 30.0, endSec: 34.0))
+    }
+
+    func testLLMConfigRoundTripAndTimestampFormatting() throws {
+        let cfg = LLMConfiguration(
+            dictationMode: .cloudHybrid,
+            meetingSummaryMode: .offlineLocal,
+            localBaseURL: "http://127.0.0.1:11434/v1",
+            localModel: "qwen2.5:7b",
+            cloudProvider: .gemini,
+            cloudBaseURL: CloudLLMProvider.gemini.defaultBaseURL,
+            cloudModel: CloudLLMProvider.gemini.defaultModel
+        )
+        let data = try JSONEncoder().encode(cfg)
+        let decoded = try JSONDecoder().decode(LLMConfiguration.self, from: data)
+        XCTAssertEqual(decoded, cfg)
+
+        XCTAssertEqual(LLMService.formatTimestamp(5), "00:05")
+        XCTAssertEqual(LLMService.formatTimestamp(125), "02:05")
+        XCTAssertEqual(LLMService.formatTimestamp(3665), "1:01:05")
+    }
 }

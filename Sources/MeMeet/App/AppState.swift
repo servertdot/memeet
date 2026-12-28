@@ -24,6 +24,10 @@ private final class ASRSessionWorker: @unchecked Sendable {
         }
     }
 
+    func currentEngine() -> TinyASREngine? {
+        queue.sync { self.engine }
+    }
+
     func loadModels(completion: @escaping @Sendable (Result<(TinyASREngine, String), Error>) -> Void) {
         queue.async {
             guard let paths = ModelManager.locateModels() else {
@@ -275,6 +279,42 @@ final class AppState: ObservableObject {
     @Published var correctionPairs: [CorrectionPair] = []
     @Published var lastLearningBanner: String?
 
+    // Stage 2: Meetings state
+    @Published var meetings: [MeetingRecord] = []
+    @Published var selectedMeetingId: Int64?
+    @Published var activeMeetingSegments: [MeetingSegment] = []
+    @Published var isMeetingRecording: Bool = false
+    @Published var activeRecordingMeetingId: Int64?
+    @Published var liveMeetingMePartial: String = ""
+    @Published var liveMeetingRemotePartial: String = ""
+    @Published var liveMeetingMeLevel: Float = 0
+    @Published var liveMeetingRemoteLevel: Float = 0
+    @Published var meetingElapsedSeconds: Int = 0
+    @Published var systemAudioActive: Bool = false
+    @Published var systemAudioWarning: String?
+    @Published var preMeetingContextHint: String = ""
+
+    // Stage 2: Offline & Hybrid LLM state
+    @Published var llmConfig: LLMConfiguration {
+        didSet {
+            if let data = try? JSONEncoder().encode(llmConfig) {
+                UserDefaults.standard.set(data, forKey: "memeet.llmConfig")
+            }
+            if oldValue.cloudProvider != llmConfig.cloudProvider {
+                cloudAPIKey = KeychainStore.loadAPIKey(for: llmConfig.cloudProvider)
+            }
+        }
+    }
+    @Published var cloudAPIKey: String = "" {
+        didSet {
+            KeychainStore.saveAPIKey(cloudAPIKey, for: llmConfig.cloudProvider)
+        }
+    }
+    @Published var isGeneratingSummary: Bool = false
+    @Published var summaryError: String?
+    @Published var llmConnectionStatus: String?
+    @Published var isTestingLLMConnection: Bool = false
+
     // Permissions
     @Published var hasMicPermission: Bool = false
     @Published var hasAccessibilityPermission: Bool = false
@@ -316,10 +356,14 @@ final class AppState: ObservableObject {
     private let micCapture = MicCapture()
     private let hotkeyManager = GlobalHotkeyManager()
     private let editWatcher = EditWatcher()
+    private let meetingRecorder = MeetingRecorder()
+    private let llmService = LLMService()
 
     private var activeContextSnapshot = SmartContextSnapshot()
     private var activeContextPhrasesCount: Int = 0
     private var recordingStartedAt: Date?
+    private var meetingStartedAt: Date?
+    private var meetingTimer: Timer?
     private var activeSessionGeneration: UInt64 = 0
 
     let hudController = FloatingHUDController()
@@ -335,6 +379,15 @@ final class AppState: ObservableObject {
         self.autoLearnEnabled = ud.object(forKey: "memeet.autoLearn") as? Bool ?? true
         self.autoPasteEnabled = ud.object(forKey: "memeet.autoPaste") as? Bool ?? true
         self.showLiveCaptionAboveHUD = ud.object(forKey: "memeet.showLiveCaption") as? Bool ?? true
+
+        let loadedLLM: LLMConfiguration
+        if let data = ud.data(forKey: "memeet.llmConfig"),
+           let decoded = try? JSONDecoder().decode(LLMConfiguration.self, from: data) {
+            loadedLLM = decoded
+        } else {
+            loadedLLM = LLMConfiguration()
+        }
+        self.llmConfig = loadedLLM
 
         if previewMode {
             self.database = nil
@@ -384,6 +437,52 @@ final class AppState: ObservableObject {
                 )
             ]
             self.selectedDictationId = 1
+            self.meetings = [
+                MeetingRecord(
+                    id: 1,
+                    title: "Product Sync · TinyASR",
+                    startedAt: now.addingTimeInterval(-1800),
+                    endedAt: now.addingTimeInterval(-320),
+                    language: "ru",
+                    contextHint: "Саша, Дима, MeMeet, Core Audio Process Tap, Ollama",
+                    summaryMarkdown: """
+                    ## Краткое резюме
+                    Обсудили архитектуру MeMeet на базе локального движка TinyASR и переход на двухканальную запись созвонов.
+
+                    ## Ключевые решения
+                    - Используем нативный Core Audio Process Tap без BlackHole и без прав на запись экрана.
+                    - Делаем независимый выбор Offline LLM (Ollama / MLX) и Hybrid Cloud API.
+
+                    ## Action Items
+                    - **Я**: Проверить качество разделения «Я / Собеседник» на реальном созвоне.
+                    - **Собеседник**: Подготовить список терминов для словаря проекта.
+                    """,
+                    status: .completed,
+                    durationMs: 1_480_000,
+                    segmentCount: 4,
+                    previewText: "Привет! Давай протестируем двухканальную запись в MeMeet..."
+                ),
+                MeetingRecord(
+                    id: 2,
+                    title: "Design Review 14:00",
+                    startedAt: now.addingTimeInterval(-86_400),
+                    endedAt: now.addingTimeInterval(-84_600),
+                    language: "ru",
+                    contextHint: "UI, NavigationSplitView, HUD",
+                    summaryMarkdown: "",
+                    status: .completed,
+                    durationMs: 1_800_000,
+                    segmentCount: 2,
+                    previewText: "Сделали тонкий хедер и два отдельных хоткея для диктовки."
+                )
+            ]
+            self.selectedMeetingId = 1
+            self.activeMeetingSegments = [
+                MeetingSegment(id: 1, meetingId: 1, channel: .me, speakerLabel: "Я", startSec: 3.2, endSec: 9.8, rawText: "Привет! Давай протестируем двухканальную запись в MeMeet — слышно ли меня нормально?"),
+                MeetingSegment(id: 2, meetingId: 1, channel: .remote, speakerLabel: "Саша", startSec: 10.4, endSec: 18.9, rawText: "Да, отлично слышно! Круто, что системный звук захватывается нативно через Core Audio Process Tap без BlackHole."),
+                MeetingSegment(id: 3, meetingId: 1, channel: .me, speakerLabel: "Я", startSec: 19.6, endSec: 27.1, rawText: "Ага, и правки любого слова прямо в этом транскрипте сразу обучают личный словарь TinyASR."),
+                MeetingSegment(id: 4, meetingId: 1, channel: .remote, speakerLabel: "Саша", startSec: 28.0, endSec: 36.5, rawText: "Супер, тогда после созвона прогоним саммари через локальную Ollama или Gemini API.")
+            ]
             self.dictionaryTerms = [
                 DictionaryTerm(id: 1, phrase: "TinyASR", usageCount: 6, source: .autoEdit),
                 DictionaryTerm(id: 2, phrase: "Granola", usageCount: 4, source: .autoEdit),
@@ -397,6 +496,7 @@ final class AppState: ObservableObject {
             return
         }
 
+        self.cloudAPIKey = KeychainStore.loadAPIKey(for: loadedLLM.cloudProvider)
         self.database = try? MeMeetDatabase()
 
         refreshPermissions()
@@ -435,6 +535,22 @@ final class AppState: ObservableObject {
     var selectedDictation: DictationRecord? {
         guard let id = selectedDictationId else { return filteredDictations.first }
         return dictations.first(where: { $0.id == id }) ?? filteredDictations.first
+    }
+
+    var filteredMeetings: [MeetingRecord] {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return meetings }
+        return meetings.filter {
+            $0.title.lowercased().contains(q) ||
+            $0.previewText.lowercased().contains(q) ||
+            $0.summaryMarkdown.lowercased().contains(q) ||
+            $0.contextHint.lowercased().contains(q)
+        }
+    }
+
+    var selectedMeeting: MeetingRecord? {
+        guard let id = selectedMeetingId else { return filteredMeetings.first }
+        return meetings.first(where: { $0.id == id }) ?? filteredMeetings.first
     }
 
     // MARK: - Setup & Permissions
@@ -539,6 +655,36 @@ final class AppState: ObservableObject {
                 )
             }
         }
+
+        meetingRecorder.onCommittedSegment = { [weak self] segment in
+            DispatchQueue.main.async {
+                self?.handleCommittedMeetingSegment(segment)
+            }
+        }
+        meetingRecorder.onPartialText = { [weak self] channel, partial in
+            DispatchQueue.main.async {
+                guard let self, self.isMeetingRecording else { return }
+                switch channel {
+                case .me: self.liveMeetingMePartial = partial
+                case .remote: self.liveMeetingRemotePartial = partial
+                }
+            }
+        }
+        meetingRecorder.onAudioLevel = { [weak self] channel, level in
+            DispatchQueue.main.async {
+                guard let self, self.isMeetingRecording else { return }
+                switch channel {
+                case .me: self.liveMeetingMeLevel = level
+                case .remote: self.liveMeetingRemoteLevel = level
+                }
+            }
+        }
+        meetingRecorder.onSystemAudioStatus = { [weak self] ok, warning in
+            DispatchQueue.main.async {
+                self?.systemAudioActive = ok
+                self?.systemAudioWarning = warning
+            }
+        }
     }
 
     func loadEngineAsync() {
@@ -569,8 +715,25 @@ final class AppState: ObservableObject {
         dictations = (try? database.fetchDictations(limit: 200)) ?? []
         dictionaryTerms = (try? database.fetchTerms(limit: 500)) ?? []
         correctionPairs = (try? database.fetchCorrections()) ?? []
+        meetings = (try? database.fetchMeetings(limit: 200)) ?? []
         if selectedDictationId == nil {
             selectedDictationId = dictations.first?.id
+        }
+        if selectedMeetingId == nil {
+            selectedMeetingId = meetings.first?.id
+        }
+        if let mid = selectedMeeting?.id {
+            activeMeetingSegments = (try? database.fetchMeetingSegments(meetingId: mid)) ?? []
+        } else {
+            activeMeetingSegments = []
+        }
+    }
+
+    func selectMeeting(id: Int64) {
+        selectedMeetingId = id
+        summaryError = nil
+        if let database {
+            activeMeetingSegments = (try? database.fetchMeetingSegments(meetingId: id)) ?? []
         }
     }
 
@@ -589,6 +752,10 @@ final class AppState: ObservableObject {
 
     func startDictation() {
         guard dictationPhase == .idle else { return }
+        if isMeetingRecording {
+            showHUDToast("Сначала остановите запись созвона")
+            return
+        }
         guard isEngineReady else {
             showHUDToast("Модель tinyasr ещё загружается…")
             return
@@ -709,6 +876,56 @@ final class AppState: ObservableObject {
         let pairs = (try? database?.fetchCorrections(forAppBundleId: bundleId, onlyAutoApply: true)) ?? []
         let corrected = DiffLearningEngine.applyCorrections(to: rawText, pairs: pairs)
 
+        let cfg = llmConfig
+        if cfg.dictationMode != .off {
+            let terms = dictionaryTerms.map(\.phrase)
+            let apiKey = cloudAPIKey
+            let appCtx = [snapshot.appName, snapshot.windowTitle].filter { !$0.isEmpty }.joined(separator: " — ")
+            let service = llmService
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let polished = (try? await service.polishDictation(
+                    text: corrected.text,
+                    config: cfg,
+                    apiKey: apiKey,
+                    dictionaryTerms: terms,
+                    recentCorrections: pairs,
+                    appContext: appCtx.isEmpty ? nil : appCtx
+                )) ?? corrected.text
+
+                self.persistAndDeliverDictation(
+                    rawText: rawText,
+                    finalText: polished,
+                    language: language,
+                    durationMs: durationMs,
+                    snapshot: snapshot,
+                    contextPhrasesCount: contextPhrasesCount,
+                    appliedCorrectionsCount: corrected.appliedCount
+                )
+            }
+        } else {
+            persistAndDeliverDictation(
+                rawText: rawText,
+                finalText: corrected.text,
+                language: language,
+                durationMs: durationMs,
+                snapshot: snapshot,
+                contextPhrasesCount: contextPhrasesCount,
+                appliedCorrectionsCount: corrected.appliedCount
+            )
+        }
+    }
+
+    private func persistAndDeliverDictation(
+        rawText: String,
+        finalText: String,
+        language: String,
+        durationMs: Int,
+        snapshot: SmartContextSnapshot,
+        contextPhrasesCount: Int,
+        appliedCorrectionsCount: Int
+    ) {
+        let bundleId = snapshot.appBundleId.isEmpty ? nil : snapshot.appBundleId
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm"
         let title = "Dictation \(formatter.string(from: Date()))"
@@ -716,14 +933,14 @@ final class AppState: ObservableObject {
         let record = DictationRecord(
             title: title,
             rawText: rawText,
-            finalText: corrected.text,
+            finalText: finalText,
             appName: snapshot.appName.isEmpty ? nil : snapshot.appName,
             appBundleId: bundleId,
             windowTitle: snapshot.windowTitle.isEmpty ? nil : snapshot.windowTitle,
             language: language,
             durationMs: durationMs,
             contextPhrasesCount: contextPhrasesCount,
-            appliedCorrectionsCount: corrected.appliedCount
+            appliedCorrectionsCount: appliedCorrectionsCount
         )
 
         let savedRecord = (try? database?.insertDictation(record)) ?? record
@@ -734,20 +951,278 @@ final class AppState: ObservableObject {
 
         let isSelfFrontmost = snapshot.appBundleId == Bundle.main.bundleIdentifier
         if autoPasteEnabled && !isSelfFrontmost {
-            let outcome = TextInjector.inject(corrected.text, restoreClipboard: true)
+            let outcome = TextInjector.inject(finalText, restoreClipboard: true)
             if outcome == .copiedOnly {
                 showHUDToast("Скопировано в буфер (включите Accessibility для автовставки)")
             } else if autoLearnEnabled {
                 editWatcher.beginWatching(
                     dictationId: savedRecord.id,
-                    insertedText: corrected.text,
+                    insertedText: finalText,
                     appBundleId: bundleId
                 )
             }
         } else if !isSelfFrontmost {
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(corrected.text, forType: .string)
+            NSPasteboard.general.setString(finalText, forType: .string)
             showHUDToast("Скопировано в буфер обмена")
+        }
+    }
+
+    // MARK: - Stage 2: Dual-Channel Meetings Lifecycle
+
+    func toggleMeetingRecording() {
+        if isMeetingRecording {
+            stopMeeting()
+        } else {
+            startMeeting()
+        }
+    }
+
+    func startMeeting() {
+        guard !isMeetingRecording else { return }
+        if dictationPhase != .idle {
+            cancelDictation()
+        }
+        guard let engine = asrWorker.currentEngine() else {
+            showHUDToast("Модель tinyasr ещё загружается…")
+            return
+        }
+
+        if !hasMicPermission {
+            Task {
+                let granted = await MicCapture.requestAccess()
+                await MainActor.run {
+                    self.hasMicPermission = granted
+                    if granted {
+                        self.startMeetingInternal(engine: engine)
+                    } else {
+                        self.showHUDToast("Нужен доступ к микрофону")
+                    }
+                }
+            }
+            return
+        }
+
+        startMeetingInternal(engine: engine)
+    }
+
+    private func startMeetingInternal(engine: TinyASREngine) {
+        guard let database else { return }
+
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm"
+        let title = "Meeting \(df.string(from: Date()))"
+        let hint = preMeetingContextHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lang = languageMode == .en ? "en" : "ru"
+
+        let newMeeting = MeetingRecord(
+            title: title,
+            startedAt: Date(),
+            language: lang,
+            contextHint: hint,
+            status: .recording
+        )
+        guard let saved = try? database.insertMeeting(newMeeting) else { return }
+
+        let terms = (try? database.fetchTerms(limit: 200)) ?? []
+        let hintSnapshot = hint.isEmpty ? nil : SmartContextSnapshot(windowTitle: hint, nearbyText: hint)
+        let phrases = DiffLearningEngine.buildContextPhrases(terms: terms, smartContext: hintSnapshot, maxPhrases: 220)
+        let corrections = (try? database.fetchCorrections(onlyAutoApply: true)) ?? []
+
+        do {
+            try meetingRecorder.start(
+                meetingId: saved.id,
+                engine: engine,
+                language: lang,
+                contextPhrases: phrases,
+                corrections: corrections
+            )
+            activeRecordingMeetingId = saved.id
+            selectedMeetingId = saved.id
+            selectedSection = .meetings
+            isMeetingRecording = true
+            meetingStartedAt = Date()
+            meetingElapsedSeconds = 0
+            liveMeetingMePartial = ""
+            liveMeetingRemotePartial = ""
+            summaryError = nil
+            reloadData()
+
+            meetingTimer?.invalidate()
+            meetingTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, let start = self.meetingStartedAt else { return }
+                    self.meetingElapsedSeconds = Int(Date().timeIntervalSince(start))
+                }
+            }
+        } catch {
+            try? database.deleteMeeting(id: saved.id)
+            showHUDToast("Не удалось начать запись созвона: \(error.localizedDescription)")
+        }
+    }
+
+    func stopMeeting() {
+        guard isMeetingRecording else { return }
+        meetingTimer?.invalidate()
+        meetingTimer = nil
+
+        let meetingId = activeRecordingMeetingId
+        let started = meetingStartedAt ?? Date()
+        let durationMs = max(1000, Int(Date().timeIntervalSince(started) * 1000))
+
+        isMeetingRecording = false
+        liveMeetingMePartial = ""
+        liveMeetingRemotePartial = ""
+        liveMeetingMeLevel = 0
+        liveMeetingRemoteLevel = 0
+
+        let recorder = meetingRecorder
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            recorder.stop(discardPending: false)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let meetingId {
+                    try? self.database?.finishMeeting(id: meetingId, endedAt: Date(), durationMs: durationMs)
+                }
+                self.activeRecordingMeetingId = nil
+                self.reloadData()
+            }
+        }
+    }
+
+    private func handleCommittedMeetingSegment(_ segment: MeetingSegment) {
+        guard let database else { return }
+        if let saved = try? database.insertMeetingSegment(segment) {
+            if selectedMeeting?.id == saved.meetingId {
+                activeMeetingSegments.append(saved)
+                activeMeetingSegments.sort {
+                    if $0.startSec != $1.startSec { return $0.startSec < $1.startSec }
+                    return $0.id < $1.id
+                }
+            }
+            meetings = (try? database.fetchMeetings(limit: 200)) ?? meetings
+        }
+    }
+
+    func saveMeetingSegmentEdit(segment: MeetingSegment, editedText: String) {
+        let cleaned = editedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned != segment.displayText, let database else { return }
+        try? database.updateMeetingSegmentEdit(id: segment.id, editedText: cleaned)
+
+        if let learned = try? DiffLearningEngine.learnAndPersist(
+            database: database,
+            original: segment.displayText,
+            edited: cleaned,
+            appBundleId: nil,
+            source: .transcriptEdit
+        ), !learned.isEmpty {
+            let summary = formatLearningSummary(learned)
+            lastLearningBanner = summary
+            showHUDToast("Выучено из созвона: \(summary)")
+        }
+        reloadData()
+    }
+
+    func renameMeetingSpeaker(meetingId: Int64, channel: MeetingChannel, newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let database else { return }
+        try? database.renameMeetingChannelSpeaker(meetingId: meetingId, channel: channel, newLabel: trimmed)
+        // Also learn the person's name into the personal dictionary for future Context Biasing
+        if trimmed != "Я" && trimmed != "Собеседник" {
+            _ = try? database.upsertTerm(phrase: trimmed, source: .manual)
+        }
+        reloadData()
+    }
+
+    func updateMeetingMeta(id: Int64, title: String? = nil, contextHint: String? = nil, summaryMarkdown: String? = nil) {
+        try? database?.updateMeetingMeta(id: id, title: title, contextHint: contextHint, summaryMarkdown: summaryMarkdown)
+        reloadData()
+    }
+
+    func deleteMeeting(_ meeting: MeetingRecord) {
+        if activeRecordingMeetingId == meeting.id {
+            stopMeeting()
+        }
+        try? database?.deleteMeeting(id: meeting.id)
+        if selectedMeetingId == meeting.id {
+            selectedMeetingId = nil
+        }
+        reloadData()
+    }
+
+    func generateMeetingSummary(for meeting: MeetingRecord) {
+        guard !isGeneratingSummary else { return }
+        let segments = (try? database?.fetchMeetingSegments(meetingId: meeting.id)) ?? activeMeetingSegments
+        guard !segments.isEmpty else {
+            summaryError = "В созвоне пока нет реплик для генерации конспекта."
+            return
+        }
+        guard llmConfig.meetingSummaryMode != .off else {
+            summaryError = "Выберите режим Offline LLM или Hybrid Cloud API в Settings → AI."
+            return
+        }
+
+        isGeneratingSummary = true
+        summaryError = nil
+        let cfg = llmConfig
+        let apiKey = cloudAPIKey
+        let service = llmService
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let md = try await service.generateMeetingSummary(
+                    title: meeting.title,
+                    contextHint: meeting.contextHint,
+                    segments: segments,
+                    config: cfg,
+                    apiKey: apiKey
+                )
+                try? self.database?.updateMeetingMeta(id: meeting.id, summaryMarkdown: md)
+                self.isGeneratingSummary = false
+                self.reloadData()
+            } catch {
+                self.isGeneratingSummary = false
+                self.summaryError = error.localizedDescription
+            }
+        }
+    }
+
+    func exportMeetingMarkdown(meeting: MeetingRecord) -> String {
+        let segments = (try? database?.fetchMeetingSegments(meetingId: meeting.id)) ?? activeMeetingSegments
+        var lines: [String] = ["# \(meeting.title)", ""]
+        if !meeting.summaryMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append(meeting.summaryMarkdown)
+            lines.append("")
+            lines.append("---")
+            lines.append("")
+        }
+        lines.append("## Transcript")
+        lines.append("")
+        for seg in segments {
+            lines.append("- **[\(LLMService.formatTimestamp(seg.startSec))] \(seg.speakerLabel):** \(seg.displayText)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    func testLLMConnection(mode: LLMProcessingMode) {
+        guard !isTestingLLMConnection else { return }
+        isTestingLLMConnection = true
+        llmConnectionStatus = nil
+        let cfg = llmConfig
+        let apiKey = cloudAPIKey
+        let service = llmService
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let reply = try await service.testConnection(mode: mode, config: cfg, apiKey: apiKey)
+                self.isTestingLLMConnection = false
+                self.llmConnectionStatus = "Успешно: \(reply)"
+            } catch {
+                self.isTestingLLMConnection = false
+                self.llmConnectionStatus = "Ошибка: \(error.localizedDescription)"
+            }
         }
     }
 
