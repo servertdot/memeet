@@ -59,13 +59,13 @@ final class MeetingOverlayController {
             return
         }
 
-        // Keep bottom-right corner anchored so the drawer grows upward & leftward cleanly
-        var newX = current.maxX - targetSize.width
+        // Keep horizontal center & bottom edge anchored so the drawer opens dead-center directly above the pill
+        var newX = current.midX - targetSize.width / 2
         var newY = current.minY
 
         if let visible = (panel.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame {
-            newX = max(visible.minX + 8, min(newX, visible.maxX - targetSize.width - 8))
-            newY = max(visible.minY + 8, min(newY, visible.maxY - targetSize.height - 8))
+            newX = max(visible.minX + 12, min(newX, visible.maxX - targetSize.width - 12))
+            newY = max(visible.minY + 12, min(newY, visible.maxY - targetSize.height - 12))
         }
 
         let targetFrame = NSRect(x: newX, y: newY, width: targetSize.width, height: targetSize.height)
@@ -110,7 +110,10 @@ final class MeetingOverlayController {
         let screen = NSScreen.main ?? NSScreen.screens.first
         guard let visible = screen?.visibleFrame else { return }
         let size = Self.panelSize(for: mode)
-        let x = visible.maxX - size.width - 18
+        // Center horizontally over the right-side expanded footprint so expanding never shifts sideways
+        let expandedWidth = Self.panelSize(for: .expanded).width
+        let anchorCenterX = visible.maxX - expandedWidth / 2 - 18
+        let x = anchorCenterX - size.width / 2
         let y = visible.minY + 18
         isProgrammaticFrameChange = true
         panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
@@ -136,7 +139,7 @@ struct MeetingOverlayRootView: View {
     @State private var liveNotesDraft: String = ""
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 8) {
+        VStack(alignment: .center, spacing: 8) {
             Spacer(minLength: 0)
 
             if appState.isMeetingRecording {
@@ -157,7 +160,7 @@ struct MeetingOverlayRootView: View {
             }
         }
         .padding(8)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .animation(.spring(response: 0.24, dampingFraction: 0.88), value: appState.meetingOverlayMode)
         .onAppear { syncNotes() }
         .onChange(of: appState.activeRecordingMeetingId) { _, _ in syncNotes() }
@@ -287,14 +290,14 @@ struct MeetingOverlayRootView: View {
             Button {
                 appState.meetingOverlayMode = .minimized
             } label: {
-                Image(systemName: "minus")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(MeMeetTheme.textMuted)
-                    .frame(width: 20, height: 24)
-                    .contentShape(Rectangle())
+                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(MeMeetTheme.textSecondary)
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(Color.white.opacity(0.07)))
             }
             .buttonStyle(.plain)
-            .help(appState.tr("Minimize to button", ru: "Свернуть в одну кнопку"))
+            .help(appState.tr("Minimize to compact button", ru: "Свернуть в мини-кнопку"))
         }
         .padding(.horizontal, 8)
         .frame(height: 36)
