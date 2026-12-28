@@ -446,6 +446,18 @@ struct SettingsView: View {
                             .toggleStyle(.switch)
                             .fixedSize()
                     }
+
+                    Divider().overlay(MeMeetTheme.border)
+
+                    settingsRow(
+                        "Приглушать системный звук при диктовке",
+                        subtitle: "Опускает громкость до ~3% на время речи и возвращает обратно"
+                    ) {
+                        Toggle("", isOn: $appState.duckSystemAudioDuringDictation)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .fixedSize()
+                    }
                 }
 
                 settingsSection("Самообучение и контекст") {

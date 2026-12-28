@@ -364,6 +364,9 @@ final class AppState: ObservableObject {
     @Published var showLiveCaptionAboveHUD: Bool {
         didSet { UserDefaults.standard.set(showLiveCaptionAboveHUD, forKey: "memeet.showLiveCaption") }
     }
+    @Published var duckSystemAudioDuringDictation: Bool {
+        didSet { UserDefaults.standard.set(duckSystemAudioDuringDictation, forKey: "memeet.duckAudio") }
+    }
 
     private let asrWorker = ASRSessionWorker()
     private let database: MeMeetDatabase?
@@ -371,6 +374,7 @@ final class AppState: ObservableObject {
     private let hotkeyManager = GlobalHotkeyManager()
     private let editWatcher = EditWatcher()
     private let meetingRecorder = MeetingRecorder()
+    private let volumeDucker = SystemVolumeDucker()
     private let llmService = LLMService()
 
     private var activeContextSnapshot = SmartContextSnapshot()
@@ -393,6 +397,7 @@ final class AppState: ObservableObject {
         self.autoLearnEnabled = ud.object(forKey: "memeet.autoLearn") as? Bool ?? true
         self.autoPasteEnabled = ud.object(forKey: "memeet.autoPaste") as? Bool ?? true
         self.showLiveCaptionAboveHUD = ud.object(forKey: "memeet.showLiveCaption") as? Bool ?? true
+        self.duckSystemAudioDuringDictation = ud.object(forKey: "memeet.duckAudio") as? Bool ?? true
 
         let loadedLLM: LLMConfiguration
         if let data = ud.data(forKey: "memeet.llmConfig"),
@@ -527,6 +532,11 @@ final class AppState: ObservableObject {
             Task { @MainActor [weak self] in
                 self?.refreshPermissions()
             }
+        }
+
+        let ducker = volumeDucker
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
+            ducker.restore()
         }
     }
 
@@ -833,7 +843,11 @@ final class AppState: ObservableObject {
 
         do {
             try micCapture.start()
+            if duckSystemAudioDuringDictation {
+                volumeDucker.duck(to: 0.03)
+            }
         } catch {
+            volumeDucker.restore()
             dictationPhase = .idle
             hudController.hide()
             showHUDToast(error.localizedDescription)
@@ -844,6 +858,7 @@ final class AppState: ObservableObject {
         guard dictationPhase != .idle else { return }
         activeSessionGeneration &+= 1
         micCapture.stop()
+        volumeDucker.restore()
         dictationPhase = .idle
         liveCommittedText = ""
         livePartialText = ""
@@ -856,6 +871,7 @@ final class AppState: ObservableObject {
         guard dictationPhase == .recording else { return }
         dictationPhase = .finalizing
         micCapture.stop()
+        volumeDucker.restore()
 
         let gen = activeSessionGeneration
         let startedAt = recordingStartedAt ?? Date()
