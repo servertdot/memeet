@@ -450,13 +450,19 @@ struct SettingsView: View {
                     Divider().overlay(MeMeetTheme.border)
 
                     settingsRow(
-                        "Приглушать системный звук при диктовке",
-                        subtitle: "Опускает громкость до ~3% на время речи и возвращает обратно"
+                        "Громкость системы при диктовке",
+                        subtitle: "Приглушает звук на время речи и возвращает обратно (100% — без приглушения)"
                     ) {
-                        Toggle("", isOn: $appState.duckSystemAudioDuringDictation)
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .fixedSize()
+                        HStack(spacing: 10) {
+                            Slider(value: $appState.dictationDuckVolumePercent, in: 0...100, step: 1)
+                                .frame(width: 140)
+                                .controlSize(.small)
+                            Text(duckVolumeLabel)
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(appState.dictationDuckVolumePercent >= 100 ? MeMeetTheme.textMuted : MeMeetTheme.textPrimary)
+                                .frame(width: 42, alignment: .trailing)
+                        }
+                        .fixedSize()
                     }
                 }
 
@@ -702,6 +708,10 @@ struct SettingsView: View {
                 .frame(alignment: .trailing)
         }
         .padding(.vertical, 10)
+    }
+
+    private var duckVolumeLabel: String {
+        "\(Int(appState.dictationDuckVolumePercent.rounded()))%"
     }
 
     private func presetChip(_ title: String, action: @escaping () -> Void) -> some View {

@@ -26,6 +26,9 @@ struct MeMeetApp: App {
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified(showsTitle: false))
         .defaultSize(width: 1120, height: 700)
+        .commands {
+            MeMeetCommands(appState: appState)
+        }
 
         MenuBarExtra {
             MenuBarContentView(appState: appState)
@@ -85,5 +88,21 @@ struct MenuBarContentView: View {
             NSApp.terminate(nil)
         }
         .keyboardShortcut("q")
+    }
+}
+
+struct MeMeetCommands: Commands {
+    @ObservedObject var appState: AppState
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button("Settings…") {
+                appState.selectedSection = .settings
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            .keyboardShortcut(",", modifiers: .command)
+        }
     }
 }

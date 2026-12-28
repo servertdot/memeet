@@ -364,8 +364,8 @@ final class AppState: ObservableObject {
     @Published var showLiveCaptionAboveHUD: Bool {
         didSet { UserDefaults.standard.set(showLiveCaptionAboveHUD, forKey: "memeet.showLiveCaption") }
     }
-    @Published var duckSystemAudioDuringDictation: Bool {
-        didSet { UserDefaults.standard.set(duckSystemAudioDuringDictation, forKey: "memeet.duckAudio") }
+    @Published var dictationDuckVolumePercent: Double {
+        didSet { UserDefaults.standard.set(dictationDuckVolumePercent, forKey: "memeet.duckVolumePercent") }
     }
 
     private let asrWorker = ASRSessionWorker()
@@ -397,7 +397,7 @@ final class AppState: ObservableObject {
         self.autoLearnEnabled = ud.object(forKey: "memeet.autoLearn") as? Bool ?? true
         self.autoPasteEnabled = ud.object(forKey: "memeet.autoPaste") as? Bool ?? true
         self.showLiveCaptionAboveHUD = ud.object(forKey: "memeet.showLiveCaption") as? Bool ?? true
-        self.duckSystemAudioDuringDictation = ud.object(forKey: "memeet.duckAudio") as? Bool ?? true
+        self.dictationDuckVolumePercent = ud.object(forKey: "memeet.duckVolumePercent") as? Double ?? 5.0
 
         let loadedLLM: LLMConfiguration
         if let data = ud.data(forKey: "memeet.llmConfig"),
@@ -843,8 +843,8 @@ final class AppState: ObservableObject {
 
         do {
             try micCapture.start()
-            if duckSystemAudioDuringDictation {
-                volumeDucker.duck(to: 0.03)
+            if dictationDuckVolumePercent < 99.5 {
+                volumeDucker.duck(to: Float(dictationDuckVolumePercent / 100.0))
             }
         } catch {
             volumeDucker.restore()
