@@ -722,6 +722,405 @@ public final class LocalIntentRouter: @unchecked Sendable {
         return .dictate(confidence: max(dictationScore, 0.5))
     }
 
+    // MARK: - Fast Zero-LLM Navigation Action Matcher
+
+    private enum FastNavigationActionKind: Sendable {
+        case scroll(direction: String, amount: Int)
+        case pressHotkey(keys: String)
+        case toggleMute
+    }
+
+    private struct FastNavigationSpec: Sendable {
+        let kind: FastNavigationActionKind
+        let summaryEn: String
+        let summaryRu: String
+        let risk: VoiceActionRisk
+    }
+
+    private static let fastNavigationMultiStepConjunctions: Set<String> = [
+        "и",
+        "затем",
+        "потом",
+        "после",
+        "and",
+        "then"
+    ]
+
+    private static let fastNavigationBlockedVerbs: Set<String> = [
+        "напиши",
+        "написать",
+        "введи",
+        "ввести",
+        "создай",
+        "создать",
+        "добавь",
+        "добавить",
+        "запиши",
+        "записать",
+        "напомни",
+        "напомнить",
+        "переведи",
+        "перевести",
+        "перепиши",
+        "переписать",
+        "составь",
+        "ответь",
+        "суммаризируй",
+        "type",
+        "write",
+        "create",
+        "remind",
+        "translate",
+        "rewrite",
+        "summarize",
+        "draft"
+    ]
+
+    private static let fastNavigationPoliteWords: Set<String> = [
+        "пожалуйста",
+        "please"
+    ]
+
+    private static let fastNavigationLookup: [String: FastNavigationSpec] = {
+        let entries: [([String], FastNavigationSpec)] = [
+            (
+                [
+                    "прокрути вниз",
+                    "прокрутить вниз",
+                    "листай вниз",
+                    "скролл вниз",
+                    "вниз",
+                    "ниже",
+                    "пролистай вниз",
+                    "прокрути немного вниз",
+                    "прокрути чуть вниз",
+                    "scroll down",
+                    "scroll slightly down"
+                ],
+                FastNavigationSpec(
+                    kind: .scroll(direction: "down", amount: 6),
+                    summaryEn: "Scroll down",
+                    summaryRu: "Прокрутить вниз",
+                    risk: .low
+                )
+            ),
+            (
+                [
+                    "прокрути вверх",
+                    "прокрутить вверх",
+                    "листай вверх",
+                    "скролл вверх",
+                    "вверх",
+                    "выше",
+                    "пролистай вверх",
+                    "прокрути немного вверх",
+                    "прокрути чуть вверх",
+                    "scroll up",
+                    "scroll slightly up"
+                ],
+                FastNavigationSpec(
+                    kind: .scroll(direction: "up", amount: 6),
+                    summaryEn: "Scroll up",
+                    summaryRu: "Прокрутить вверх",
+                    risk: .low
+                )
+            ),
+            (
+                [
+                    "прокрути влево",
+                    "прокрутить влево",
+                    "листай влево",
+                    "пролистай влево",
+                    "скролл влево",
+                    "scroll left"
+                ],
+                FastNavigationSpec(
+                    kind: .scroll(direction: "left", amount: 6),
+                    summaryEn: "Scroll left",
+                    summaryRu: "Прокрутить влево",
+                    risk: .low
+                )
+            ),
+            (
+                [
+                    "прокрути вправо",
+                    "прокрутить вправо",
+                    "листай вправо",
+                    "пролистай вправо",
+                    "скролл вправо",
+                    "scroll right"
+                ],
+                FastNavigationSpec(
+                    kind: .scroll(direction: "right", amount: 6),
+                    summaryEn: "Scroll right",
+                    summaryRu: "Прокрутить вправо",
+                    risk: .low
+                )
+            ),
+            (
+                [
+                    "страница вниз",
+                    "страницу вниз",
+                    "page down"
+                ],
+                FastNavigationSpec(
+                    kind: .pressHotkey(keys: "pagedown"),
+                    summaryEn: "Page down",
+                    summaryRu: "Страница вниз",
+                    risk: .low
+                )
+            ),
+            (
+                [
+                    "страница вверх",
+                    "страницу вверх",
+                    "page up"
+                ],
+                FastNavigationSpec(
+                    kind: .pressHotkey(keys: "pageup"),
+                    summaryEn: "Page up",
+                    summaryRu: "Страница вверх",
+                    risk: .low
+                )
+            ),
+            (
+                [
+                    "назад",
+                    "вернись назад",
+                    "go back",
+                    "back"
+                ],
+                FastNavigationSpec(
+                    kind: .pressHotkey(keys: "cmd+["),
+                    summaryEn: "Go back",
+                    summaryRu: "Назад",
+                    risk: .low
+                )
+            ),
+            (
+                [
+                    "вперед",
+                    "вперёд",
+                    "go forward",
+                    "forward"
+                ],
+                FastNavigationSpec(
+                    kind: .pressHotkey(keys: "cmd+]"),
+                    summaryEn: "Go forward",
+                    summaryRu: "Вперёд",
+                    risk: .low
+                )
+            ),
+            (
+                [
+                    "новая вкладка",
+                    "открой новую вкладку",
+                    "new tab",
+                    "open new tab"
+                ],
+                FastNavigationSpec(
+                    kind: .pressHotkey(keys: "cmd+t"),
+                    summaryEn: "New tab",
+                    summaryRu: "Новая вкладка",
+                    risk: .low
+                )
+            ),
+            (
+                [
+                    "закрой вкладку",
+                    "закрыть вкладку",
+                    "close tab"
+                ],
+                FastNavigationSpec(
+                    kind: .pressHotkey(keys: "cmd+w"),
+                    summaryEn: "Close tab",
+                    summaryRu: "Закрыть вкладку",
+                    risk: .low
+                )
+            ),
+            (
+                [
+                    "нажми энтер",
+                    "нажми enter",
+                    "энтер",
+                    "нажми ввод",
+                    "press enter",
+                    "press return",
+                    "hit enter"
+                ],
+                FastNavigationSpec(
+                    kind: .pressHotkey(keys: "return"),
+                    summaryEn: "Press Enter",
+                    summaryRu: "Нажать Enter",
+                    risk: .medium
+                )
+            ),
+            (
+                [
+                    "нажми эскейп",
+                    "нажми escape",
+                    "эскейп",
+                    "press escape",
+                    "press esc"
+                ],
+                FastNavigationSpec(
+                    kind: .pressHotkey(keys: "escape"),
+                    summaryEn: "Press Escape",
+                    summaryRu: "Нажать Escape",
+                    risk: .low
+                )
+            ),
+            (
+                [
+                    "скопируй",
+                    "копировать",
+                    "copy"
+                ],
+                FastNavigationSpec(
+                    kind: .pressHotkey(keys: "cmd+c"),
+                    summaryEn: "Copy",
+                    summaryRu: "Копировать",
+                    risk: .low
+                )
+            ),
+            (
+                [
+                    "вставь",
+                    "вставить",
+                    "paste"
+                ],
+                FastNavigationSpec(
+                    kind: .pressHotkey(keys: "cmd+v"),
+                    summaryEn: "Paste",
+                    summaryRu: "Вставить",
+                    risk: .low
+                )
+            ),
+            (
+                [
+                    "отмени ввод",
+                    "отменить действие",
+                    "верни как было",
+                    "undo"
+                ],
+                FastNavigationSpec(
+                    kind: .pressHotkey(keys: "cmd+z"),
+                    summaryEn: "Undo",
+                    summaryRu: "Отменить действие",
+                    risk: .low
+                )
+            ),
+            (
+                [
+                    "выключи звук",
+                    "включи звук",
+                    "без звука",
+                    "убери звук",
+                    "отключи звук",
+                    "mute",
+                    "unmute",
+                    "mute audio",
+                    "unmute audio",
+                    "toggle mute",
+                    "mute sound"
+                ],
+                FastNavigationSpec(
+                    kind: .toggleMute,
+                    summaryEn: "Toggle system audio mute",
+                    summaryRu: "Переключить звук системы",
+                    risk: .low
+                )
+            )
+        ]
+
+        var table: [String: FastNavigationSpec] = [:]
+        table.reserveCapacity(entries.reduce(0) { $0 + $1.0.count })
+        for (phrases, spec) in entries {
+            for phrase in phrases {
+                let key = normalizeNavigationText(phrase)
+                if !key.isEmpty {
+                    table[key] = spec
+                }
+            }
+        }
+        return table
+    }()
+
+    /// Pure, deterministic, zero-LLM matcher for concise RU/EN navigation, editing, and mute commands
+    /// (works even when the CoreML embedder is unavailable).
+    ///
+    /// Rejects multi-step phrases (containing conjunctions like "и", "затем", "потом", "and", "then"),
+    /// text-composition verbs ("напиши", "введи", "type", "write", ...), commands outside 1...6 words,
+    /// and Live-mode voice control phrases ("отмена", "cancel", "стоп", "stop").
+    public static func matchFastNavigationAction(command: String) -> VoiceActionPlan? {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let normalized = normalizeNavigationText(trimmed)
+        let words = normalized.split(separator: " ").map(String.init)
+        guard (1...6).contains(words.count) else { return nil }
+
+        for word in words {
+            if fastNavigationMultiStepConjunctions.contains(word) || fastNavigationBlockedVerbs.contains(word) {
+                return nil
+            }
+        }
+
+        let matchedSpec: FastNavigationSpec?
+        if let direct = fastNavigationLookup[normalized] {
+            matchedSpec = direct
+        } else {
+            var strippedWords = words
+            while let first = strippedWords.first, fastNavigationPoliteWords.contains(first) {
+                strippedWords.removeFirst()
+            }
+            while let last = strippedWords.last, fastNavigationPoliteWords.contains(last) {
+                strippedWords.removeLast()
+            }
+            guard !strippedWords.isEmpty else { return nil }
+            let candidate = strippedWords.joined(separator: " ")
+            matchedSpec = fastNavigationLookup[candidate]
+        }
+
+        guard let spec = matchedSpec else { return nil }
+
+        let tool: String
+        let args: [String: Any]
+        switch spec.kind {
+        case let .scroll(direction, amount):
+            tool = "scroll"
+            args = ["direction": direction, "amount": amount]
+        case let .pressHotkey(keys):
+            tool = "press_hotkey"
+            args = ["keys": keys]
+        case .toggleMute:
+            tool = "toggle_mute"
+            args = [:]
+        }
+
+        let rawArgsData = (try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys])) ?? Data("{}".utf8)
+        let previews: [VoiceActionArgPreview] = args.keys.sorted().compactMap { key in
+            guard let val = args[key] else { return nil }
+            let rendered = "\(val)".trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rendered.isEmpty else { return nil }
+            return VoiceActionArgPreview(key: key, value: rendered)
+        }
+
+        return VoiceActionPlan(
+            tool: tool,
+            rawArgumentsData: rawArgsData,
+            argumentPreviews: previews,
+            summary: L10n.tr(spec.summaryEn, ru: spec.summaryRu),
+            commandText: trimmed,
+            risk: spec.risk,
+            referencedMeetings: []
+        )
+    }
+
+    private static func normalizeNavigationText(_ text: String) -> String {
+        normalizeText(text).replacingOccurrences(of: "ё", with: "е")
+    }
+
     // MARK: - Wake Prefix Utility
 
     /// Strips a leading wake word/prefix (case-insensitive, tolerating trailing punctuation) if present.

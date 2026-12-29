@@ -33,10 +33,10 @@ final class FloatingHUDController {
     private var panel: NSPanel?
     private weak var appState: AppState?
 
-    private static let compactWidth: CGFloat = 380
-    private static let compactHeight: CGFloat = 112
+    private static let compactWidth: CGFloat = 420
+    private static let compactHeight: CGFloat = 136
     private static let cardWidth: CGFloat = 440
-    private static let cardHeight: CGFloat = 290
+    private static let cardHeight: CGFloat = 360
 
     private var isCardExpanded = false
 
@@ -127,28 +127,39 @@ struct FloatingHUDView: View {
                     .transition(.opacity.combined(with: .move(edge: .bottom)).combined(with: .scale(scale: 0.96)))
             }
 
-            // Live Multi-Step Agent Progress Pill (shown between checkpoints while agent is observing/acting)
-            if let progress = appState.activeAgentProgress, appState.pendingVoiceAction == nil, appState.dictationPhase == .idle {
+            // Live Multi-Step Agent Progress Pill (hidden when Live Mode is active because liveActionPillView shows step/status + Stop)
+            if let progress = appState.activeAgentProgress,
+               appState.pendingVoiceAction == nil,
+               appState.dictationPhase == .idle,
+               !appState.isLiveActionActive {
                 agentProgressPillView(progress)
                     .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
 
-            // Expandable Voice Command Answer Card (shown when no editable field is focused, e.g. Q&A or read-only reply draft)
-            if let card = appState.voiceCommandCard, appState.pendingVoiceAction == nil, appState.activeAgentProgress == nil, appState.dictationPhase == .idle {
+            // Expandable Voice Command Answer Card (shown when no editable field is focused, e.g. Q&A or read-only reply draft; stays visible in Live Mode)
+            if let card = appState.voiceCommandCard,
+               appState.pendingVoiceAction == nil,
+               appState.activeAgentProgress == nil,
+               appState.dictationPhase == .idle {
                 voiceCommandCardView(card)
                     .transition(.opacity.combined(with: .move(edge: .bottom)).combined(with: .scale(scale: 0.96)))
             }
 
-            // Compact toast pill in the exact same HUD spot:
-            // - Learned edit diff: old word (gray) -> new word (green)
-            // - Clipboard fallback / Voice Command confirmation
-            if let toast = appState.hudToast, appState.dictationPhase == .idle, appState.voiceCommandCard == nil, appState.pendingVoiceAction == nil, appState.activeAgentProgress == nil {
+            // Compact toast pill above the bottom pill (also visible above the LIVE pill in Live Mode)
+            if let toast = appState.hudToast,
+               appState.dictationPhase == .idle,
+               appState.voiceCommandCard == nil,
+               appState.pendingVoiceAction == nil,
+               appState.activeAgentProgress == nil {
                 toastPillView(toast)
                     .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
 
-            // Compact live streaming caption above the pill when speaking
+            // Compact live streaming caption above the pill when speaking (Dictation or Live Action Mode)
             if appState.dictationPhase != .idle && appState.showLiveCaptionAboveHUD && !appState.liveDisplayText.isEmpty {
+                liveCaptionView
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            } else if appState.isLiveActionActive && appState.showLiveCaptionAboveHUD && !appState.liveDisplayText.isEmpty && appState.pendingVoiceAction == nil {
                 liveCaptionView
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             } else if appState.dictationPhase == .recording && isVoiceCommand && appState.voiceCommandSelectionChars > 0 {
@@ -156,8 +167,11 @@ struct FloatingHUDView: View {
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            // Ultra-compact floating dark pill (green for Dictation, blue-sparkle for Voice Command)
-            if appState.dictationPhase != .idle {
+            // Bottom floating pill: Live Action Mode pill (always visible while Live is on) or Dictation/Voice Command pill
+            if appState.isLiveActionActive {
+                liveActionPillView
+                    .transition(.scale(scale: 0.92).combined(with: .opacity))
+            } else if appState.dictationPhase != .idle {
                 recordingPillView
                     .transition(.scale(scale: 0.92).combined(with: .opacity))
             }
@@ -165,6 +179,9 @@ struct FloatingHUDView: View {
         .padding(.bottom, 4)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .animation(.spring(response: 0.22, dampingFraction: 0.86), value: appState.dictationPhase)
+        .animation(.spring(response: 0.22, dampingFraction: 0.86), value: appState.liveActionPhase)
+        .animation(.easeOut(duration: 0.16), value: appState.liveActionHistory.last?.id)
+        .animation(.easeOut(duration: 0.14), value: appState.liveDisplayText.isEmpty)
         .animation(.easeOut(duration: 0.16), value: appState.hudToast)
         .animation(.spring(response: 0.24, dampingFraction: 0.88), value: appState.voiceCommandCard)
         .animation(.spring(response: 0.24, dampingFraction: 0.88), value: appState.pendingVoiceAction)
@@ -294,6 +311,33 @@ struct FloatingHUDView: View {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color.white.opacity(0.04))
                         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1))
+                )
+            }
+
+            if appState.isLiveActionActive && !appState.isExecutingVoiceAction {
+                HStack(spacing: 6) {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.recordRed)
+                    Text(appState.tr(
+                        "Say \"Yes / Run\" or \"No / Cancel\" — or click below",
+                        ru: "Скажите «Да / Выполняй» или «Нет / Отмена» — или нажмите мышью"
+                    ))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.78))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(MeMeetTheme.recordRed.opacity(0.10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .stroke(MeMeetTheme.recordRed.opacity(0.24), lineWidth: 1)
+                        )
                 )
             }
 
@@ -621,7 +665,7 @@ struct FloatingHUDView: View {
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 5)
-        .frame(maxWidth: 350)
+        .frame(maxWidth: 370)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(hex: 0x1A1B1C, opacity: 0.93)))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -629,6 +673,168 @@ struct FloatingHUDView: View {
         )
         .compositingGroup()
         .shadow(color: .black.opacity(0.38), radius: 10, y: 3)
+    }
+
+    private var liveActionPillView: some View {
+        let phase = appState.liveActionPhase
+        let isBusy: Bool = switch phase {
+        case .processing, .acting:
+            true
+        case .inactive, .listening, .awaitingConfirmation:
+            false
+        }
+        let accentColor: Color = isBusy ? MeMeetTheme.accentBlue : MeMeetTheme.recordRed
+
+        return HStack(spacing: 7) {
+            // Pulsing LIVE indicator dot + monospaced LIVE badge
+            HStack(spacing: 4.5) {
+                LivePulseDot(color: accentColor, isPulsing: true)
+
+                Text("LIVE")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .tracking(0.5)
+                    .foregroundStyle(accentColor)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(accentColor.opacity(0.16)))
+            }
+            .fixedSize()
+
+            // Compact live 120Hz waveform (coral/red while listening, smooth blue wave while processing/acting)
+            SmoothWaveformCanvas(
+                buffer: appState.waveformBuffer,
+                isFinalizing: isBusy,
+                barColor: accentColor
+            )
+            .frame(width: 36, height: 16)
+            .fixedSize()
+
+            // Concise phase-specific status
+            liveActionStatusView(for: phase)
+
+            // Right-side controls: Stop current action (when busy) + Exit Live Mode (always)
+            HStack(spacing: 5) {
+                if isBusy {
+                    Button {
+                        appState.cancelCurrentLiveAction()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 7.5, weight: .bold))
+                            .foregroundStyle(Color.white.opacity(0.92))
+                            .frame(width: 18, height: 18)
+                            .background(Circle().fill(MeMeetTheme.accentBlue.opacity(0.28)))
+                            .overlay(Circle().stroke(MeMeetTheme.accentBlue.opacity(0.45), lineWidth: 0.75))
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(appState.tr("Stop current action (Esc)", ru: "Остановить действие (Esc)"))
+                    .transition(.scale(scale: 0.8).combined(with: .opacity))
+                }
+
+                Button {
+                    appState.stopLiveActionMode(reason: .userButton)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(Color.white.opacity(0.7))
+                        .frame(width: 18, height: 18)
+                        .background(Circle().fill(Color.white.opacity(0.1)))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help(appState.tr(
+                    "Exit Live Mode (\(appState.liveActionHotkeySummary))",
+                    ru: "Выйти из Live-режима (\(appState.liveActionHotkeySummary))"
+                ))
+            }
+            .fixedSize()
+        }
+        .padding(.leading, 9)
+        .padding(.trailing, 7)
+        .frame(height: 30)
+        .frame(maxWidth: 392)
+        .background(Capsule().fill(Color(hex: 0x1A1B1E, opacity: 0.97)))
+        .overlay(
+            Capsule().stroke(accentColor.opacity(isBusy ? 0.48 : 0.44), lineWidth: 1)
+        )
+        .compositingGroup()
+        .shadow(color: .black.opacity(0.52), radius: 14, y: 5)
+    }
+
+    @ViewBuilder
+    private func liveActionStatusView(for phase: LiveActionPhase) -> some View {
+        switch phase {
+        case .listening:
+            if let last = appState.liveActionHistory.last,
+               !last.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: last.succeeded ? "checkmark" : "exclamationmark")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(last.succeeded ? MeMeetTheme.waveformGreen : MeMeetTheme.warningAmber)
+                    Text(last.summary)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.82))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            } else {
+                Text(appState.tr("Listening for commands…", ru: "Слушаю команды…"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.78))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+        case .processing(let cmd):
+            let statusText: String = {
+                if let custom = appState.voiceCommandStatusText,
+                   !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return custom
+                }
+                let trimmed = cmd.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? appState.tr("Thinking…", ru: "Думаю…") : trimmed
+            }()
+            Text(statusText)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.92))
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+        case .acting(let summary, let step, let maxSteps):
+            let resolvedStep = step ?? appState.activeAgentProgress?.currentStep
+            let resolvedMax = maxSteps ?? appState.activeAgentProgress?.maxSteps
+            HStack(spacing: 5) {
+                if let resolvedStep {
+                    let badge = resolvedMax.map { "\(resolvedStep)/\($0)" } ?? "\(resolvedStep)"
+                    Text(badge)
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(MeMeetTheme.accentBlue)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(MeMeetTheme.accentBlue.opacity(0.16)))
+                        .fixedSize()
+                }
+                let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedText = trimmedSummary.isEmpty
+                    ? (appState.activeAgentProgress?.statusText ?? appState.tr("Running…", ru: "Выполняю…"))
+                    : trimmedSummary
+                Text(resolvedText)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.92))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+        case .awaitingConfirmation:
+            Text(appState.tr("Say Yes / Cancel", ru: "Скажите «Да» или «Отмена»"))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.9))
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+        case .inactive:
+            EmptyView()
+        }
     }
 
     private var recordingPillView: some View {
@@ -764,7 +970,9 @@ private struct SmoothWaveformCanvas: View {
 
                 let barCount = 9
                 let barWidth: CGFloat = 2.0
-                let spacing: CGFloat = 3.0
+                let idealSpacing: CGFloat = 3.0
+                let maxFittingSpacing = (size.width - CGFloat(barCount) * barWidth) / CGFloat(max(1, barCount - 1))
+                let spacing = max(1.0, min(idealSpacing, maxFittingSpacing))
                 let totalWidth = CGFloat(barCount) * barWidth + CGFloat(barCount - 1) * spacing
                 let startX = (size.width - totalWidth) * 0.5
                 let midY = size.height * 0.5
@@ -799,6 +1007,54 @@ private struct SmoothWaveformCanvas: View {
                     let path = Path(roundedRect: rect, cornerRadius: barWidth * 0.5)
                     context.fill(path, with: .color(color))
                 }
+            }
+        }
+    }
+}
+
+/// Smooth, Reduce-Motion-aware pulsing indicator dot for the Live Action Mode HUD pill.
+private struct LivePulseDot: View {
+    let color: Color
+    let isPulsing: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var animatePulse = false
+
+    var body: some View {
+        ZStack {
+            if isPulsing && !reduceMotion {
+                Circle()
+                    .fill(color.opacity(0.45))
+                    .frame(width: 7, height: 7)
+                    .scaleEffect(animatePulse ? 2.1 : 1.0)
+                    .opacity(animatePulse ? 0.0 : 0.72)
+            }
+            Circle()
+                .fill(color)
+                .frame(width: 6.5, height: 6.5)
+                .shadow(color: color.opacity(0.5), radius: 3)
+        }
+        .frame(width: 10, height: 10)
+        .onAppear {
+            restartPulse(active: isPulsing && !reduceMotion)
+        }
+        .onChange(of: isPulsing) { _, active in
+            restartPulse(active: active && !reduceMotion)
+        }
+        .onChange(of: reduceMotion) { _, reduced in
+            restartPulse(active: isPulsing && !reduced)
+        }
+    }
+
+    private func restartPulse(active: Bool) {
+        if active {
+            animatePulse = false
+            withAnimation(.easeOut(duration: 1.35).repeatForever(autoreverses: false)) {
+                animatePulse = true
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.15)) {
+                animatePulse = false
             }
         }
     }

@@ -5,6 +5,11 @@ import Carbon
 /// Low-level macOS input primitives (hotkeys, text injection, and wheel scrolling)
 /// for deterministic multi-step voice agent execution.
 public enum InputPrimitivesEngine {
+    /// Marker stamped onto `CGEventField.eventSourceUserData` for synthetic keystrokes
+    /// sent by MeMeet so `GlobalHotkeyManager`'s head-of-stream event tap ignores them
+    /// (preventing e.g. `press_hotkey("escape")` in Live Mode from triggering MeMeet's own Cancel/Esc handler).
+    public static let syntheticEventUserDataMarker: Int64 = 0x4D45_4D54_5359_4E54
+
     private static let sensitiveNormalizedHotkeys: Set<String> = [
         "return",
         "cmd+return",
@@ -85,6 +90,8 @@ public enum InputPrimitivesEngine {
 
         keyDown.flags = parsed.flags
         keyUp.flags = parsed.flags
+        keyDown.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserDataMarker)
+        keyUp.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserDataMarker)
         keyDown.post(tap: .cghidEventTap)
         usleep(12_000)
         keyUp.post(tap: .cghidEventTap)

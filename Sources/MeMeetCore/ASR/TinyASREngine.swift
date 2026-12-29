@@ -56,11 +56,40 @@ public struct ASREvent: Decodable, Sendable {
     public let p: Double?
 }
 
+public struct ASREOUEvent: Equatable, Sendable {
+    public let at: Double
+    public let probability: Double
+
+    public init(at: Double, probability: Double) {
+        self.at = at
+        self.probability = probability
+    }
+
+    public var isEndOfUtterance: Bool {
+        probability > 0.5
+    }
+}
+
 public struct TranscriptUpdate: Sendable {
     public let committedText: String
     public let partialText: String
     public let fullText: String
     public let committedWords: [ASRWord]
+    public let eouEvent: ASREOUEvent?
+
+    public init(
+        committedText: String,
+        partialText: String,
+        fullText: String,
+        committedWords: [ASRWord],
+        eouEvent: ASREOUEvent? = nil
+    ) {
+        self.committedText = committedText
+        self.partialText = partialText
+        self.fullText = fullText
+        self.committedWords = committedWords
+        self.eouEvent = eouEvent
+    }
 }
 
 public final class TinyASREngine: @unchecked Sendable {
@@ -234,6 +263,7 @@ public final class TinyASRSession: @unchecked Sendable {
     private let decoder = JSONDecoder()
     private var committedWords: [ASRWord] = []
     private var partialWords: [ASRWord] = []
+    private var lastPushEOU: ASREOUEvent? = nil
 
     fileprivate init(engine: TinyASREngine, raw: OpaquePointer, language: String) {
         self.engine = engine
@@ -267,7 +297,23 @@ public final class TinyASRSession: @unchecked Sendable {
         tinyasr_session_set_context(raw, title, description, caption, score)
     }
 
+    public static func decodeEvents(from json: String) -> [ASREvent] {
+        guard let data = json.data(using: .utf8),
+              let events = try? JSONDecoder().decode([ASREvent].self, from: data) else {
+            return []
+        }
+        return events
+    }
+
+    public static func extractLatestEOU(from events: [ASREvent]) -> ASREOUEvent? {
+        guard let event = events.last(where: { $0.type == "eou" }) else {
+            return nil
+        }
+        return ASREOUEvent(at: event.at ?? 0, probability: event.p ?? 0)
+    }
+
     public func push(samples: [Float]) -> TranscriptUpdate {
+        lastPushEOU = nil
         guard let raw, !samples.isEmpty else {
             return currentUpdate()
         }
@@ -285,6 +331,7 @@ public final class TinyASRSession: @unchecked Sendable {
     }
 
     public func finish() -> TranscriptUpdate {
+        lastPushEOU = nil
         guard let raw else {
             return currentUpdate()
         }
@@ -315,6 +362,8 @@ public final class TinyASRSession: @unchecked Sendable {
                 if let open = event.open { combined.append(contentsOf: open) }
                 if let tail = event.tail { combined.append(contentsOf: tail) }
                 partialWords = combined
+            case "eou":
+                lastPushEOU = ASREOUEvent(at: event.at ?? 0, probability: event.p ?? 0)
             default:
                 break
             }
@@ -336,7 +385,8 @@ public final class TinyASRSession: @unchecked Sendable {
             committedText: committedText,
             partialText: partialText,
             fullText: fullText,
-            committedWords: committedWords
+            committedWords: committedWords,
+            eouEvent: lastPushEOU
         )
     }
 }

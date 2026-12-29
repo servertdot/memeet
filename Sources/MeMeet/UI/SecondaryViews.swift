@@ -809,6 +809,42 @@ struct SettingsView: View {
             }
         }
 
+        settingsSection(appState.tr("Live Action Mode (Continuous Commands)", ru: "Live-режим команд (постоянное прослушивание)"), icon: "dot.radiowaves.left.and.right") {
+            settingsRow(
+                appState.tr("Live Action Mode (Toggle)", ru: "Live-режим команд (Toggle)"),
+                subtitle: appState.tr(
+                    "Separate toggle hotkey for continuous hands-free voice commands (pure action mode, voice Yes/No confirmations, no audio ducking)",
+                    ru: "Отдельный хоткей для непрерывного управления командами голосом (только команды, подтверждение «Да/Нет» голосом, без приглушения звука)"
+                )
+            ) {
+                HotkeyRecorderButton(
+                    binding: $appState.liveActionHotkey,
+                    placeholder: appState.tr("Set shortcut…", ru: "Назначить…")
+                ) { recording in
+                    appState.isRecordingShortcut = recording
+                }
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                appState.tr("Auto-stop after inactivity", ru: "Авто-выключение при тишине"),
+                subtitle: appState.tr(
+                    "Automatically turns off Live Mode if no commands are spoken for this long",
+                    ru: "Автоматически выключает Live-режим, если долго нет команд"
+                )
+            ) {
+                Picker("", selection: $appState.liveActionInactivityMinutes) {
+                    Text(appState.tr("2 min", ru: "2 мин")).tag(2)
+                    Text(appState.tr("4 min", ru: "4 мин")).tag(4)
+                    Text(appState.tr("10 min", ru: "10 мин")).tag(10)
+                    Text(appState.tr("Off", ru: "Выкл")).tag(0)
+                }
+                .labelsHidden()
+                .fixedSize()
+            }
+        }
+
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "info.circle")
                 .font(.system(size: 13))

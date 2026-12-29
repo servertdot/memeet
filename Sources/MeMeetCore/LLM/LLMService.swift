@@ -499,6 +499,51 @@ public final class LLMService: @unchecked Sendable {
         return lower.hasPrefix("anthropic/") || lower.contains("claude")
     }
 
+    /// Formats the most recent Live Action session history entries (up to 5) for LLM context injection.
+    /// Returns an empty string when `history` is empty.
+    public static func formatLiveSessionHistory(_ history: [LiveActionHistoryEntry]) -> String {
+        let recent = Array(history.suffix(5))
+        guard !recent.isEmpty else { return "" }
+
+        var lines: [String] = [
+            "=== LIVE ACTION SESSION HISTORY (recent commands in this continuous voice session) ==="
+        ]
+        for (index, entry) in recent.enumerated() {
+            let status = entry.succeeded ? "ok" : "error"
+            let command = sanitizeLiveHistoryField(entry.command)
+            let tool = sanitizeLiveHistoryField(entry.tool)
+            let summary = sanitizeLiveHistoryField(entry.summary)
+            let outcome = sanitizeLiveHistoryField(entry.outcome)
+
+            var detailParts: [String] = []
+            if !tool.isEmpty {
+                detailParts.append("tool=\(tool)")
+            }
+            if !summary.isEmpty {
+                detailParts.append(summary)
+            }
+            let details = detailParts.joined(separator: " — ")
+
+            var line = "\(index + 1). [\(status)] User: \"\(command)\""
+            if !details.isEmpty {
+                line += " | \(details)"
+            }
+            if !outcome.isEmpty {
+                line += " -> \(outcome)"
+            }
+            lines.append(line)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func sanitizeLiveHistoryField(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Executes an inline Voice Command (rewrite selected text, draft a reply, or answer using local recorded meetings).
     /// Supports both zero-extra-latency preloaded meeting retrieval AND an on-demand `[[FETCH_MEETING: id]]` fallback
     /// that works uniformly across Ollama, LM Studio, MLX, OpenAI, OpenRouter, Claude, and Gemini.
@@ -515,7 +560,9 @@ public final class LLMService: @unchecked Sendable {
         uiSnapshot: UIInspectionSnapshot? = nil,
         referenceDate: Date = Date(),
         fetchMeetingById: (@Sendable (Int64) -> RetrievedMeetingContext?)? = nil,
-        onStatusUpdate: (@Sendable (String) -> Void)? = nil
+        onStatusUpdate: (@Sendable (String) -> Void)? = nil,
+        liveSessionHistory: [LiveActionHistoryEntry] = [],
+        isLiveActionMode: Bool = false
     ) async throws -> VoiceCommandResult {
         let mode = config.voiceCommandMode
         guard mode != .off else {
@@ -527,7 +574,9 @@ public final class LLMService: @unchecked Sendable {
         }
 
         let outcomeMode: VoiceCommandOutcomeMode
-        if context.hasEditableInput && !context.selectedText.isEmpty {
+        if isLiveActionMode {
+            outcomeMode = .action
+        } else if context.hasEditableInput && !context.selectedText.isEmpty {
             outcomeMode = .replaceSelection
         } else if context.hasEditableInput {
             outcomeMode = .insertAtCursor
@@ -537,6 +586,7 @@ public final class LLMService: @unchecked Sendable {
 
         var loadedContexts = meetingContexts
         let canFetchMore = fetchMeetingById != nil && !meetingCatalog.isEmpty
+        let enableActions = config.voiceCommandEnableActions || isLiveActionMode
 
         let firstSystem = buildVoiceCommandSystemPrompt(
             outcomeMode: outcomeMode,
@@ -544,11 +594,13 @@ public final class LLMService: @unchecked Sendable {
             meetingContexts: loadedContexts,
             meetingCatalog: canFetchMore ? meetingCatalog : [],
             allowFetchDirective: canFetchMore,
-            enableActions: config.voiceCommandEnableActions,
+            enableActions: enableActions,
             availableShortcuts: availableShortcuts,
             availableMCPTools: availableMCPTools,
             uiSnapshot: uiSnapshot,
-            referenceDate: referenceDate
+            referenceDate: referenceDate,
+            liveSessionHistory: liveSessionHistory,
+            isLiveActionMode: isLiveActionMode
         )
         let userPrompt = buildVoiceCommandUserPrompt(command: cleanCommand, context: context)
 
@@ -577,11 +629,13 @@ public final class LLMService: @unchecked Sendable {
                 meetingContexts: loadedContexts,
                 meetingCatalog: [],
                 allowFetchDirective: false,
-                enableActions: config.voiceCommandEnableActions,
+                enableActions: enableActions,
                 availableShortcuts: availableShortcuts,
                 availableMCPTools: availableMCPTools,
                 uiSnapshot: uiSnapshot,
-                referenceDate: referenceDate
+                referenceDate: referenceDate,
+                liveSessionHistory: liveSessionHistory,
+                isLiveActionMode: isLiveActionMode
             )
             reply = try await complete(
                 mode: mode,
@@ -600,7 +654,7 @@ public final class LLMService: @unchecked Sendable {
             throw LLMError.emptyResponse
         }
 
-        if config.voiceCommandEnableActions,
+        if enableActions,
            let plan = VoiceActionEngine.parseActionDirective(
                from: cleanedOutput,
                commandText: cleanCommand,
@@ -620,7 +674,7 @@ public final class LLMService: @unchecked Sendable {
         return VoiceCommandResult(
             commandText: cleanCommand,
             outputText: cleanedOutput,
-            mode: outcomeMode,
+            mode: isLiveActionMode ? .answerCard : outcomeMode,
             referencedMeetings: loadedContexts.map(\.title),
             usedMeetingsContext: !loadedContexts.isEmpty
         )
@@ -636,40 +690,55 @@ public final class LLMService: @unchecked Sendable {
         availableShortcuts: [String],
         availableMCPTools: [MCPToolDescriptor],
         uiSnapshot: UIInspectionSnapshot?,
-        referenceDate: Date
+        referenceDate: Date,
+        liveSessionHistory: [LiveActionHistoryEntry] = [],
+        isLiveActionMode: Bool = false
     ) -> String {
         let modeInstruction: String
-        switch outcomeMode {
-        case .replaceSelection:
+        if isLiveActionMode {
             modeInstruction = """
-            Mode: INLINE REWRITE (editable text selection).
-            Your output will IMMEDIATELY replace the user's selected text via paste.
+            Mode: LIVE ACTION MODE (PURE COMMAND MODE).
+            The user is in a continuous hands-free macOS voice command session.
             Rules:
-            1. Return ONLY the final replacement text — zero preamble, zero explanations, zero surrounding quotation marks, no "Here is the rewritten text:".
-            2. Follow the user's spoken instruction faithfully (tone, language, brevity, formatting, reply, translation, grammar fix, etc.).
-            3. Preserve technical terms, URLs, mentions, and structure unless the instruction asks to change them.
+            1. Every spoken utterance is an actionable macOS command or a follow-up to the LIVE ACTION SESSION HISTORY below — NEVER treat the utterance as raw dictation replacement/paste.
+            2. Prefer returning a single [[ACTION]] block that executes the requested command directly.
+            3. Only type or insert text via `type_text` when the user explicitly asks to write, type, enter, or add text (e.g. "напиши ...", "введи ...", "добавь ...", "type ...", "write ...").
+            4. Only return plain answer text (floating answer card, without [[ACTION]]) if the user explicitly asks an informational question (e.g. about a recorded meeting) that has no macOS action.
             """
-        case .insertAtCursor:
-            modeInstruction = """
-            Mode: INLINE COMPOSE (cursor inside an editable input field).
-            Your output will IMMEDIATELY be pasted at the user's cursor.
-            Rules:
-            1. Return ONLY the final text to insert — zero preamble, zero meta-commentary, zero surrounding quotation marks.
-            2. Follow the user's spoken instruction concisely and naturally in the requested language (or the instruction's language).
-            """
-        case .answerCard, .action:
-            modeInstruction = """
-            Mode: FLOATING ASSISTANT CARD (no editable text field is currently focused).
-            Rules:
-            1. If the user asks to draft a reply or rewrite the highlighted text, return ONLY the ready-to-copy message text with no preamble.
-            2. If the user asks a question (e.g. about recorded meetings, decisions, or action items), answer concisely and clearly in the language of the command.
-            """
+        } else {
+            switch outcomeMode {
+            case .replaceSelection:
+                modeInstruction = """
+                Mode: INLINE REWRITE (editable text selection).
+                Your output will IMMEDIATELY replace the user's selected text via paste.
+                Rules:
+                1. Return ONLY the final replacement text — zero preamble, zero explanations, zero surrounding quotation marks, no "Here is the rewritten text:".
+                2. Follow the user's spoken instruction faithfully (tone, language, brevity, formatting, reply, translation, grammar fix, etc.).
+                3. Preserve technical terms, URLs, mentions, and structure unless the instruction asks to change them.
+                """
+            case .insertAtCursor:
+                modeInstruction = """
+                Mode: INLINE COMPOSE (cursor inside an editable input field).
+                Your output will IMMEDIATELY be pasted at the user's cursor.
+                Rules:
+                1. Return ONLY the final text to insert — zero preamble, zero meta-commentary, zero surrounding quotation marks.
+                2. Follow the user's spoken instruction concisely and naturally in the requested language (or the instruction's language).
+                """
+            case .answerCard, .action:
+                modeInstruction = """
+                Mode: FLOATING ASSISTANT CARD (no editable text field is currently focused).
+                Rules:
+                1. If the user asks to draft a reply or rewrite the highlighted text, return ONLY the ready-to-copy message text with no preamble.
+                2. If the user asks a question (e.g. about recorded meetings, decisions, or action items), answer concisely and clearly in the language of the command.
+                """
+            }
         }
 
+        let factRuleIndex = isLiveActionMode ? "5." : "4."
         var system = """
         You are MeMeet Voice Command — an ultra-fast inline AI assistant on macOS invoked by voice.
         \(modeInstruction)
-        4. Rely strictly on facts from the provided selection and recorded meetings. Never fabricate decisions, dates, or quotes.
+        \(factRuleIndex) Rely strictly on facts from the provided selection, session history, and recorded meetings. Never fabricate decisions, dates, or quotes.
         """
 
         let dictList = dictionaryTerms.prefix(35).joined(separator: ", ")
@@ -685,6 +754,11 @@ public final class LLMService: @unchecked Sendable {
                 referenceDate: referenceDate
             )
             system += "\n\n\(toolsBlock)"
+        }
+
+        let liveHistoryBlock = Self.formatLiveSessionHistory(liveSessionHistory)
+        if !liveHistoryBlock.isEmpty {
+            system += "\n\n\(liveHistoryBlock)"
         }
 
         let meetingBlock = MeetingContextRetriever.formatForPrompt(
@@ -737,7 +811,9 @@ public final class LLMService: @unchecked Sendable {
         availableMCPTools: [MCPToolDescriptor],
         config: LLMConfiguration,
         apiKey: String,
-        referenceDate: Date = Date()
+        referenceDate: Date = Date(),
+        liveSessionHistory: [LiveActionHistoryEntry] = [],
+        isLiveActionMode: Bool = false
     ) async throws -> AgentTurnDirective {
         let mode = config.voiceCommandMode
         guard mode != .off else {
@@ -756,7 +832,9 @@ public final class LLMService: @unchecked Sendable {
             meetingCatalog: meetingCatalog,
             availableShortcuts: availableShortcuts,
             availableMCPTools: availableMCPTools,
-            referenceDate: referenceDate
+            referenceDate: referenceDate,
+            liveSessionHistory: liveSessionHistory,
+            isLiveActionMode: isLiveActionMode
         )
         let userPrompt = buildMultiStepAgentUserPrompt(
             goal: cleanGoal,
@@ -795,7 +873,9 @@ public final class LLMService: @unchecked Sendable {
         meetingCatalog: [MeetingCatalogItem],
         availableShortcuts: [String],
         availableMCPTools: [MCPToolDescriptor],
-        referenceDate: Date
+        referenceDate: Date,
+        liveSessionHistory: [LiveActionHistoryEntry] = [],
+        isLiveActionMode: Bool = false
     ) -> String {
         var system = """
         You are MeMeet Multi-Step macOS Agent operating in an Observe → Act → Verify loop.
@@ -825,6 +905,15 @@ public final class LLMService: @unchecked Sendable {
         - Rely strictly on facts from the UI and recorded meetings. Never fabricate names, dates, or quotes.
         """
 
+        if isLiveActionMode {
+            system += "\n\n" + """
+            LIVE ACTION SESSION NOTE:
+            - This goal is part of a continuous hands-free Live Action voice session.
+            - Leverage prior steps in LIVE ACTION SESSION HISTORY below and the active frontmost window to resolve follow-up commands naturally, without repeating already-open apps or already-completed navigation unnecessarily.
+            - Only type text via `type_text` when the user explicitly asked to write, type, enter, or add text.
+            """
+        }
+
         let toolsBlock = VoiceActionEngine.buildToolsPromptSection(
             shortcuts: availableShortcuts,
             mcpTools: availableMCPTools,
@@ -833,6 +922,11 @@ public final class LLMService: @unchecked Sendable {
         )
         if !toolsBlock.isEmpty {
             system += "\n\n\(toolsBlock)"
+        }
+
+        let liveHistoryBlock = Self.formatLiveSessionHistory(liveSessionHistory)
+        if !liveHistoryBlock.isEmpty {
+            system += "\n\n\(liveHistoryBlock)"
         }
 
         let meetingBlock = MeetingContextRetriever.formatForPrompt(

@@ -166,6 +166,9 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     public var voiceCommandBinding: HotkeyBinding? {
         didSet { reconfigure() }
     }
+    public var liveActionBinding: HotkeyBinding? {
+        didSet { reconfigure() }
+    }
     public var cancelBinding: HotkeyBinding? {
         didSet { updateCancelHotKey() }
     }
@@ -182,6 +185,15 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
             }
         }
     }
+    /// Updated by AppState as Live Action Mode enters/leaves active states.
+    public var isLiveActionActive: Bool = false {
+        didSet {
+            if isLiveActionActive {
+                pendingHandsFreeQuickStopKeyCode = nil
+            }
+            updateCancelHotKey()
+        }
+    }
     public var isHandsFreeActive: Bool = false {
         didSet {
             if isHandsFreeActive && !oldValue {
@@ -191,6 +203,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
                 isPTTModifierHeld = false
                 isPTTComboHeld = false
                 isVoiceCommandModifierHeld = false
+                isLiveActionModifierHeld = false
             } else if !isHandsFreeActive {
                 pendingHandsFreeQuickStopKeyCode = nil
             }
@@ -203,6 +216,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     public var onVoiceCommandStart: (() -> Void)?
     public var onVoiceCommandStop: (() -> Void)?
     public var onVoiceCommandToggle: (() -> Void)?
+    public var onLiveActionToggle: (() -> Void)?
     public var onHandsFreeQuickFinish: (() -> Void)?
     public var onCancel: (() -> Void)?
 
@@ -215,6 +229,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     private var pttHotKeyRef: EventHotKeyRef?
     private var toggleHotKeyRef: EventHotKeyRef?
     private var voiceCommandHotKeyRef: EventHotKeyRef?
+    private var liveActionHotKeyRef: EventHotKeyRef?
     private var cancelHotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
     private var globalFlagsMonitor: Any?
@@ -226,6 +241,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     private var isPTTModifierHeld = false
     private var isVoiceCommandModifierHeld = false
     private var isToggleModifierHeld = false
+    private var isLiveActionModifierHeld = false
     private var modifierInterruptedByOtherKey = false
     private var handsFreeStartedUptime: TimeInterval = 0
     private var pendingHandsFreeQuickStopKeyCode: UInt16?
@@ -236,6 +252,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
     private static let toggleHotKeyID: UInt32 = 2
     private static let escHotKeyID: UInt32 = 3
     private static let voiceCommandHotKeyID: UInt32 = 4
+    private static let liveActionHotKeyID: UInt32 = 5
 
     public var isUsingEventTap: Bool { eventTap != nil }
 
@@ -251,11 +268,13 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         pushToTalk: HotkeyBinding?,
         toggle: HotkeyBinding?,
         voiceCommand: HotkeyBinding? = nil,
+        liveAction: HotkeyBinding? = nil,
         cancel: HotkeyBinding?
     ) {
         self.pushToTalkBinding = pushToTalk
         self.toggleBinding = toggle
         self.voiceCommandBinding = voiceCommand
+        self.liveActionBinding = liveAction
         self.cancelBinding = cancel
         reconfigure()
     }
@@ -284,6 +303,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         if let ref = pttHotKeyRef { UnregisterEventHotKey(ref); pttHotKeyRef = nil }
         if let ref = toggleHotKeyRef { UnregisterEventHotKey(ref); toggleHotKeyRef = nil }
         if let ref = voiceCommandHotKeyRef { UnregisterEventHotKey(ref); voiceCommandHotKeyRef = nil }
+        if let ref = liveActionHotKeyRef { UnregisterEventHotKey(ref); liveActionHotKeyRef = nil }
         if let ref = cancelHotKeyRef { UnregisterEventHotKey(ref); cancelHotKeyRef = nil }
         if let handler = eventHandlerRef { RemoveEventHandler(handler); eventHandlerRef = nil }
         if let m = globalFlagsMonitor { NSEvent.removeMonitor(m); globalFlagsMonitor = nil }
@@ -295,6 +315,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         isPTTModifierHeld = false
         isVoiceCommandModifierHeld = false
         isToggleModifierHeld = false
+        isLiveActionModifierHeld = false
         modifierInterruptedByOtherKey = false
         pendingHandsFreeQuickStopKeyCode = nil
     }
@@ -320,6 +341,15 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         if let cmd = voiceCommandBinding, !cmd.isModifierOnly, cmd != pushToTalkBinding, cmd != toggleBinding, cmd.requiredDeviceModifierMask == nil {
             let id = EventHotKeyID(signature: Self.signature, id: Self.voiceCommandHotKeyID)
             RegisterEventHotKey(UInt32(cmd.keyCode), cmd.carbonModifiers, id, GetApplicationEventTarget(), 0, &voiceCommandHotKeyRef)
+        }
+        if let live = liveActionBinding,
+           !live.isModifierOnly,
+           live != pushToTalkBinding,
+           live != toggleBinding,
+           live != voiceCommandBinding,
+           live.requiredDeviceModifierMask == nil {
+            let id = EventHotKeyID(signature: Self.signature, id: Self.liveActionHotKeyID)
+            RegisterEventHotKey(UInt32(live.keyCode), live.carbonModifiers, id, GetApplicationEventTarget(), 0, &liveActionHotKeyRef)
         }
         updateCancelHotKey()
         installModifierMonitors()
@@ -370,6 +400,11 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
             return Unmanaged.passUnretained(event)
         }
 
+        // Never intercept synthetic keystrokes generated by MeMeet itself (e.g. `press_hotkey("escape")` in Live Mode).
+        if event.getIntegerValueField(.eventSourceUserData) == InputPrimitivesEngine.syntheticEventUserDataMarker {
+            return Unmanaged.passUnretained(event)
+        }
+
         let code = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
         let cgFlags = event.flags
         let mods = Self.relevantModifierMask(from: cgFlags)
@@ -379,8 +414,8 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
         case .keyDown:
             let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
 
-            // 1. Active cancel hotkey (e.g. Esc) — only while dictating
-            if isDictationActive, let cancel = cancelBinding,
+            // 1. Active cancel hotkey (e.g. Esc) — only while dictating or Live Action Mode is active
+            if (isDictationActive || isLiveActionActive), let cancel = cancelBinding,
                cancel.matchesCombo(keyCode: code, modifierFlagsRaw: mods, deviceFlagsRaw: devBits) {
                 swallowedKeyUpCodes.insert(code)
                 if !isRepeat {
@@ -397,6 +432,18 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
                 pendingHandsFreeQuickStopKeyCode = nil
                 if !isRepeat {
                     DispatchQueue.main.async { [weak self] in self?.onVoiceCommandToggle?() }
+                }
+                return nil
+            }
+
+            // 2b. Live Action Mode combo shortcut (e.g. ⌃ ⌥ Space)
+            if let live = liveActionBinding,
+               live.matchesCombo(keyCode: code, modifierFlagsRaw: mods, deviceFlagsRaw: devBits) {
+                swallowedKeyUpCodes.insert(code)
+                modifierInterruptedByOtherKey = true
+                pendingHandsFreeQuickStopKeyCode = nil
+                if !isRepeat {
+                    DispatchQueue.main.async { [weak self] in self?.onLiveActionToggle?() }
                 }
                 return nil
             }
@@ -455,7 +502,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
             }
 
             // Any other regular key cancels pending single-modifier tap detection
-            if isToggleModifierHeld || pendingHandsFreeQuickStopKeyCode != nil {
+            if isToggleModifierHeld || isLiveActionModifierHeld || pendingHandsFreeQuickStopKeyCode != nil {
                 modifierInterruptedByOtherKey = true
                 pendingHandsFreeQuickStopKeyCode = nil
             }
@@ -488,7 +535,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
             UnregisterEventHotKey(ref)
             cancelHotKeyRef = nil
         }
-        if isDictationActive, !isSuspended, let cancel = cancelBinding, !cancel.isModifierOnly {
+        if (isDictationActive || isLiveActionActive), !isSuspended, let cancel = cancelBinding, !cancel.isModifierOnly {
             let id = EventHotKeyID(signature: Self.signature, id: Self.escHotKeyID)
             RegisterEventHotKey(UInt32(cancel.keyCode), cancel.carbonModifiers, id, GetApplicationEventTarget(), 0, &cancelHotKeyRef)
         }
@@ -532,6 +579,10 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
                     if kind == UInt32(kEventHotKeyPressed) {
                         DispatchQueue.main.async { mgr.onVoiceCommandToggle?() }
                     }
+                } else if hkID.id == GlobalHotkeyManager.liveActionHotKeyID {
+                    if kind == UInt32(kEventHotKeyPressed) {
+                        DispatchQueue.main.async { mgr.onLiveActionToggle?() }
+                    }
                 } else if hkID.id == GlobalHotkeyManager.escHotKeyID {
                     if kind == UInt32(kEventHotKeyPressed) {
                         DispatchQueue.main.async { mgr.onCancel?() }
@@ -561,7 +612,7 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
 
         let keyDownHandler: (NSEvent) -> Void = { [weak self] _ in
             guard let self else { return }
-            if self.isToggleModifierHeld || self.pendingHandsFreeQuickStopKeyCode != nil {
+            if self.isToggleModifierHeld || self.isLiveActionModifierHeld || self.pendingHandsFreeQuickStopKeyCode != nil {
                 self.modifierInterruptedByOtherKey = true
                 self.pendingHandsFreeQuickStopKeyCode = nil
             }
@@ -612,8 +663,8 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
             }
         }
 
-        // Optional modifier-only cancel shortcut while dictating
-        if isDictationActive, let cancel = cancelBinding, cancel.isModifierOnly, cancel.keyCode == code, isPressed {
+        // Optional modifier-only cancel shortcut while dictating or in Live Action Mode
+        if (isDictationActive || isLiveActionActive), let cancel = cancelBinding, cancel.isModifierOnly, cancel.keyCode == code, isPressed {
             DispatchQueue.main.async { [weak self] in
                 self?.onCancel?()
             }
@@ -622,7 +673,8 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
 
         // 0. Granola-style quick single-modifier tap to finish Hands-Free dictation!
         //    e.g., started Hands-Free with Right ⌘+Space -> later tap Right ⌘ once to finish.
-        if isHandsFreeActive && isHandsFreeQuickStopModifier(keyCode: code) {
+        //    Disabled while Live Action Mode is active so normal modifier presses never kill Live mode.
+        if isHandsFreeActive && !isLiveActionActive && isHandsFreeQuickStopModifier(keyCode: code) {
             let now = ProcessInfo.processInfo.systemUptime
             if isPressed {
                 if now - handsFreeStartedUptime >= 0.35 {
@@ -676,6 +728,24 @@ public final class GlobalHotkeyManager: @unchecked Sendable {
                         self.onToggle?()
                     }
                     self.modifierInterruptedByOtherKey = false
+                }
+            }
+            return
+        }
+
+        // 3. Live Action standalone modifier (triggers on clean release with no other key pressed)
+        if let live = liveActionBinding, live.isModifierOnly, live.keyCode == code {
+            if isPressed && !isLiveActionModifierHeld {
+                isLiveActionModifierHeld = true
+                modifierInterruptedByOtherKey = false
+            } else if !isPressed && isLiveActionModifierHeld {
+                isLiveActionModifierHeld = false
+                let shouldToggle = !modifierInterruptedByOtherKey
+                modifierInterruptedByOtherKey = false
+                if shouldToggle {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onLiveActionToggle?()
+                    }
                 }
             }
         }

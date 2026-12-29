@@ -41,7 +41,7 @@ struct MeMeetApp: App {
         MenuBarExtra {
             MenuBarContentView(appState: appState)
         } label: {
-            Image(systemName: (appState.dictationPhase == .recording || appState.isMeetingRecording) ? "waveform.circle.fill" : "waveform")
+            Image(systemName: (appState.dictationPhase == .recording || appState.isMeetingRecording || appState.isLiveActionActive) ? "waveform.circle.fill" : "waveform")
                 .symbolRenderingMode(.hierarchical)
         }
     }
@@ -67,6 +67,14 @@ struct MenuBarContentView: View {
                 : appState.tr("Voice Command (\(appState.voiceCommandHotkeySummary))", ru: "Голосовая команда (\(appState.voiceCommandHotkeySummary))")
         ) {
             appState.toggleVoiceCommand()
+        }
+
+        Button(
+            appState.isLiveActionActive
+                ? appState.tr("Stop Live Action Mode", ru: "Выключить Live-режим команд")
+                : appState.tr("Live Action Mode (\(appState.liveActionHotkeySummary))", ru: "Live-режим команд (\(appState.liveActionHotkeySummary))")
+        ) {
+            appState.toggleLiveActionMode()
         }
 
         Button(

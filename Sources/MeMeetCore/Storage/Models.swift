@@ -62,6 +62,7 @@ public struct HotkeyBinding: Codable, Equatable, Hashable, Sendable {
     public static let defaultPushToTalk = HotkeyBinding(keyCode: 61, modifierFlagsRaw: 0, isModifierOnly: true) // Right ⌥
     public static let defaultToggle = HotkeyBinding(keyCode: 49, modifierFlagsRaw: 1 << 19, isModifierOnly: false) // ⌥ Space
     public static let defaultVoiceCommand = HotkeyBinding(keyCode: 49, modifierFlagsRaw: (1 << 19) | (1 << 17), isModifierOnly: false) // ⌥ ⇧ Space
+    public static let defaultLiveAction = HotkeyBinding(keyCode: 49, modifierFlagsRaw: (1 << 18) | (1 << 19), isModifierOnly: false) // ⌃ ⌥ Space
     public static let defaultCancel = HotkeyBinding(keyCode: 53, modifierFlagsRaw: 0, isModifierOnly: false) // Esc
 
     /// Checks whether a CGEvent (`keyCode`, `flags`) matches this non-modifier combo,
@@ -948,4 +949,55 @@ public struct MeetingChatMessage: Identifiable, Equatable, Sendable {
         self.text = text
         self.createdAt = createdAt
     }
+}
+
+// MARK: - Live Action Mode Models
+
+public enum LiveActionPhase: Equatable, Sendable {
+    case inactive
+    case listening
+    case processing(command: String)
+    case acting(summary: String, step: Int?, maxSteps: Int?)
+    case awaitingConfirmation(plan: VoiceActionPlan)
+
+    public var isActive: Bool {
+        if case .inactive = self { return false }
+        return true
+    }
+}
+
+public struct LiveActionHistoryEntry: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let command: String
+    public let tool: String
+    public let summary: String
+    public let outcome: String
+    public let succeeded: Bool
+    public let timestamp: Date
+
+    public init(
+        id: UUID = UUID(),
+        command: String,
+        tool: String,
+        summary: String,
+        outcome: String,
+        succeeded: Bool,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.command = command
+        self.tool = tool
+        self.summary = summary
+        self.outcome = outcome
+        self.succeeded = succeeded
+        self.timestamp = timestamp
+    }
+}
+
+public enum LiveActionStopReason: Equatable, Sendable {
+    case userHotkey
+    case userButton
+    case voiceCommand
+    case inactivityTimeout
+    case error(String)
 }

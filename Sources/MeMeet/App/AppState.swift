@@ -21,6 +21,8 @@ private final class ASRSessionWorker: @unchecked Sendable {
     private var activeLanguage: String = "ru"
     private var generation: UInt64 = 0
     private var cancelling = false
+    private var isLiveSession = false
+    private var liveAutoSpeechDetected = false
 
     func setEngine(_ engine: TinyASREngine) {
         queue.async {
@@ -85,6 +87,41 @@ private final class ASRSessionWorker: @unchecked Sendable {
         queue.async {
             self.generation = generation
             self.cancelling = false
+            self.isLiveSession = false
+            self.liveAutoSpeechDetected = false
+            self.autoLangBuffer.removeAll(keepingCapacity: true)
+            self.contextPhrases = phrases
+            self.contextSnapshot = snapshot
+            self.activeLanguage = languageMode == .auto ? "ru" : languageMode.rawValue
+
+            guard let engine = self.engine else {
+                self.session = nil
+                return
+            }
+            if languageMode == .auto {
+                self.session = nil
+            } else {
+                self.session = Self.createSession(
+                    engine: engine,
+                    language: self.activeLanguage,
+                    phrases: phrases,
+                    snapshot: snapshot
+                )
+            }
+        }
+    }
+
+    func resetLiveSession(
+        generation: UInt64,
+        languageMode: LanguageMode,
+        phrases: [String],
+        snapshot: SmartContextSnapshot
+    ) {
+        queue.async {
+            self.generation = generation
+            self.cancelling = false
+            self.isLiveSession = true
+            self.liveAutoSpeechDetected = false
             self.autoLangBuffer.removeAll(keepingCapacity: true)
             self.contextPhrases = phrases
             self.contextSnapshot = snapshot
@@ -116,8 +153,26 @@ private final class ASRSessionWorker: @unchecked Sendable {
             let gen = self.generation
 
             if self.session == nil, let engine = self.engine {
-                self.autoLangBuffer.append(contentsOf: samples)
-                if self.autoLangBuffer.count >= 17_600 {
+                if self.isLiveSession && !self.liveAutoSpeechDetected {
+                    let rms = Self.computeRMS(samples)
+                    if rms >= 0.006 {
+                        self.liveAutoSpeechDetected = true
+                        self.autoLangBuffer.append(contentsOf: samples)
+                    } else {
+                        // Keep a ~0.25s rolling pre-roll so silence between Live commands never triggers LID.
+                        self.autoLangBuffer.append(contentsOf: samples)
+                        let maxPreRoll = 4_000
+                        if self.autoLangBuffer.count > maxPreRoll {
+                            self.autoLangBuffer.removeFirst(self.autoLangBuffer.count - maxPreRoll)
+                        }
+                        return
+                    }
+                } else {
+                    self.autoLangBuffer.append(contentsOf: samples)
+                }
+
+                let minSamplesForLID = self.isLiveSession ? 12_000 : 17_600
+                if self.autoLangBuffer.count >= minSamplesForLID {
                     let detected = engine.detectLanguage(samples: self.autoLangBuffer, candidates: ["ru", "en"])
                     let lang = detected?.language ?? "ru"
                     self.activeLanguage = lang
@@ -145,10 +200,21 @@ private final class ASRSessionWorker: @unchecked Sendable {
     func cancelSession(newGeneration: UInt64) {
         queue.async {
             self.cancelling = true
+            self.isLiveSession = false
+            self.liveAutoSpeechDetected = false
             self.generation = newGeneration
             self.session = nil
             self.autoLangBuffer.removeAll()
         }
+    }
+
+    private static func computeRMS(_ samples: [Float]) -> Float {
+        guard !samples.isEmpty else { return 0 }
+        var sumSq: Float = 0
+        for s in samples {
+            sumSq += s * s
+        }
+        return sqrtf(sumSq / Float(samples.count))
     }
 
     func finishSession(
@@ -327,12 +393,12 @@ final class AppState: ObservableObject {
     @Published var dictationPhase: DictationPhase = .idle {
         didSet {
             syncHUDAndCancelHotkeyState()
-            hotkeyManager.isHandsFreeActive = (dictationPhase == .recording && activeDictationTrigger == .handsFree)
+            hotkeyManager.isHandsFreeActive = (dictationPhase == .recording && activeDictationTrigger == .handsFree && !isLiveActionActive)
         }
     }
     @Published var activeDictationTrigger: DictationTrigger = .handsFree {
         didSet {
-            hotkeyManager.isHandsFreeActive = (dictationPhase == .recording && activeDictationTrigger == .handsFree)
+            hotkeyManager.isHandsFreeActive = (dictationPhase == .recording && activeDictationTrigger == .handsFree && !isLiveActionActive)
         }
     }
     @Published var activeDictationIntent: DictationIntent = .dictate
@@ -342,6 +408,14 @@ final class AppState: ObservableObject {
         didSet { syncHUDAndCancelHotkeyState() }
     }
     @Published var voiceCommandCardCopied: Bool = false
+
+    // Live Action Mode state
+    @Published var liveActionPhase: LiveActionPhase = .inactive {
+        didSet { syncHUDAndCancelHotkeyState() }
+    }
+    @Published var liveActionHistory: [LiveActionHistoryEntry] = []
+
+    var isLiveActionActive: Bool { liveActionPhase.isActive }
 
     // Step 3: Voice Actions, Apple Shortcuts & MCP Stdio Servers
     @Published var availableShortcuts: [String] = []
@@ -475,6 +549,23 @@ final class AppState: ObservableObject {
             hotkeyManager.voiceCommandBinding = voiceCommandHotkey
         }
     }
+    @Published var liveActionHotkey: HotkeyBinding? {
+        didSet {
+            Self.saveHotkey(liveActionHotkey, key: "memeet.hotkey.liveAction")
+            hotkeyManager.liveActionBinding = liveActionHotkey
+        }
+    }
+    @Published var liveActionInactivityMinutes: Int {
+        didSet {
+            let clamped = max(0, liveActionInactivityMinutes)
+            UserDefaults.standard.set(clamped, forKey: "memeet.liveAction.inactivityMinutes")
+            if let controller = liveActionController {
+                var cfg = controller.configuration
+                cfg.inactivityTimeoutSeconds = Double(clamped * 60)
+                controller.updateConfiguration(cfg)
+            }
+        }
+    }
     @Published var cancelHotkey: HotkeyBinding? {
         didSet {
             Self.saveHotkey(cancelHotkey, key: "memeet.hotkey.cancel")
@@ -525,6 +616,13 @@ final class AppState: ObservableObject {
     private var activeUIInspectionSnapshot: UIInspectionSnapshot?
     private var activeAgentRunner: MultiStepAgentRunner?
     private var activeAgentTask: Task<Void, Never>?
+    private var liveActionController: LiveActionController?
+    private var liveTickTimer: Timer?
+    private var activeLiveCommandTask: Task<Void, Never>?
+    private var activeLiveCommandGeneration: UInt64 = 0
+    private var liveControllerToken: UInt64 = 0
+    private var pendingLiveCommandText: String = ""
+    private var isTearingDownLiveMode: Bool = false
     private var activeContextPhrasesCount: Int = 0
     private var recordingStartedAt: Date?
     private var meetingStartedAt: Date?
@@ -549,6 +647,12 @@ final class AppState: ObservableObject {
         self.pushToTalkHotkey = Self.loadHotkey(key: "memeet.hotkey.pushToTalk", fallback: .defaultPushToTalk)
         self.toggleHotkey = Self.loadHotkey(key: "memeet.hotkey.toggle", fallback: .defaultToggle)
         self.voiceCommandHotkey = Self.loadHotkey(key: "memeet.hotkey.voiceCommand", fallback: .defaultVoiceCommand)
+        self.liveActionHotkey = Self.loadHotkey(key: "memeet.hotkey.liveAction", fallback: .defaultLiveAction)
+        if ud.object(forKey: "memeet.liveAction.inactivityMinutes") != nil {
+            self.liveActionInactivityMinutes = max(0, ud.integer(forKey: "memeet.liveAction.inactivityMinutes"))
+        } else {
+            self.liveActionInactivityMinutes = 4
+        }
         self.cancelHotkey = Self.loadHotkey(key: "memeet.hotkey.cancel", fallback: .defaultCancel)
         self.smartContextEnabled = ud.object(forKey: "memeet.smartContext") as? Bool ?? true
         self.autoLearnEnabled = ud.object(forKey: "memeet.autoLearn") as? Bool ?? true
@@ -864,6 +968,10 @@ final class AppState: ObservableObject {
         voiceCommandHotkey?.displayString ?? tr("Not set", ru: "не назначен")
     }
 
+    var liveActionHotkeySummary: String {
+        liveActionHotkey?.displayString ?? tr("Not set", ru: "не назначен")
+    }
+
     private func configureCallbacks() {
         hudController.attach(appState: self)
         meetingOverlayController.attach(appState: self)
@@ -892,6 +1000,9 @@ final class AppState: ObservableObject {
         hotkeyManager.onVoiceCommandToggle = { [weak self] in
             Task { @MainActor in self?.handleVoiceCommandToggleShortcut() }
         }
+        hotkeyManager.onLiveActionToggle = { [weak self] in
+            Task { @MainActor in self?.toggleLiveActionMode() }
+        }
         hotkeyManager.onHandsFreeQuickFinish = { [weak self] in
             Task { @MainActor in
                 guard let self, self.dictationPhase == .recording, self.activeDictationTrigger == .handsFree else { return }
@@ -905,6 +1016,7 @@ final class AppState: ObservableObject {
             pushToTalk: pushToTalkHotkey,
             toggle: toggleHotkey,
             voiceCommand: voiceCommandHotkey,
+            liveAction: liveActionHotkey,
             cancel: cancelHotkey
         )
 
@@ -916,11 +1028,22 @@ final class AppState: ObservableObject {
         micCapture.onAudioChunk = { [weak self] samples in
             worker.pushAudio(samples: samples) { gen, update in
                 DispatchQueue.main.async {
-                    guard let self, self.activeSessionGeneration == gen, self.dictationPhase == .recording else {
+                    guard let self, self.activeSessionGeneration == gen else {
                         return
                     }
-                    self.liveCommittedText = update.committedText
-                    self.livePartialText = update.partialText
+                    if self.isLiveActionActive {
+                        switch self.liveActionPhase {
+                        case .listening, .awaitingConfirmation:
+                            self.liveCommittedText = update.committedText
+                            self.livePartialText = update.partialText
+                        case .inactive, .processing, .acting:
+                            break
+                        }
+                        self.liveActionController?.handleTranscriptUpdate(update)
+                    } else if self.dictationPhase == .recording {
+                        self.liveCommittedText = update.committedText
+                        self.livePartialText = update.partialText
+                    }
                 }
             }
         }
@@ -1224,6 +1347,15 @@ final class AppState: ObservableObject {
     }
 
     func handleCancelShortcut() {
+        if isLiveActionActive {
+            if case .listening = liveActionPhase,
+               activeAgentRunner == nil && activeAgentProgress == nil && pendingVoiceAction == nil && voiceCommandCard != nil {
+                dismissVoiceCommandCard()
+                return
+            }
+            _ = liveActionController?.handleEscapeKey()
+            return
+        }
         if dictationPhase != .idle {
             cancelDictation()
         } else if activeAgentRunner != nil || activeAgentProgress != nil {
@@ -1236,15 +1368,22 @@ final class AppState: ObservableObject {
     }
 
     private func syncHUDAndCancelHotkeyState() {
+        hotkeyManager.isLiveActionActive = isLiveActionActive
+        hotkeyManager.isHandsFreeActive = (
+            dictationPhase == .recording &&
+            activeDictationTrigger == .handsFree &&
+            !isLiveActionActive
+        )
         hotkeyManager.isDictationActive = (
             dictationPhase == .recording ||
+            isLiveActionActive ||
             voiceCommandCard != nil ||
             pendingVoiceAction != nil ||
             activeAgentProgress != nil
         )
         if pendingVoiceAction != nil || voiceCommandCard != nil {
             hudController.showCard()
-        } else if dictationPhase != .idle || activeAgentProgress != nil {
+        } else if dictationPhase != .idle || isLiveActionActive || activeAgentProgress != nil {
             hudController.show()
         } else if hudToast != nil {
             hudController.restoreCompactSize()
@@ -1277,6 +1416,9 @@ final class AppState: ObservableObject {
 
     func startDictation(trigger: DictationTrigger = .handsFree, intent: DictationIntent = .dictate) {
         guard dictationPhase == .idle else { return }
+        if isLiveActionActive {
+            stopLiveActionMode(reason: .userHotkey)
+        }
         if isMeetingRecording {
             showHUDToast(tr("Stop meeting recording first", ru: "Сначала остановите запись созвона"))
             return
@@ -1742,6 +1884,10 @@ final class AppState: ObservableObject {
     }
 
     func confirmPendingVoiceAction() {
+        if isLiveActionActive {
+            liveActionController?.resolveConfirmationFromUI(approved: true)
+            return
+        }
         if let runner = activeAgentRunner {
             pendingVoiceAction = nil
             runner.resumeCheckpoint(approved: true)
@@ -1752,6 +1898,10 @@ final class AppState: ObservableObject {
     }
 
     func cancelPendingVoiceAction() {
+        if isLiveActionActive {
+            liveActionController?.resolveConfirmationFromUI(approved: false)
+            return
+        }
         if let runner = activeAgentRunner {
             pendingVoiceAction = nil
             runner.resumeCheckpoint(approved: false)
@@ -1763,6 +1913,587 @@ final class AppState: ObservableObject {
         smartFallbackRawText = nil
         smartFallbackBundleId = nil
         lastVoiceActionWasOffline = false
+    }
+
+    // MARK: - Live Action Mode (Continuous Hands-Free Pure Action Mode)
+
+    func toggleLiveActionMode() {
+        if isLiveActionActive {
+            stopLiveActionMode(reason: .userHotkey)
+        } else {
+            startLiveActionMode()
+        }
+    }
+
+    func startLiveActionMode() {
+        guard !isLiveActionActive else { return }
+        if isMeetingRecording {
+            showHUDToast(tr("Stop meeting recording first", ru: "Сначала остановите запись созвона"))
+            return
+        }
+        guard isEngineReady else {
+            showHUDToast(tr("tinyasr model is still loading…", ru: "Модель tinyasr ещё загружается…"))
+            return
+        }
+        if dictationPhase != .idle {
+            cancelDictation()
+        }
+
+        editWatcher.stop()
+
+        if !hasMicPermission {
+            Task {
+                let granted = await MicCapture.requestAccess()
+                await MainActor.run {
+                    self.hasMicPermission = granted
+                    if granted {
+                        self.startLiveActionInternal()
+                    } else {
+                        self.showHUDToast(self.tr("Microphone access required", ru: "Нужен доступ к микрофону"))
+                    }
+                }
+            }
+            return
+        }
+
+        startLiveActionInternal()
+    }
+
+    private func startLiveActionInternal() {
+        guard !isLiveActionActive, !isMeetingRecording else { return }
+        if dictationPhase != .idle {
+            cancelDictation()
+        }
+
+        voiceCommandCard = nil
+        voiceCommandCardCopied = false
+        pendingVoiceAction = nil
+        activeAgentProgress = nil
+        activeUIInspectionSnapshot = nil
+        voiceCommandStatusText = nil
+        liveCommittedText = ""
+        livePartialText = ""
+        liveActionHistory = []
+        pendingLiveCommandText = ""
+        smartFallbackRawText = nil
+        smartFallbackBundleId = nil
+        lastVoiceActionWasOffline = false
+        isExecutingVoiceAction = false
+        waveformBars = Array(repeating: 0.16, count: 9)
+
+        let config = LiveActionController.Configuration(
+            inactivityTimeoutSeconds: Double(max(0, liveActionInactivityMinutes) * 60)
+        )
+        liveControllerToken &+= 1
+        let token = liveControllerToken
+
+        let controller = LiveActionController(configuration: config, onEvent: { [weak self] event in
+            DispatchQueue.main.async {
+                guard let self, self.liveControllerToken == token else { return }
+                self.handleLiveControllerEvent(event)
+            }
+        })
+        liveActionController = controller
+
+        // NO volume ducking in Live Action Mode!
+        do {
+            try micCapture.start()
+        } catch {
+            liveControllerToken &+= 1
+            controller.stop(reason: .error(error.localizedDescription))
+            liveActionController = nil
+            liveActionPhase = .inactive
+            showHUDToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+            return
+        }
+
+        controller.start()
+        liveActionPhase = .listening
+
+        liveTickTimer?.invalidate()
+        liveTickTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.liveActionController?.tick()
+            }
+        }
+    }
+
+    func stopLiveActionMode(reason: LiveActionStopReason = .userButton) {
+        guard !isTearingDownLiveMode else { return }
+        guard isLiveActionActive || liveActionController != nil || liveTickTimer != nil else { return }
+        isTearingDownLiveMode = true
+        defer { isTearingDownLiveMode = false }
+
+        liveTickTimer?.invalidate()
+        liveTickTimer = nil
+        liveControllerToken &+= 1
+
+        activeLiveCommandTask?.cancel()
+        activeLiveCommandTask = nil
+        activeLiveCommandGeneration &+= 1
+
+        activeAgentRunner?.cancel()
+        activeAgentTask?.cancel()
+        activeAgentRunner = nil
+        activeAgentTask = nil
+
+        micCapture.stop()
+        activeSessionGeneration &+= 1
+        asrWorker.cancelSession(newGeneration: activeSessionGeneration)
+
+        pendingVoiceAction = nil
+        activeAgentProgress = nil
+        activeUIInspectionSnapshot = nil
+        voiceCommandStatusText = nil
+        liveCommittedText = ""
+        livePartialText = ""
+        pendingLiveCommandText = ""
+        isExecutingVoiceAction = false
+        lastVoiceActionWasOffline = false
+        waveformBars = Array(repeating: 0.14, count: 9)
+
+        if let controller = liveActionController, controller.isActive {
+            controller.stop(reason: reason)
+        }
+        liveActionController = nil
+        liveActionPhase = .inactive
+
+        switch reason {
+        case .inactivityTimeout:
+            showHUDToast(
+                tr("Live mode paused (inactivity)", ru: "Live-режим выключен (таймаут)"),
+                icon: "moon.zzz.fill"
+            )
+        case .voiceCommand:
+            showHUDToast(
+                tr("Live mode off", ru: "Live-режим выключен"),
+                icon: "waveform.slash"
+            )
+        case .error(let msg):
+            showHUDToast(msg, icon: "exclamationmark.triangle.fill")
+        case .userHotkey, .userButton:
+            break
+        }
+    }
+
+    func cancelCurrentLiveAction() {
+        activeLiveCommandTask?.cancel()
+        activeLiveCommandTask = nil
+        activeLiveCommandGeneration &+= 1
+
+        activeAgentRunner?.cancel()
+        activeAgentTask?.cancel()
+        activeAgentRunner = nil
+        activeAgentTask = nil
+
+        pendingVoiceAction = nil
+        activeAgentProgress = nil
+        activeUIInspectionSnapshot = nil
+        isExecutingVoiceAction = false
+        voiceCommandStatusText = nil
+
+        if isLiveActionActive, let ctrl = liveActionController, ctrl.phase != .listening {
+            ctrl.returnToListening()
+        }
+    }
+
+    private func resetLiveASRSession() {
+        let snapshot = SmartContextReader.capture(
+            includeScreenText: smartContextEnabled,
+            includeSelection: false
+        )
+        let bundleId = snapshot.appBundleId.isEmpty ? nil : snapshot.appBundleId
+        let terms = (try? database?.fetchTerms(forAppBundleId: bundleId, limit: 200)) ?? []
+        var phrases = DiffLearningEngine.buildContextPhrases(
+            terms: terms,
+            smartContext: smartContextEnabled ? snapshot : nil,
+            maxPhrases: 185
+        )
+        var existing = Set(phrases.map { $0.lowercased() })
+        for name in speakerProfiles.map(\.name) where !name.isEmpty && existing.insert(name.lowercased()).inserted {
+            phrases.append(name)
+        }
+        for shortcut in availableShortcuts.prefix(20) where !shortcut.isEmpty && shortcut.count <= 32 && existing.insert(shortcut.lowercased()).inserted {
+            phrases.append(shortcut)
+        }
+
+        activeSessionGeneration &+= 1
+        asrWorker.resetLiveSession(
+            generation: activeSessionGeneration,
+            languageMode: languageMode,
+            phrases: phrases,
+            snapshot: snapshot
+        )
+    }
+
+    private func handleLiveControllerEvent(_ event: LiveActionControllerEvent) {
+        switch event {
+        case .phaseChanged(let phase):
+            self.liveActionPhase = phase
+            switch phase {
+            case .processing:
+                self.voiceCommandStatusText = tr("Thinking…", ru: "Думаю…")
+            case .acting(let summary, _, _):
+                self.voiceCommandStatusText = summary.isEmpty ? nil : summary
+            case .listening, .inactive, .awaitingConfirmation:
+                self.voiceCommandStatusText = nil
+            }
+
+        case .resetASRSession:
+            self.liveCommittedText = ""
+            self.livePartialText = ""
+            self.resetLiveASRSession()
+
+        case .historyUpdated(let entries):
+            self.liveActionHistory = entries
+
+        case .dispatchCommand(let cmd):
+            self.executeLiveActionCommand(cmd)
+
+        case .confirmationResolved(let approved, let viaVoice):
+            if approved {
+                if let runner = activeAgentRunner {
+                    pendingVoiceAction = nil
+                    runner.resumeCheckpoint(approved: true)
+                } else if let plan = pendingVoiceAction {
+                    pendingVoiceAction = nil
+                    runLiveSingleAction(plan, command: pendingLiveCommandText)
+                }
+            } else {
+                if let runner = activeAgentRunner {
+                    pendingVoiceAction = nil
+                    runner.resumeCheckpoint(approved: false)
+                } else {
+                    pendingVoiceAction = nil
+                    activeUIInspectionSnapshot = nil
+                }
+                showHUDToast(
+                    tr(
+                        viaVoice ? "Cancelled by voice" : "Cancelled",
+                        ru: viaVoice ? "Отменено голосом" : "Отменено"
+                    ),
+                    icon: "xmark.circle"
+                )
+            }
+
+        case .bargeInCancelled:
+            activeLiveCommandTask?.cancel()
+            activeLiveCommandTask = nil
+            activeLiveCommandGeneration &+= 1
+            activeAgentRunner?.cancel()
+            activeAgentTask?.cancel()
+            activeAgentRunner = nil
+            activeAgentTask = nil
+            pendingVoiceAction = nil
+            activeAgentProgress = nil
+            activeUIInspectionSnapshot = nil
+            isExecutingVoiceAction = false
+            voiceCommandStatusText = nil
+            showHUDToast(tr("Stopped", ru: "Остановлено"), icon: "stop.circle")
+
+        case .stopped(let reason):
+            if !isTearingDownLiveMode {
+                stopLiveActionMode(reason: reason)
+            }
+        }
+    }
+
+    private func executeLiveActionCommand(_ rawCommand: String) {
+        guard isLiveActionActive else { return }
+
+        // Dismiss any previous answer card when a new live command starts
+        voiceCommandCard = nil
+        voiceCommandCardCopied = false
+
+        activeLiveCommandTask?.cancel()
+        activeLiveCommandTask = nil
+        activeLiveCommandGeneration &+= 1
+        let cmdGen = activeLiveCommandGeneration
+
+        let snapshot = SmartContextReader.capture(includeScreenText: true, includeSelection: true)
+        let bundleId = snapshot.appBundleId.isEmpty ? nil : snapshot.appBundleId
+        let pairs = (try? database?.fetchCorrections(forAppBundleId: bundleId, onlyAutoApply: true)) ?? []
+        let correctedCommand = DiffLearningEngine.applyCorrections(to: rawCommand, pairs: pairs).text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !correctedCommand.isEmpty else {
+            liveActionController?.returnToListening()
+            return
+        }
+
+        pendingLiveCommandText = correctedCommand
+        activeContextSnapshot = snapshot
+        activeUIInspectionSnapshot = nil
+        lastVoiceActionWasOffline = false
+
+        let cfg = llmConfig
+        let apiKey = cloudAPIKey
+        let terms = dictionaryTerms.map(\.phrase)
+        let service = llmService
+        let db = database
+        let knownSpeakers = speakerProfiles.map(\.name)
+        let recentTitles = meetings.prefix(15).map(\.title)
+        let semanticEmbedder = asrWorker.currentSemanticEmbedder()
+
+        // 1. Instant zero-LLM deterministic navigation commands (scroll, hotkeys, mute)
+        if let navPlan = LocalIntentRouter.matchFastNavigationAction(command: correctedCommand) {
+            lastVoiceActionWasOffline = true
+            dispatchLiveSingleActionPlan(navPlan, command: correctedCommand)
+            return
+        }
+
+        // 2. Multi-step macOS Agent loop when command spans multiple steps
+        if UIInspectorEngine.looksLikeMultiStepCommand(correctedCommand), cfg.voiceCommandMode != .off {
+            var preloadedMeetings: [RetrievedMeetingContext] = []
+            var meetingCatalog: [MeetingCatalogItem] = []
+            if cfg.voiceCommandUseMeetings, let db {
+                meetingCatalog = MeetingContextRetriever.recentCatalog(database: db, limit: 8)
+                if MeetingContextRetriever.shouldPreloadMeetings(
+                    command: correctedCommand,
+                    selectedText: snapshot.selectedText,
+                    knownSpeakers: knownSpeakers,
+                    recentMeetingTitles: recentTitles
+                ) {
+                    preloadedMeetings = MeetingContextRetriever.retrieve(
+                        query: correctedCommand,
+                        selectedText: snapshot.selectedText,
+                        database: db,
+                        embedder: semanticEmbedder
+                    )
+                }
+            }
+            let fetchById: (@Sendable (Int64) -> RetrievedMeetingContext?)?
+            if cfg.voiceCommandUseMeetings, let db {
+                fetchById = { meetingId in
+                    MeetingContextRetriever.fetchMeetingDetail(meetingId: meetingId, database: db)
+                }
+            } else {
+                fetchById = nil
+            }
+            runMultiStepAgent(
+                goal: correctedCommand,
+                preloadedMeetings: preloadedMeetings,
+                meetingCatalog: meetingCatalog,
+                fetchById: fetchById,
+                isLiveActionMode: true,
+                liveSessionHistory: liveActionHistory
+            )
+            return
+        }
+
+        // 3. Instant local System-1 CoreML router (open_app, toggle_mute, Apple Shortcuts)
+        if let router = asrWorker.currentIntentRouter(),
+           let fastMatch = router.matchFastLocalAction(command: correctedCommand, shortcuts: availableShortcuts) {
+            lastVoiceActionWasOffline = true
+            dispatchLiveSingleActionPlan(fastMatch.plan, command: correctedCommand)
+            return
+        }
+
+        // 4. Frontmost UI inspection + instant CoreML UI element / menu item click
+        var uiSnapshot: UIInspectionSnapshot? = nil
+        let captured = UIInspectorEngine.captureFrontmostWindow()
+        if !captured.isEmpty {
+            uiSnapshot = captured
+            activeUIInspectionSnapshot = captured
+
+            if let router = asrWorker.currentIntentRouter(),
+               let fastUI = router.matchFastUIElement(command: correctedCommand, uiSnapshot: captured) {
+                lastVoiceActionWasOffline = true
+                dispatchLiveSingleActionPlan(fastUI.plan, command: correctedCommand)
+                return
+            }
+        }
+
+        // 5. LLM fallback (Pure Action Mode with Live Session History — NEVER pastes raw dictation)
+        guard cfg.voiceCommandMode != .off else {
+            showHUDToast(
+                tr(
+                    "Enable Voice Command LLM in Settings → AI & Models",
+                    ru: "Включите LLM для голосовых команд в Settings → AI и модели"
+                ),
+                icon: "sparkles"
+            )
+            liveActionController?.returnToListening()
+            return
+        }
+
+        var preloadedMeetings: [RetrievedMeetingContext] = []
+        var meetingCatalog: [MeetingCatalogItem] = []
+        if cfg.voiceCommandUseMeetings, let db {
+            meetingCatalog = MeetingContextRetriever.recentCatalog(database: db, limit: 8)
+            if MeetingContextRetriever.shouldPreloadMeetings(
+                command: correctedCommand,
+                selectedText: snapshot.selectedText,
+                knownSpeakers: knownSpeakers,
+                recentMeetingTitles: recentTitles
+            ) {
+                voiceCommandStatusText = tr("Checking meetings…", ru: "Ищу по созвонам…")
+                preloadedMeetings = MeetingContextRetriever.retrieve(
+                    query: correctedCommand,
+                    selectedText: snapshot.selectedText,
+                    database: db,
+                    embedder: semanticEmbedder
+                )
+            } else {
+                voiceCommandStatusText = tr("Thinking…", ru: "Думаю…")
+            }
+        } else {
+            voiceCommandStatusText = tr("Thinking…", ru: "Думаю…")
+        }
+
+        let fetchById: (@Sendable (Int64) -> RetrievedMeetingContext?)?
+        if cfg.voiceCommandUseMeetings, let db {
+            fetchById = { meetingId in
+                MeetingContextRetriever.fetchMeetingDetail(meetingId: meetingId, database: db)
+            }
+        } else {
+            fetchById = nil
+        }
+
+        let shortcutsSnapshot = availableShortcuts
+        let enabledMCPIds = Set(mcpServers.filter(\.isEnabled).map(\.id))
+        let mcpToolsSnapshot = discoveredMCPTools.filter { enabledMCPIds.contains($0.serverId) }
+        let finalUISnapshot = uiSnapshot
+        let historySnapshot = liveActionHistory
+
+        activeLiveCommandTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await service.runVoiceCommand(
+                    command: correctedCommand,
+                    context: snapshot,
+                    meetingContexts: preloadedMeetings,
+                    meetingCatalog: meetingCatalog,
+                    dictionaryTerms: terms,
+                    config: cfg,
+                    apiKey: apiKey,
+                    availableShortcuts: shortcutsSnapshot,
+                    availableMCPTools: mcpToolsSnapshot,
+                    uiSnapshot: finalUISnapshot,
+                    fetchMeetingById: fetchById,
+                    onStatusUpdate: { [weak self] status in
+                        DispatchQueue.main.async {
+                            guard let self, self.activeLiveCommandGeneration == cmdGen, self.isLiveActionActive else { return }
+                            self.voiceCommandStatusText = status
+                        }
+                    },
+                    liveSessionHistory: historySnapshot,
+                    isLiveActionMode: true
+                )
+                guard !Task.isCancelled, self.activeLiveCommandGeneration == cmdGen, self.isLiveActionActive else { return }
+                self.activeLiveCommandTask = nil
+
+                if result.mode == .action, let plan = result.actionPlan {
+                    self.dispatchLiveSingleActionPlan(plan, command: correctedCommand)
+                } else {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(result.outputText, forType: .string)
+                    self.voiceCommandCardCopied = true
+                    self.voiceCommandCard = result
+                    self.liveActionController?.completeCommand(
+                        command: correctedCommand,
+                        tool: "answer",
+                        summary: correctedCommand,
+                        outcome: String(result.outputText.prefix(80)),
+                        succeeded: true
+                    )
+                }
+            } catch {
+                guard !Task.isCancelled, self.activeLiveCommandGeneration == cmdGen else { return }
+                self.activeLiveCommandTask = nil
+                self.showHUDToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+                if self.isLiveActionActive {
+                    self.liveActionController?.completeCommand(
+                        command: correctedCommand,
+                        tool: "error",
+                        summary: correctedCommand,
+                        outcome: error.localizedDescription,
+                        succeeded: false
+                    )
+                }
+            }
+        }
+    }
+
+    private func dispatchLiveSingleActionPlan(_ plan: VoiceActionPlan, command: String) {
+        if plan.risk == .medium && llmConfig.voiceCommandConfirmActions {
+            pendingVoiceAction = plan
+            liveActionController?.enterConfirmation(plan: plan)
+        } else {
+            runLiveSingleAction(plan, command: command)
+        }
+    }
+
+    private func runLiveSingleAction(_ plan: VoiceActionPlan, command: String) {
+        let cmdGen = activeLiveCommandGeneration
+        let serversSnapshot = mcpServers
+        let uiSnap = activeUIInspectionSnapshot
+        let wasOffline = lastVoiceActionWasOffline
+
+        isExecutingVoiceAction = true
+        liveActionController?.beginActing(summary: plan.summary)
+
+        activeLiveCommandTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let outcome = try await VoiceActionEngine.execute(
+                    plan: plan,
+                    mcpServers: serversSnapshot,
+                    uiSnapshot: uiSnap
+                )
+                guard !Task.isCancelled, self.activeLiveCommandGeneration == cmdGen else { return }
+                self.activeLiveCommandTask = nil
+                self.isExecutingVoiceAction = false
+                self.pendingVoiceAction = nil
+                self.activeUIInspectionSnapshot = nil
+                self.lastVoiceActionWasOffline = false
+
+                if let cardOutput = outcome.cardOutput, !cardOutput.isEmpty {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(cardOutput, forType: .string)
+                    self.voiceCommandCardCopied = true
+                    self.voiceCommandCard = VoiceCommandResult(
+                        commandText: plan.summary,
+                        outputText: cardOutput,
+                        mode: .answerCard,
+                        referencedMeetings: plan.referencedMeetings,
+                        usedMeetingsContext: !plan.referencedMeetings.isEmpty
+                    )
+                } else {
+                    self.showHUDToast(
+                        wasOffline ? "⚡ \(outcome.toastMessage)" : outcome.toastMessage,
+                        icon: plan.iconName
+                    )
+                }
+
+                if self.isLiveActionActive {
+                    self.liveActionController?.completeCommand(
+                        command: command,
+                        tool: plan.tool,
+                        summary: plan.summary,
+                        outcome: outcome.toastMessage,
+                        succeeded: true
+                    )
+                }
+            } catch {
+                guard !Task.isCancelled, self.activeLiveCommandGeneration == cmdGen else { return }
+                self.activeLiveCommandTask = nil
+                self.isExecutingVoiceAction = false
+                self.pendingVoiceAction = nil
+                self.activeUIInspectionSnapshot = nil
+                self.lastVoiceActionWasOffline = false
+                self.showHUDToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+                if self.isLiveActionActive {
+                    self.liveActionController?.completeCommand(
+                        command: command,
+                        tool: plan.tool,
+                        summary: plan.summary,
+                        outcome: error.localizedDescription,
+                        succeeded: false
+                    )
+                }
+            }
+        }
     }
 
     func cancelActiveAgent() {
@@ -1780,17 +2511,21 @@ final class AppState: ObservableObject {
         goal: String,
         preloadedMeetings: [RetrievedMeetingContext],
         meetingCatalog: [MeetingCatalogItem],
-        fetchById: (@Sendable (Int64) -> RetrievedMeetingContext?)?
+        fetchById: (@Sendable (Int64) -> RetrievedMeetingContext?)?,
+        isLiveActionMode: Bool = false,
+        liveSessionHistory: [LiveActionHistoryEntry] = []
     ) {
         cancelActiveAgent()
 
-        dictationPhase = .idle
-        activeDictationIntent = .dictate
-        voiceCommandStatusText = nil
-        voiceCommandSelectionChars = 0
-        liveCommittedText = ""
-        livePartialText = ""
-        waveformBars = Array(repeating: 0.14, count: 9)
+        if !isLiveActionMode {
+            dictationPhase = .idle
+            activeDictationIntent = .dictate
+            voiceCommandStatusText = nil
+            voiceCommandSelectionChars = 0
+            liveCommittedText = ""
+            livePartialText = ""
+            waveformBars = Array(repeating: 0.14, count: 9)
+        }
         lastVoiceActionWasOffline = false
 
         let cfg = llmConfig
@@ -1819,7 +2554,9 @@ final class AppState: ObservableObject {
                     availableShortcuts: shortcutsSnapshot,
                     availableMCPTools: mcpToolsSnapshot,
                     config: cfg,
-                    apiKey: apiKey
+                    apiKey: apiKey,
+                    liveSessionHistory: liveSessionHistory,
+                    isLiveActionMode: isLiveActionMode
                 )
             },
             executeAction: { plan, uiSnapshot in
@@ -1839,6 +2576,13 @@ final class AppState: ObservableObject {
             maxSteps: 6,
             statusText: tr("Starting agent…", ru: "Запускаю агента…")
         )
+        if isLiveActionMode {
+            liveActionController?.beginActing(
+                summary: tr("Starting agent…", ru: "Запускаю агента…"),
+                step: 1,
+                maxSteps: 6
+            )
+        }
 
         activeAgentTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1849,7 +2593,8 @@ final class AppState: ObservableObject {
                 initialMeetings: preloadedMeetings
             ) { [weak self] event in
                 DispatchQueue.main.async {
-                    self?.handleAgentEvent(event)
+                    guard let self, self.activeAgentRunner === runner else { return }
+                    self.handleAgentEvent(event)
                 }
             }
         }
@@ -1879,6 +2624,9 @@ final class AppState: ObservableObject {
                 statusText: label,
                 completedSteps: prev
             )
+            if isLiveActionActive {
+                liveActionController?.beginActing(summary: label, step: step, maxSteps: maxSteps)
+            }
 
         case .executing(let step, let maxSteps, let plan):
             pendingVoiceAction = nil
@@ -1891,6 +2639,9 @@ final class AppState: ObservableObject {
                 statusText: plan.summary,
                 completedSteps: prev
             )
+            if isLiveActionActive {
+                liveActionController?.beginActing(summary: plan.summary, step: step, maxSteps: maxSteps)
+            }
 
         case .stepCompleted(let record):
             if let cur = activeAgentProgress {
@@ -1914,8 +2665,11 @@ final class AppState: ObservableObject {
                 completedSteps: prev
             )
             pendingVoiceAction = plan
+            if isLiveActionActive {
+                liveActionController?.enterConfirmation(plan: plan)
+            }
 
-        case .finished(let message, _, let cardOutput):
+        case .finished(let message, let steps, let cardOutput):
             let goal = activeAgentProgress?.goal ?? message
             activeAgentRunner = nil
             activeAgentTask = nil
@@ -1936,14 +2690,33 @@ final class AppState: ObservableObject {
             } else {
                 showHUDToast(message, icon: "sparkles")
             }
+            if isLiveActionActive {
+                liveActionController?.completeCommand(
+                    command: goal,
+                    tool: steps.last?.tool ?? "agent",
+                    summary: goal,
+                    outcome: message,
+                    succeeded: true
+                )
+            }
 
         case .failed(let error, _):
+            let goal = activeAgentProgress?.goal ?? pendingLiveCommandText
             activeAgentRunner = nil
             activeAgentTask = nil
             pendingVoiceAction = nil
             activeAgentProgress = nil
             activeUIInspectionSnapshot = nil
             showHUDToast(error, icon: "exclamationmark.triangle.fill")
+            if isLiveActionActive {
+                liveActionController?.completeCommand(
+                    command: goal,
+                    tool: "agent",
+                    summary: goal,
+                    outcome: error,
+                    succeeded: false
+                )
+            }
 
         case .cancelled(_):
             activeAgentRunner = nil
@@ -1951,7 +2724,13 @@ final class AppState: ObservableObject {
             pendingVoiceAction = nil
             activeAgentProgress = nil
             activeUIInspectionSnapshot = nil
-            showHUDToast(tr("Agent stopped", ru: "Агент остановлен"), icon: "xmark.circle")
+            if isLiveActionActive {
+                if let ctrl = liveActionController, ctrl.phase != .listening {
+                    ctrl.returnToListening()
+                }
+            } else {
+                showHUDToast(tr("Agent stopped", ru: "Агент остановлен"), icon: "xmark.circle")
+            }
         }
     }
 
@@ -2389,6 +3168,9 @@ final class AppState: ObservableObject {
 
     func startMeeting() {
         guard !isMeetingRecording else { return }
+        if isLiveActionActive {
+            stopLiveActionMode(reason: .userHotkey)
+        }
         if dictationPhase != .idle {
             cancelDictation()
         }
@@ -3053,9 +3835,7 @@ final class AppState: ObservableObject {
         toastDismissWorkItem?.cancel()
         toastDismissWorkItem = nil
         hudToast = nil
-        if dictationPhase == .idle {
-            hudController.hide()
-        }
+        syncHUDAndCancelHotkeyState()
     }
 
     func deleteDictation(_ record: DictationRecord) {
@@ -3079,14 +3859,16 @@ final class AppState: ObservableObject {
     private func presentHUDToast(_ content: HUDToastContent, duration: TimeInterval) {
         toastDismissWorkItem?.cancel()
         hudToast = content
-        hudController.showToastTemporarily()
+        if pendingVoiceAction == nil && voiceCommandCard == nil {
+            hudController.showToastTemporarily()
+        } else {
+            syncHUDAndCancelHotkeyState()
+        }
 
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.hudToast = nil
-            if self.dictationPhase == .idle {
-                self.hudController.hide()
-            }
+            self.syncHUDAndCancelHotkeyState()
         }
         toastDismissWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: item)

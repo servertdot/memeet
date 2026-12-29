@@ -1,3 +1,4 @@
+#if canImport(XCTest)
 import XCTest
 import Foundation
 @testable import MeMeetCore
@@ -976,3 +977,4 @@ final class MeetingChatPromptCacheTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(livePrefixNew.hitRate, livePrefixOld.hitRate - 0.005, "Live continuous flattening must not regress OpenAI/Local prefix hit rate")
     }
 }
+#endif

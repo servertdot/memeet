@@ -1,3 +1,4 @@
+#if canImport(XCTest)
 import XCTest
 import Foundation
 @testable import MeMeetCore
@@ -1099,3 +1100,4 @@ final class MeMeetCoreTests: XCTestCase {
         XCTAssertTrue(boxB.executedTools.isEmpty)
     }
 }
+#endif
