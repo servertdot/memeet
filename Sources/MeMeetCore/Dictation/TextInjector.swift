@@ -9,23 +9,41 @@ public enum TextInjectionOutcome: Sendable {
 
 public enum TextInjector {
     /// Pastes text into the frontmost app via clipboard + Cmd+V, restoring the user's previous clipboard afterwards.
+    /// Optionally deletes `deleteCharsBeforeCaret` (clamped to `0...4`) immediately before pasting
+    /// (used when trimming a stray trailing separator during smart overlap deduplication).
     @MainActor
-    public static func inject(_ text: String, restoreClipboard: Bool = true) -> TextInjectionOutcome {
-        guard !text.isEmpty else { return .copiedOnly }
+    public static func inject(
+        _ text: String,
+        restoreClipboard: Bool = true,
+        deleteCharsBeforeCaret: Int = 0
+    ) -> TextInjectionOutcome {
+        let clampedDeletes = max(0, min(4, deleteCharsBeforeCaret))
+        guard !text.isEmpty || clampedDeletes > 0 else { return .copiedOnly }
 
         let pasteboard = NSPasteboard.general
-        let savedItems: [[NSPasteboard.PasteboardType: Data]] = restoreClipboard ? snapshotPasteboard(pasteboard) : []
+        let savedItems: [[NSPasteboard.PasteboardType: Data]] = (restoreClipboard && !text.isEmpty)
+            ? snapshotPasteboard(pasteboard)
+            : []
 
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        if !text.isEmpty {
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+        }
 
         guard SmartContextReader.isAccessibilityTrusted(prompt: false) else {
             return .copiedOnly
         }
 
-        sendCommandV()
+        if clampedDeletes > 0 {
+            sendBackspaces(count: clampedDeletes)
+            usleep(15_000)
+        }
 
-        if restoreClipboard && !savedItems.isEmpty {
+        if !text.isEmpty {
+            sendCommandV()
+        }
+
+        if restoreClipboard && !text.isEmpty && !savedItems.isEmpty {
             let changeCountAfterSet = pasteboard.changeCount
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                 // Only restore if nothing else wrote to clipboard in the meantime
@@ -38,6 +56,22 @@ public enum TextInjector {
         return .pasted
     }
 
+    private static func sendBackspaces(count: Int) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        let keyCodeDelete: CGKeyCode = CGKeyCode(kVK_Delete)
+        for _ in 0..<count {
+            guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCodeDelete, keyDown: true),
+                  let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCodeDelete, keyDown: false) else {
+                continue
+            }
+            keyDown.setIntegerValueField(.eventSourceUserData, value: InputPrimitivesEngine.syntheticEventUserDataMarker)
+            keyUp.setIntegerValueField(.eventSourceUserData, value: InputPrimitivesEngine.syntheticEventUserDataMarker)
+            keyDown.post(tap: .cghidEventTap)
+            keyUp.post(tap: .cghidEventTap)
+            usleep(6_000)
+        }
+    }
+
     private static func sendCommandV() {
         let source = CGEventSource(stateID: .hidSystemState)
         let keyCodeV: CGKeyCode = CGKeyCode(kVK_ANSI_V)
@@ -48,6 +82,8 @@ public enum TextInjector {
         }
         keyDown.flags = .maskCommand
         keyUp.flags = .maskCommand
+        keyDown.setIntegerValueField(.eventSourceUserData, value: InputPrimitivesEngine.syntheticEventUserDataMarker)
+        keyUp.setIntegerValueField(.eventSourceUserData, value: InputPrimitivesEngine.syntheticEventUserDataMarker)
         keyDown.post(tap: .cghidEventTap)
         keyUp.post(tap: .cghidEventTap)
     }

@@ -30,10 +30,12 @@ public enum VoiceActionError: LocalizedError {
 public struct VoiceActionExecutionOutcome: Equatable, Sendable {
     public let toastMessage: String
     public let cardOutput: String?
+    public let startedHoldLabel: String?
 
-    public init(toastMessage: String, cardOutput: String? = nil) {
+    public init(toastMessage: String, cardOutput: String? = nil, startedHoldLabel: String? = nil) {
         self.toastMessage = toastMessage
         self.cardOutput = cardOutput
+        self.startedHoldLabel = startedHoldLabel
     }
 }
 
@@ -50,11 +52,14 @@ public enum VoiceActionEngine {
         "toggle_mute",
         "run_shortcut",
         "click_ui_element",
+        "hold_ui_element",
+        "release_ui_element",
         "trigger_menu_item",
         "type_text",
         "press_hotkey",
         "scroll",
         "wait",
+        "release_ui_element",
         "media_control",
         "adjust_volume",
         "focus_window",
@@ -69,6 +74,7 @@ public enum VoiceActionEngine {
         "toggle_mute",
         "scroll",
         "wait",
+        "release_ui_element",
         "media_control",
         "adjust_volume",
         "focus_window",
@@ -112,6 +118,7 @@ public enum VoiceActionEngine {
 
         if let uiSnapshot, !uiSnapshot.isEmpty {
             lines.append("- click_ui_element: {\"id\": <number>, \"label\": \"<element label>\"} — click a visible button, link, tab, or checkbox from ACTIVE WINDOW UI ELEMENTS below.")
+            lines.append("- hold_ui_element: {\"id\": <number>, \"label\": \"<element label>\"} — press and hold a visible button/control from ACTIVE WINDOW UI ELEMENTS below (in Live Mode stays held until released).")
             lines.append("- trigger_menu_item: {\"id\": <number>, \"path\": \"<Menu → Item>\"} — execute an app menu command from ACTIVE WINDOW UI ELEMENTS below.")
         }
 
@@ -166,7 +173,7 @@ public enum VoiceActionEngine {
         let previews = buildArgPreviews(argsDict)
         let risk: VoiceActionRisk
         switch tool {
-        case "click_ui_element", "trigger_menu_item":
+        case "click_ui_element", "hold_ui_element", "trigger_menu_item":
             let elId: Int? = (argsDict["id"] as? Int) ?? (argsDict["id"] as? String).flatMap(Int.init)
             let labelStr = (argsDict["label"] as? String) ?? (argsDict["path"] as? String) ?? summary
             let matchedEl = elId.flatMap { uiSnapshot?.element(withId: $0) }
@@ -373,7 +380,8 @@ public enum VoiceActionEngine {
         mcpServers: [MCPServerConfig],
         uiSnapshot: UIInspectionSnapshot? = nil,
         installedApps: [InstalledAppInfo]? = nil,
-        availableShortcuts: [String]? = nil
+        availableShortcuts: [String]? = nil,
+        isLiveActionMode: Bool = false
     ) async throws -> VoiceActionExecutionOutcome {
         let args = (try? JSONSerialization.jsonObject(with: plan.rawArgumentsData) as? [String: Any]) ?? [:]
 
@@ -711,6 +719,86 @@ public enum VoiceActionEngine {
             }
             return VoiceActionExecutionOutcome(
                 toastMessage: L10n.tr("Clicked: \(pressed.label)", ru: "Нажато: \(pressed.label)")
+            )
+
+        case "hold_ui_element":
+            guard let uiSnapshot, !uiSnapshot.isEmpty else {
+                throw VoiceActionError.executionFailed(L10n.tr(
+                    "Active window UI snapshot unavailable",
+                    ru: "Снимок интерфейса активного окна недоступен"
+                ))
+            }
+            let explicitDurationMs: Int? = (args["duration_ms"] as? Int)
+                ?? (args["duration_ms"] as? Double).map { Int($0.rounded()) }
+                ?? (args["duration_ms"] as? String).flatMap(Int.init)
+
+            func performHold(elementId: Int) async throws -> VoiceActionExecutionOutcome {
+                if isLiveActionMode && explicitDurationMs == nil {
+                    let held = try await MainActor.run {
+                        try UIInspectorEngine.beginHold(elementId: elementId, in: uiSnapshot)
+                    }
+                    return VoiceActionExecutionOutcome(
+                        toastMessage: L10n.tr(
+                            "Holding: \(held.label) · say \"release\"",
+                            ru: "Зажато: \(held.label) · скажите «отпусти»"
+                        ),
+                        startedHoldLabel: held.label
+                    )
+                } else {
+                    let durationMs = explicitDurationMs ?? 1500
+                    let held = try await UIInspectorEngine.holdTemporarily(
+                        elementId: elementId,
+                        in: uiSnapshot,
+                        durationMs: durationMs
+                    )
+                    return VoiceActionExecutionOutcome(
+                        toastMessage: L10n.tr("Held: \(held.label)", ru: "Удержано: \(held.label)")
+                    )
+                }
+            }
+
+            let parsedId: Int? = (args["id"] as? Int) ?? (args["id"] as? String).flatMap(Int.init)
+            if let targetId = parsedId, uiSnapshot.element(withId: targetId) != nil {
+                return try await performHold(elementId: targetId)
+            }
+
+            let fallbackQuery = ((args["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines))
+                .flatMap { $0.isEmpty ? nil : $0 } ?? plan.summary
+            if !fallbackQuery.isEmpty {
+                switch PartialMatchResolver.resolveUIElements(query: fallbackQuery, in: uiSnapshot) {
+                case .exact(let el):
+                    return try await performHold(elementId: el.id)
+                case .partial(let matches):
+                    if let proposal = PartialMatchResolver.makePartialUIProposalPlan(
+                        query: fallbackQuery,
+                        matches: matches,
+                        commandText: plan.commandText,
+                        referencedMeetings: plan.referencedMeetings,
+                        hold: true
+                    ) {
+                        throw VoiceActionError.partialMatchConfirmationRequired(proposal)
+                    }
+                case .none:
+                    break
+                }
+            }
+
+            guard let targetId = parsedId else {
+                throw VoiceActionError.invalidArguments("id")
+            }
+            return try await performHold(elementId: targetId)
+
+        case "release_ui_element":
+            let released = await MainActor.run {
+                UIInspectorEngine.releaseActiveHold()
+            }
+            if let released {
+                return VoiceActionExecutionOutcome(
+                    toastMessage: L10n.tr("Released: \(released)", ru: "Отпущено: \(released)")
+                )
+            }
+            return VoiceActionExecutionOutcome(
+                toastMessage: L10n.tr("Nothing held", ru: "Ничего не зажато")
             )
 
         case "trigger_menu_item":

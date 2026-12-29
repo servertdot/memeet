@@ -15,6 +15,18 @@ public enum SmartContextReader {
         "com.lastpass.LastPass"
     ]
 
+    /// Terminal emulators where smart sentence punctuation (auto-inserting ". ") would corrupt shell commands.
+    public static let smartFormattingExcludedBundleIds: Set<String> = [
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "com.mitchellh.ghostty",
+        "org.alacritty",
+        "io.alacritty",
+        "dev.warp.Warp-Stable",
+        "net.kovidgoyal.kitty",
+        "com.github.wez.wezterm"
+    ]
+
     public static func isAccessibilityTrusted(prompt: Bool = false) -> Bool {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
         return AXIsProcessTrustedWithOptions(options)
@@ -72,8 +84,10 @@ public enum SmartContextReader {
               let focusedRef else {
             return false
         }
-        let element = focusedRef as! AXUIElement
+        return isEditableElement(focusedRef as! AXUIElement)
+    }
 
+    private static func isEditableElement(_ element: AXUIElement) -> Bool {
         // 1. Check standard editable roles
         var roleRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
@@ -110,6 +124,247 @@ public enum SmartContextReader {
         }
 
         return false
+    }
+
+    /// Reads editability and a small window of text immediately before/after the caret in a single fast
+    /// Accessibility lookup (~2–5 ms) for smart dictation insertion (punctuation, spacing, overlap trimming).
+    public static func readFocusedCaretContext(maxCharsBefore: Int = 160) -> FocusedCaretContext {
+        guard isAccessibilityTrusted(prompt: false) else {
+            return FocusedCaretContext(isEditable: false)
+        }
+
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let bundleId = frontApp?.bundleIdentifier ?? ""
+        if let pid = frontApp?.processIdentifier {
+            enableEnhancedAccessibilityIfNeeded(for: AXUIElementCreateApplication(pid))
+        }
+
+        let systemWide = AXUIElementCreateSystemWide()
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focusedRef else {
+            return FocusedCaretContext(isEditable: false)
+        }
+        let element = focusedRef as! AXUIElement
+
+        guard isEditableElement(element) else {
+            return FocusedCaretContext(isEditable: false)
+        }
+
+        // Skip smart formatting in blacklisted apps, terminals, password fields, search/address bars.
+        if privacyBlacklist.contains(bundleId) || smartFormattingExcludedBundleIds.contains(bundleId) {
+            return FocusedCaretContext(isEditable: true, allowSmartFormatting: false)
+        }
+
+        var roleRef: CFTypeRef?
+        let role = (AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success)
+            ? (roleRef as? String ?? "")
+            : ""
+        var subroleRef: CFTypeRef?
+        let subrole = (AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef) == .success)
+            ? (subroleRef as? String ?? "")
+            : ""
+
+        if subrole == (kAXSecureTextFieldSubrole as String)
+            || role == "AXSecureTextField"
+            || role == "AXSearchField"
+            || subrole == "AXSearchField" {
+            return FocusedCaretContext(isEditable: true, allowSmartFormatting: false)
+        }
+
+        // Skip browser URL / address bars
+        var descRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXDescriptionAttribute as CFString, &descRef) == .success,
+           let desc = (descRef as? String)?.lowercased(),
+           (desc.contains("address and search") || desc.contains("smart search field") || desc.contains("url")) {
+            return FocusedCaretContext(isEditable: true, allowSmartFormatting: false)
+        }
+
+        // Fast path 1: AXSelectedTextRange + parameterized slice (1–3 ms, works on native Cocoa + Chromium/Electron)
+        var rangeRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+           let rangeRef,
+           CFGetTypeID(rangeRef) == AXValueGetTypeID() {
+            let axRange = rangeRef as! AXValue
+            var cfRange = CFRange(location: 0, length: 0)
+            if AXValueGetValue(axRange, .cfRange, &cfRange), cfRange.location >= 0 {
+                let caretLoc = cfRange.location
+                let selLen = max(0, cfRange.length)
+
+                if caretLoc == 0 {
+                    let afterChar = readSingleChar(of: element, atUTF16Offset: selLen)
+                    return FocusedCaretContext(
+                        isEditable: true,
+                        textBeforeCaret: "",
+                        charAfterCaret: afterChar,
+                        selectionLength: selLen,
+                        allowSmartFormatting: true
+                    )
+                }
+
+                let sliceStart = max(0, caretLoc - maxCharsBefore)
+                let sliceLen = caretLoc - sliceStart
+                if let before = readRangeString(of: element, location: sliceStart, length: sliceLen) {
+                    let afterChar = readSingleChar(of: element, atUTF16Offset: caretLoc + selLen)
+                    return FocusedCaretContext(
+                        isEditable: true,
+                        textBeforeCaret: before,
+                        charAfterCaret: afterChar,
+                        selectionLength: selLen,
+                        allowSmartFormatting: true
+                    )
+                }
+
+                // Parameterized string unsupported -> slice direct AXValue string (no deep child walk)
+                var directValRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &directValRef) == .success,
+                   let full = directValRef as? String {
+                    let ns = full as NSString
+                    let clampedLoc = min(caretLoc, ns.length)
+                    let start = max(0, clampedLoc - maxCharsBefore)
+                    let before = ns.substring(with: NSRange(location: start, length: clampedLoc - start))
+                    let afterOffset = clampedLoc + selLen
+                    let afterChar: Character? = afterOffset < ns.length
+                        ? ns.substring(with: NSRange(location: afterOffset, length: 1)).first
+                        : nil
+                    return FocusedCaretContext(
+                        isEditable: true,
+                        textBeforeCaret: before,
+                        charAfterCaret: afterChar,
+                        selectionLength: selLen,
+                        allowSmartFormatting: true
+                    )
+                }
+            }
+        }
+
+        // Fast path 2: WebKit / Chromium AXSelectedTextMarkerRange (strict 6 ms budget)
+        if let markerCtx = readCaretContextViaTextMarkers(of: element, maxCharsBefore: min(maxCharsBefore, 120)) {
+            return markerCtx
+        }
+
+        // Fast path 3: Direct AXValue string (only when short single-field control without range attribute)
+        var directValRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &directValRef) == .success,
+           let directStr = directValRef as? String {
+            let tail = directStr.count <= maxCharsBefore ? directStr : String(directStr.suffix(maxCharsBefore))
+            return FocusedCaretContext(
+                isEditable: true,
+                textBeforeCaret: tail,
+                charAfterCaret: nil,
+                selectionLength: 0,
+                allowSmartFormatting: true
+            )
+        }
+
+        // Caret position could not be read reliably -> paste safely without modifying text
+        return FocusedCaretContext(isEditable: true, allowSmartFormatting: false)
+    }
+
+    private static func readRangeString(of element: AXUIElement, location: Int, length: Int) -> String? {
+        guard location >= 0, length > 0 else { return "" }
+        var cfRange = CFRange(location: location, length: length)
+        guard let axRange = AXValueCreate(.cfRange, &cfRange) else { return nil }
+        var strRef: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(
+            element,
+            kAXStringForRangeParameterizedAttribute as CFString,
+            axRange,
+            &strRef
+        ) == .success, let str = strRef as? String else {
+            return nil
+        }
+        return str
+    }
+
+    private static func readSingleChar(of element: AXUIElement, atUTF16Offset offset: Int) -> Character? {
+        guard offset >= 0 else { return nil }
+        return readRangeString(of: element, location: offset, length: 1)?.first
+    }
+
+    /// Reads up to `maxCharsBefore` characters immediately before the caret using WebKit/Chromium
+    /// `AXSelectedTextMarkerRange`, bounded by a strict 6 ms budget so pasting stays instant.
+    private static func readCaretContextViaTextMarkers(
+        of element: AXUIElement,
+        maxCharsBefore: Int
+    ) -> FocusedCaretContext? {
+        var markerRangeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, "AXSelectedTextMarkerRange" as CFString, &markerRangeRef) == .success,
+              let markerRangeRef else {
+            return nil
+        }
+
+        var selectedStrRef: CFTypeRef?
+        let selectedStr: String = (AXUIElementCopyParameterizedAttributeValue(
+            element,
+            "AXStringForTextMarkerRange" as CFString,
+            markerRangeRef,
+            &selectedStrRef
+        ) == .success) ? ((selectedStrRef as? String) ?? "") : ""
+
+        var startMarkerRef: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(
+            element,
+            "AXStartTextMarkerForTextMarkerRange" as CFString,
+            markerRangeRef,
+            &startMarkerRef
+        ) == .success, let startMarker = startMarkerRef else {
+            return nil
+        }
+
+        let deadline = CFAbsoluteTimeGetCurrent() + 0.006
+        var cursorMarker: CFTypeRef = startMarker
+        var stepped = 0
+        while stepped < maxCharsBefore && CFAbsoluteTimeGetCurrent() < deadline {
+            var prevMarkerRef: CFTypeRef?
+            let err = AXUIElementCopyParameterizedAttributeValue(
+                element,
+                "AXPreviousTextMarkerForTextMarker" as CFString,
+                cursorMarker,
+                &prevMarkerRef
+            )
+            guard err == .success, let prevMarker = prevMarkerRef, !CFEqual(prevMarker, cursorMarker) else {
+                break
+            }
+            cursorMarker = prevMarker
+            stepped += 1
+        }
+
+        let beforeText: String
+        if stepped > 0 {
+            let pair = [cursorMarker, startMarker] as CFArray
+            var beforeRangeRef: CFTypeRef?
+            if AXUIElementCopyParameterizedAttributeValue(
+                element,
+                "AXTextMarkerRangeForUnorderedTextMarkers" as CFString,
+                pair,
+                &beforeRangeRef
+            ) == .success, let beforeRange = beforeRangeRef {
+                var textRef: CFTypeRef?
+                if AXUIElementCopyParameterizedAttributeValue(
+                    element,
+                    "AXStringForTextMarkerRange" as CFString,
+                    beforeRange,
+                    &textRef
+                ) == .success, let text = textRef as? String {
+                    beforeText = text
+                } else {
+                    beforeText = ""
+                }
+            } else {
+                beforeText = ""
+            }
+        } else {
+            beforeText = ""
+        }
+
+        return FocusedCaretContext(
+            isEditable: true,
+            textBeforeCaret: beforeText,
+            charAfterCaret: nil,
+            selectionLength: selectedStr.count,
+            allowSmartFormatting: true
+        )
     }
 
     /// Returns the currently focused AXUIElement and its string value (skipping password fields).

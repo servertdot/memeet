@@ -19,6 +19,7 @@ struct MeMeetApp: App {
                 .preferredColorScheme(.dark)
                 .frame(minWidth: 920, minHeight: 600)
                 .onAppear {
+                    Self.applyApplicationIconIfNeeded()
                     NSApp.setActivationPolicy(.regular)
                     NSApp.activate(ignoringOtherApps: true)
                 }
@@ -44,6 +45,36 @@ struct MeMeetApp: App {
             Image(systemName: (appState.dictationPhase == .recording || appState.isMeetingRecording || appState.isLiveActionActive) ? "waveform.circle.fill" : "waveform")
                 .symbolRenderingMode(.hierarchical)
         }
+    }
+
+    static func loadAppIconImage() -> NSImage? {
+        let candidates: [URL?] = [
+            Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+            Bundle.main.resourceURL?
+                .appendingPathComponent("MeMeet_MeMeet.bundle")
+                .appendingPathComponent("AppIcon.icns"),
+            Bundle.main.executableURL?
+                .deletingLastPathComponent()
+                .appendingPathComponent("MeMeet_MeMeet.bundle")
+                .appendingPathComponent("AppIcon.icns")
+        ]
+        for url in candidates.compactMap({ $0 }) {
+            if FileManager.default.fileExists(atPath: url.path),
+               let image = NSImage(contentsOf: url) {
+                return image
+            }
+        }
+        return nil
+    }
+
+    static func applyApplicationIconIfNeeded() {
+        // When launched as a packaged .app bundle, macOS loads CFBundleIconFile natively.
+        // Setting applicationIconImage here ensures `swift run` dev launches also show MeMeet's icon.
+        guard Bundle.main.bundleURL.pathExtension != "app",
+              let image = loadAppIconImage() else {
+            return
+        }
+        NSApp.applicationIconImage = image
     }
 }
 

@@ -207,6 +207,68 @@ final class MeMeetCoreTests: XCTestCase {
         XCTAssertEqual(refined[1].label, "Speaker 1")
     }
 
+    func testSpeakerDiarizerSuppressesShortNoiseClustersAndReconcilesUnnamedFragments() throws {
+        let prevLang = L10n.language
+        L10n.language = .russian
+        defer { L10n.language = prevLang }
+
+        func unitVec(_ entries: [(Int, Float)]) -> [Float] {
+            var v = [Float](repeating: 0, count: 256)
+            for (idx, val) in entries { v[idx] = val }
+            return SpeakerEmbedder.l2Normalize(v)
+        }
+
+        let spkA = unitVec([(0, 1.0)])
+        let spkB = unitVec([(10, 1.0)])
+        // Split sub-cluster of A: cosine sim with spkA is ~0.58 (>= profileMatchThreshold 0.52),
+        // but orthogonal noise keeps it apart from another sub-cluster at sim ~0.38.
+        let spkASplit = unitVec([(0, 0.58), (20, 0.81)])
+        // Short noisy utterance of A: cosine sim with spkA is 0.42 (below 0.48 postMergeThreshold, above 0.34 fragment threshold)
+        let spkAShortNoisy = unitVec([(0, 0.42), (30, 0.91)])
+        // Crosstalk short utterance (< 1.6s) with near-zero similarity to all speakers
+        let crosstalk = unitVec([(40, 1.0)])
+        // Genuine distinct 4-second third speaker
+        let spkC = unitVec([(50, 1.0)])
+
+        let profileA = SpeakerProfile(id: 1, name: "Алексей", centroid: spkA, sampleCount: 20)
+        let diarizer = SpeakerDiarizer()
+
+        // 1. refinePostMeeting should NOT spawn ghost speakers for short noisy clips and should merge split sub-clusters matching profileA
+        let postSegs = [
+            MeetingSegment(id: 1, meetingId: 1, channel: .remote, startSec: 1.0, endSec: 5.0, rawText: "Первая длинная", embedding: spkA),
+            MeetingSegment(id: 2, meetingId: 1, channel: .remote, startSec: 6.0, endSec: 10.0, rawText: "Вторая длинная", embedding: spkA),
+            MeetingSegment(id: 3, meetingId: 1, channel: .remote, startSec: 11.0, endSec: 11.8, rawText: "Да, ок", embedding: spkAShortNoisy),
+            MeetingSegment(id: 4, meetingId: 1, channel: .remote, startSec: 12.0, endSec: 15.0, rawText: "Другой голос", embedding: spkASplit),
+            MeetingSegment(id: 5, meetingId: 1, channel: .remote, startSec: 16.0, endSec: 17.2, rawText: "Ага", embedding: crosstalk),
+            MeetingSegment(id: 6, meetingId: 1, channel: .remote, startSec: 20.0, endSec: 25.0, rawText: "Второй спикер", embedding: spkB)
+        ]
+        let refined = diarizer.refinePostMeeting(segments: postSegs, savedProfiles: [profileA])
+        let refinedById = Dictionary(uniqueKeysWithValues: refined.map { ($0.segmentId, $0) })
+        XCTAssertEqual(refinedById[1]?.profileId, 1)
+        XCTAssertEqual(refinedById[3]?.profileId, 1, "Short noisy clip should absorb into Алексей instead of becoming a ghost speaker")
+        XCTAssertEqual(refinedById[4]?.profileId, 1, "Second sub-cluster matching saved profile should also merge into profile_1")
+        XCTAssertEqual(refinedById[5]?.profileId, 1, "Ultra-short crosstalk clip should inherit nearest speaker")
+        XCTAssertEqual(refinedById[6]?.profileId, nil)
+        XCTAssertEqual(refinedById[6]?.label, "Собеседник 1")
+
+        // 2. reconcileUnnamedSegments preserves already-named segments, absorbs unnamed fragments, and renumbers remaining genuine speakers
+        let existingMeetingSegs = [
+            MeetingSegment(id: 10, meetingId: 2, channel: .remote, speakerClusterId: "profile_1", speakerProfileId: 1, speakerLabel: "Алексей", startSec: 1.0, endSec: 5.0, rawText: "Привет", embedding: spkA),
+            MeetingSegment(id: 11, meetingId: 2, channel: .remote, speakerClusterId: "spk_1", speakerProfileId: nil, speakerLabel: "Собеседник 1", startSec: 6.0, endSec: 7.1, rawText: "Да, верно", embedding: spkAShortNoisy),
+            MeetingSegment(id: 12, meetingId: 2, channel: .remote, speakerClusterId: "spk_2", speakerProfileId: nil, speakerLabel: "Собеседник 2", startSec: 8.0, endSec: 9.2, rawText: "Угу", embedding: crosstalk),
+            MeetingSegment(id: 13, meetingId: 2, channel: .remote, speakerClusterId: "spk_6", speakerProfileId: nil, speakerLabel: "Собеседник 6", startSec: 20.0, endSec: 24.5, rawText: "Надо уточнить у Лизы", embedding: spkC)
+        ]
+        let reconciled = diarizer.reconcileUnnamedSegments(segments: existingMeetingSegs, savedProfiles: [profileA])
+        let recById = Dictionary(uniqueKeysWithValues: reconciled.map { ($0.segmentId, $0) })
+
+        XCTAssertNil(recById[10], "Already-named segment must not be overwritten")
+        XCTAssertEqual(recById[11]?.clusterId, "profile_1")
+        XCTAssertEqual(recById[11]?.label, "Алексей")
+        XCTAssertEqual(recById[12]?.clusterId, "profile_1", "Ultra-short crosstalk fragment should inherit nearest named speaker")
+        XCTAssertEqual(recById[13]?.clusterId, "spk_1", "Genuine 4.5s distinct unnamed speaker stays distinct and is cleanly renumbered to Собеседник 1")
+        XCTAssertEqual(recById[13]?.label, "Собеседник 1")
+    }
+
     func testCoreMLWeSpeakerEmbedderRunsOnTwoDistinctSynthesizedSignals() throws {
         let repoModels = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

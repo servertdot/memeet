@@ -548,8 +548,10 @@ public final class LocalIntentRouter: @unchecked Sendable {
             return nil
         }
 
+        let isHoldIntent = PartialMatchResolver.isHoldUICommand(trimmed)
         let el = best.element
-        let tool = (el.kind == .menuItem) ? "trigger_menu_item" : "click_ui_element"
+        let useHoldTool = isHoldIntent && el.kind != .menuItem
+        let tool = useHoldTool ? "hold_ui_element" : ((el.kind == .menuItem) ? "trigger_menu_item" : "click_ui_element")
         var argsDict: [String: Any] = ["id": el.id]
         if el.kind == .menuItem {
             argsDict["path"] = el.label
@@ -563,9 +565,14 @@ public final class LocalIntentRouter: @unchecked Sendable {
                 value: el.label
             )
         ]
-        let summary = el.kind == .menuItem
-            ? L10n.tr("Menu: \(el.label)", ru: "Меню: \(el.label)")
-            : L10n.tr("Click \"\(el.label)\"", ru: "Нажать «\(el.label)»")
+        let summary: String
+        if useHoldTool {
+            summary = L10n.tr("Hold \"\(el.label)\"", ru: "Зажать «\(el.label)»")
+        } else if el.kind == .menuItem {
+            summary = L10n.tr("Menu: \(el.label)", ru: "Меню: \(el.label)")
+        } else {
+            summary = L10n.tr("Click \"\(el.label)\"", ru: "Нажать «\(el.label)»")
+        }
 
         let plan = VoiceActionPlan(
             tool: tool,
@@ -581,6 +588,15 @@ public final class LocalIntentRouter: @unchecked Sendable {
 
     private static func stripUILeadingVerbs(from normalized: String) -> String {
         let prefixes = [
+            "зажми на кнопку ", "зажми кнопку ", "зажми на ", "зажми по ", "зажми ",
+            "зажать кнопку ", "зажать на ", "зажать ",
+            "удерживай кнопку ", "удерживай на ", "удерживай ",
+            "удержи кнопку ", "удержи на ", "удержи ",
+            "подержи кнопку ", "подержи на ", "подержи ",
+            "press and hold the button ", "press and hold button ", "press and hold the ", "press and hold ",
+            "hold down the button ", "hold down button ", "hold down the ", "hold down ",
+            "hold the button ", "hold button ", "hold on ", "hold the ", "hold ",
+            "long press the button ", "long press button ", "long press the ", "long press ",
             "переключись на вкладку ", "переключи на вкладку ", "перейди на вкладку ", "перейди во вкладку ",
             "переключись на ", "переключи на ", "перейди на ", "перейди в ",
             "нажми на кнопку ", "нажми кнопку ", "нажми на ", "нажми ",

@@ -43,7 +43,10 @@ let package = Package(
         .executableTarget(
             name: "MeMeet",
             dependencies: ["MeMeetCore"],
-            path: "Sources/MeMeet"
+            path: "Sources/MeMeet",
+            resources: [
+                .copy("Resources/AppIcon.icns")
+            ]
         ),
         .testTarget(
             name: "MeMeetTests",

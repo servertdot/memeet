@@ -112,13 +112,14 @@ public enum UIInspectorEngine {
     /// Spoken command cues suggesting the user wants to interact with a UI button, link, tab, or menu item.
     private static let uiCommandCues: [String] = [
         // Russian
-        "нажми", "нажать", "кликни", "кликнуть", "кнопк", "вкладк", "таб",
+        "нажми", "нажать", "кликни", "кликнуть", "зажми", "зажать", "удержи", "подержи",
+        "отпусти", "отпустить", "отпускай", "кнопк", "вкладк", "таб",
         "меню", "переключи", "перейди на", "перейди в", "закрой", "открой вкладк",
         "обнови страниц", "перезагрузи", "экспортир", "сохрани как", "печать",
         "распечат", "ссылк", "чекбокс", "галочк", "выбери", "поставь галочк",
         "назад", "вперёд", "вперед", "новая вкладка", "новое окно",
         // English
-        "click", "press", "tap", "button", "link", "tab", "menu", "checkbox",
+        "click", "press", "tap", "hold", "long press", "release", "button", "link", "tab", "menu", "checkbox",
         "toggle", "switch to", "close tab", "new tab", "reload", "refresh",
         "export", "print", "go back", "go forward", "select", "submit", "open menu"
     ]
@@ -770,6 +771,169 @@ public enum UIInspectorEngine {
         }
 
         return setErr == .success
+    }
+
+    // MARK: - Stateful Mouse Hold / Release Support
+
+    public struct HeldUIElementState: Equatable, Sendable {
+        public let label: String
+        public let point: CGPoint
+        public let originalCursorPos: CGPoint?
+        public let startedAt: Date
+    }
+
+    private final class ActiveHoldBox: @unchecked Sendable {
+        let lock = NSLock()
+        var state: HeldUIElementState?
+    }
+
+    private static let activeHoldBox = ActiveHoldBox()
+
+    /// Label of the currently held UI element, if a mouse hold is active.
+    public static var activeHeldLabel: String? {
+        activeHoldBox.lock.lock()
+        defer { activeHoldBox.lock.unlock() }
+        return activeHoldBox.state?.label
+    }
+
+    /// Presses and holds the left mouse button on the center of `elementId` until `releaseActiveHold()` is called.
+    /// Uses `CGEvent(.leftMouseDown)` because `kAXPressAction` is atomic and cannot remain held.
+    public static func beginHold(
+        elementId: Int,
+        in snapshot: UIInspectionSnapshot
+    ) throws -> InspectableUIElement {
+        guard let meta = snapshot.element(withId: elementId),
+              let axElement = snapshot.liveAXElement(for: elementId) else {
+            throw VoiceActionError.executionFailed(L10n.tr(
+                "UI element #\(elementId) is no longer available",
+                ru: "Элемент интерфейса #\(elementId) больше недоступен"
+            ))
+        }
+
+        guard SmartContextReader.isAccessibilityTrusted(prompt: false) else {
+            throw VoiceActionError.executionFailed(L10n.tr(
+                "Accessibility permission required to hold UI elements",
+                ru: "Требуется разрешение Универсального доступа для удержания элемента"
+            ))
+        }
+
+        let liveFrame = readFrame(of: axElement) ?? meta.frame
+        guard let frame = liveFrame, frame.width >= 2, frame.height >= 2 else {
+            throw VoiceActionError.executionFailed(L10n.tr(
+                "Could not determine screen position of \"\(meta.label)\"",
+                ru: "Не удалось определить координаты элемента «\(meta.label)»"
+            ))
+        }
+
+        // Release any previous hold cleanly before starting a new one.
+        _ = releaseActiveHold()
+
+        // Ensure the target application is frontmost so the first leftMouseDown isn't swallowed
+        // merely to activate an inactive window (AppKit views with acceptsFirstMouse == false).
+        var targetPid: pid_t = 0
+        if AXUIElementGetPid(axElement, &targetPid) == .success,
+           targetPid != 0,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier != targetPid,
+           let runningApp = NSRunningApplication(processIdentifier: targetPid) {
+            runningApp.activate(options: [])
+            usleep(35_000)
+        }
+
+        let point = CGPoint(x: frame.midX, y: frame.midY)
+        let originalPos = CGEvent(source: nil)?.location
+        let source = CGEventSource(stateID: .hidSystemState)
+
+        guard let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left),
+              let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left) else {
+            throw VoiceActionError.executionFailed(L10n.tr(
+                "Failed to synthesize mouse hold on \"\(meta.label)\"",
+                ru: "Не удалось зажать элемент «\(meta.label)»"
+            ))
+        }
+
+        move.setIntegerValueField(.eventSourceUserData, value: InputPrimitivesEngine.syntheticEventUserDataMarker)
+        down.setIntegerValueField(.eventSourceUserData, value: InputPrimitivesEngine.syntheticEventUserDataMarker)
+        down.setIntegerValueField(.mouseEventClickState, value: 1)
+
+        // Physically warp the WindowServer cursor first: posting only CGEvent(.mouseMoved)
+        // does not relocate the real cursor on modern macOS, causing leftMouseDown to miss the control.
+        CGWarpMouseCursorPosition(point)
+        CGAssociateMouseAndMouseCursorPosition(1)
+        move.post(tap: .cghidEventTap)
+        usleep(25_000)
+        down.post(tap: .cghidEventTap)
+
+        let holdState = HeldUIElementState(
+            label: meta.label,
+            point: point,
+            originalCursorPos: originalPos,
+            startedAt: Date()
+        )
+        activeHoldBox.lock.lock()
+        activeHoldBox.state = holdState
+        activeHoldBox.lock.unlock()
+
+        return meta
+    }
+
+    /// Releases the currently held left mouse button (if any) and restores the cursor if it wasn't moved manually.
+    /// Safe and idempotent to call from anywhere (voice release, Esc, timeout, Live Mode exit, app termination).
+    @discardableResult
+    public static func releaseActiveHold() -> String? {
+        activeHoldBox.lock.lock()
+        guard let state = activeHoldBox.state else {
+            activeHoldBox.lock.unlock()
+            return nil
+        }
+        activeHoldBox.state = nil
+        activeHoldBox.lock.unlock()
+
+        let source = CGEventSource(stateID: .hidSystemState)
+        if let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: state.point, mouseButton: .left) {
+            up.setIntegerValueField(.eventSourceUserData, value: InputPrimitivesEngine.syntheticEventUserDataMarker)
+            up.setIntegerValueField(.mouseEventClickState, value: 1)
+            up.post(tap: .cghidEventTap)
+        }
+
+        // Only move cursor back if the user did not manually move it away from the held button.
+        if let originalPos = state.originalCursorPos {
+            let currentPos = CGEvent(source: nil)?.location
+            let nearHeldPoint: Bool = {
+                guard let currentPos else { return true }
+                let dx = currentPos.x - state.point.x
+                let dy = currentPos.y - state.point.y
+                return (dx * dx + dy * dy) <= (24.0 * 24.0)
+            }()
+            if nearHeldPoint {
+                usleep(20_000)
+                CGWarpMouseCursorPosition(originalPos)
+                CGAssociateMouseAndMouseCursorPosition(1)
+                if let moveBack = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: originalPos, mouseButton: .left) {
+                    moveBack.setIntegerValueField(.eventSourceUserData, value: InputPrimitivesEngine.syntheticEventUserDataMarker)
+                    moveBack.post(tap: .cghidEventTap)
+                }
+            }
+        }
+
+        return state.label
+    }
+
+    /// Holds a UI element for a fixed duration (for one-shot Voice Command or explicit `"на N секунд"` commands),
+    /// always releasing cleanly on completion or task cancellation.
+    public static func holdTemporarily(
+        elementId: Int,
+        in snapshot: UIInspectionSnapshot,
+        durationMs: Int
+    ) async throws -> InspectableUIElement {
+        let clampedMs = max(250, min(10_000, durationMs))
+        let held = try await MainActor.run {
+            try beginHold(elementId: elementId, in: snapshot)
+        }
+        defer {
+            _ = releaseActiveHold()
+        }
+        try await Task.sleep(nanoseconds: UInt64(clampedMs) * 1_000_000)
+        return held
     }
 
     /// Presses a captured UI element via `kAXPressAction` (with `kAXConfirmAction` and cursor-restoring
@@ -1547,13 +1711,24 @@ public enum UIInspectorEngine {
               let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else {
             return false
         }
+        down.setIntegerValueField(.eventSourceUserData, value: InputPrimitivesEngine.syntheticEventUserDataMarker)
+        up.setIntegerValueField(.eventSourceUserData, value: InputPrimitivesEngine.syntheticEventUserDataMarker)
+        down.setIntegerValueField(.mouseEventClickState, value: 1)
+        up.setIntegerValueField(.mouseEventClickState, value: 1)
+
+        CGWarpMouseCursorPosition(point)
+        CGAssociateMouseAndMouseCursorPosition(1)
+        usleep(15_000)
         down.post(tap: .cghidEventTap)
         usleep(25_000)
         up.post(tap: .cghidEventTap)
 
         if let originalPos {
             usleep(15_000)
+            CGWarpMouseCursorPosition(originalPos)
+            CGAssociateMouseAndMouseCursorPosition(1)
             if let moveBack = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: originalPos, mouseButton: .left) {
+                moveBack.setIntegerValueField(.eventSourceUserData, value: InputPrimitivesEngine.syntheticEventUserDataMarker)
                 moveBack.post(tap: .cghidEventTap)
             }
         }

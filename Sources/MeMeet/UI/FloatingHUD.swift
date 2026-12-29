@@ -760,17 +760,23 @@ struct FloatingHUDView: View {
         let isBusy: Bool = switch phase {
         case .processing, .acting:
             true
-        case .inactive, .listening, .awaitingConfirmation:
+        case .inactive, .listening, .awaitingConfirmation, .holding:
             false
         }
-        let accentColor: Color = isBusy ? MeMeetTheme.accentBlue : MeMeetTheme.recordRed
+        let isHolding: Bool = {
+            if case .holding = phase { return true }
+            return false
+        }()
+        let accentColor: Color = isHolding
+            ? MeMeetTheme.warningAmber
+            : (isBusy ? MeMeetTheme.accentBlue : MeMeetTheme.recordRed)
 
         return HStack(spacing: 7) {
-            // Pulsing LIVE indicator dot + monospaced LIVE badge
+            // Pulsing LIVE indicator dot + monospaced LIVE/HOLD badge
             HStack(spacing: 4.5) {
                 LivePulseDot(color: accentColor, isPulsing: true)
 
-                Text("LIVE")
+                Text(isHolding ? "HOLD" : "LIVE")
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                     .tracking(0.5)
                     .foregroundStyle(accentColor)
@@ -780,7 +786,7 @@ struct FloatingHUDView: View {
             }
             .fixedSize()
 
-            // Compact live 120Hz waveform (coral/red while listening, smooth blue wave while processing/acting)
+            // Compact live 120Hz waveform (coral/red while listening, amber while holding, blue while processing/acting)
             SmoothWaveformCanvas(
                 buffer: appState.waveformBuffer,
                 isFinalizing: isBusy,
@@ -792,9 +798,24 @@ struct FloatingHUDView: View {
             // Concise phase-specific status
             liveActionStatusView(for: phase)
 
-            // Right-side controls: Stop current action (when busy) + Exit Live Mode (always)
+            // Right-side controls: Release (when holding), Stop current action (when busy) + Exit Live Mode (always)
             HStack(spacing: 5) {
-                if isBusy {
+                if isHolding {
+                    Button {
+                        appState.releaseHeldUIElement()
+                    } label: {
+                        Image(systemName: "hand.raised.fill")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundStyle(Color.white.opacity(0.95))
+                            .frame(width: 18, height: 18)
+                            .background(Circle().fill(MeMeetTheme.warningAmber.opacity(0.32)))
+                            .overlay(Circle().stroke(MeMeetTheme.warningAmber.opacity(0.55), lineWidth: 0.75))
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(appState.tr("Release held element (Esc or say \"release\")", ru: "Отпустить элемент (Esc или скажите «отпусти»)"))
+                    .transition(.scale(scale: 0.8).combined(with: .opacity))
+                } else if isBusy {
                     Button {
                         appState.cancelCurrentLiveAction()
                     } label: {
@@ -903,6 +924,21 @@ struct FloatingHUDView: View {
                     .foregroundStyle(Color.white.opacity(0.92))
                     .lineLimit(1)
                     .truncationMode(.tail)
+            }
+
+        case .holding(let label):
+            HStack(spacing: 4) {
+                Image(systemName: "hand.tap.fill")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(MeMeetTheme.warningAmber)
+                Text(appState.tr(
+                    "\(label) · say \"release\"",
+                    ru: "\(label) · «отпусти»"
+                ))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.92))
+                .lineLimit(1)
+                .truncationMode(.tail)
             }
 
         case .awaitingConfirmation:

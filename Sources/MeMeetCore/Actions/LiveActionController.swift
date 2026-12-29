@@ -65,6 +65,15 @@ public enum LiveVoiceClassifier {
         "never mind", "nevermind", "stop it", "cancel it", "stop that", "cancel that"
     ]
 
+    private static let releaseHoldPhrases: Set<String> = [
+        // Russian
+        "отпусти", "отпустить", "отпускай", "отпусти кнопку", "отпусти элемент",
+        "отпусти мышку", "хватит держать", "перестань держать", "не держи", "брось",
+        // English
+        "release", "release it", "release button", "release mouse",
+        "let go", "stop holding", "unhold"
+    ]
+
     private static let explicitLiveExitPhrases: [[String]] = [
         // Russian
         ["выключи", "лайв"],
@@ -379,6 +388,34 @@ public enum LiveVoiceClassifier {
         return false
     }
 
+    /// Returns `true` if the spoken utterance asks to release a currently held UI element in Live Action Mode.
+    public static func isReleaseHold(_ text: String) -> Bool {
+        let normalized = normalize(text)
+        guard !normalized.isEmpty else { return false }
+
+        let words = splitWords(normalized)
+        guard !words.isEmpty, words.count <= 4 else { return false }
+
+        // Guard against negated release phrases ("не отпускай", "don't release", "do not let go")
+        // while still allowing the explicit Russian release phrase "не держи".
+        if normalized != "не держи" && isNegatedStop(words) {
+            return false
+        }
+
+        let trimmedWords = stripTrailingPoliteWords(words)
+        let trimmedJoined = trimmedWords.joined(separator: " ")
+
+        if releaseHoldPhrases.contains(normalized) || releaseHoldPhrases.contains(trimmedJoined) {
+            return true
+        }
+
+        if matchesTrailingPhrase(releaseHoldPhrases, in: trimmedWords) {
+            return true
+        }
+
+        return false
+    }
+
     /// Returns `true` if the spoken utterance explicitly requests exiting Live Action Mode from any active phase.
     public static func isExplicitLiveExit(_ text: String) -> Bool {
         let normalized = normalize(text)
@@ -539,6 +576,7 @@ public enum LiveActionControllerEvent: Equatable, Sendable {
     case confirmationResolved(approved: Bool, viaVoice: Bool)
     case confirmationOptionSelected(index: Int, viaVoice: Bool)
     case bargeInCancelled
+    case releaseHeldUI(label: String, viaVoice: Bool, timedOut: Bool)
     case resetASRSession
     case historyUpdated([LiveActionHistoryEntry])
     case stopped(reason: LiveActionStopReason)
@@ -557,19 +595,22 @@ public final class LiveActionController: @unchecked Sendable {
         public var postTransitionCooldownSeconds: TimeInterval
         public var maxHistoryEntries: Int
         public var eouProbabilityThreshold: Double
+        public var maxHoldDurationSeconds: TimeInterval
 
         public init(
             silenceFallbackSeconds: TimeInterval = 1.1,
             inactivityTimeoutSeconds: TimeInterval = 240.0,
             postTransitionCooldownSeconds: TimeInterval = 0.45,
             maxHistoryEntries: Int = 5,
-            eouProbabilityThreshold: Double = 0.5
+            eouProbabilityThreshold: Double = 0.5,
+            maxHoldDurationSeconds: TimeInterval = 30.0
         ) {
             self.silenceFallbackSeconds = silenceFallbackSeconds
             self.inactivityTimeoutSeconds = inactivityTimeoutSeconds
             self.postTransitionCooldownSeconds = postTransitionCooldownSeconds
             self.maxHistoryEntries = max(1, maxHistoryEntries)
             self.eouProbabilityThreshold = eouProbabilityThreshold
+            self.maxHoldDurationSeconds = max(0, maxHoldDurationSeconds)
         }
     }
 
@@ -587,6 +628,7 @@ public final class LiveActionController: @unchecked Sendable {
     private var _lastSpeechActivityTime: TimeInterval?
     private var _lastInactivityResetTime: TimeInterval = 0
     private var _postTransitionCooldownUntil: TimeInterval = 0
+    private var _holdStartedAt: TimeInterval?
 
     public init(
         configuration: Configuration = Configuration(),
@@ -645,6 +687,7 @@ public final class LiveActionController: @unchecked Sendable {
             _lastSpeechActivityTime = nil
             _lastInactivityResetTime = currentTime
             _postTransitionCooldownUntil = 0
+            _holdStartedAt = nil
             return [.phaseChanged(.listening), .resetASRSession]
         }
         emit(events)
@@ -801,6 +844,33 @@ public final class LiveActionController: @unchecked Sendable {
                     out.append(.phaseChanged(.listening))
                 }
 
+            case .holding(let label):
+                if !primaryText.isEmpty {
+                    _lastInactivityResetTime = currentTime
+                }
+
+                let fullRelease = !fullTrimmed.isEmpty && (
+                    LiveVoiceClassifier.isReleaseHold(fullTrimmed)
+                        || LiveVoiceClassifier.isBargeInStop(fullTrimmed)
+                )
+                let partialRelease = !fullRelease
+                    && !partialTrimmed.isEmpty
+                    && !LiveVoiceClassifier.containsNegation(fullTrimmed)
+                    && (LiveVoiceClassifier.isReleaseHold(partialTrimmed)
+                        || LiveVoiceClassifier.isBargeInStop(partialTrimmed))
+
+                if fullRelease || partialRelease {
+                    _phase = .listening
+                    _holdStartedAt = nil
+                    _lastTranscriptText = ""
+                    _lastSpeechActivityTime = nil
+                    _lastInactivityResetTime = currentTime
+                    _postTransitionCooldownUntil = currentTime + _configuration.postTransitionCooldownSeconds
+                    out.append(.releaseHeldUI(label: label, viaVoice: true, timedOut: false))
+                    out.append(.resetASRSession)
+                    out.append(.phaseChanged(.listening))
+                }
+
             case .listening:
                 if !primaryText.isEmpty {
                     _lastInactivityResetTime = currentTime
@@ -823,22 +893,42 @@ public final class LiveActionController: @unchecked Sendable {
         emit(events)
     }
 
-    /// Periodic timer hook checking silence-fallback utterance finalization and inactivity auto-stop.
+    /// Periodic timer hook checking silence-fallback utterance finalization, inactivity auto-stop,
+    /// and safety auto-release timeout for stateful UI holds.
     public func tick() {
         let events: [LiveActionControllerEvent] = withLock {
-            guard case .listening = _phase else { return [] }
-
             let currentTime = now()
             var out: [LiveActionControllerEvent] = []
 
-            if !_lastTranscriptText.isEmpty, let lastSpeech = _lastSpeechActivityTime {
-                if currentTime - lastSpeech + Self.timeEpsilon >= _configuration.silenceFallbackSeconds {
-                    finalizeUtteranceLocked(_lastTranscriptText, at: currentTime, events: &out)
+            switch _phase {
+            case .listening:
+                if !_lastTranscriptText.isEmpty, let lastSpeech = _lastSpeechActivityTime {
+                    if currentTime - lastSpeech + Self.timeEpsilon >= _configuration.silenceFallbackSeconds {
+                        finalizeUtteranceLocked(_lastTranscriptText, at: currentTime, events: &out)
+                    }
+                } else if _configuration.inactivityTimeoutSeconds > 0 {
+                    if currentTime - _lastInactivityResetTime + Self.timeEpsilon >= _configuration.inactivityTimeoutSeconds {
+                        stopLocked(reason: .inactivityTimeout, events: &out)
+                    }
                 }
-            } else if _configuration.inactivityTimeoutSeconds > 0 {
-                if currentTime - _lastInactivityResetTime + Self.timeEpsilon >= _configuration.inactivityTimeoutSeconds {
-                    stopLocked(reason: .inactivityTimeout, events: &out)
+
+            case .holding(let label):
+                if _configuration.maxHoldDurationSeconds > 0,
+                   let startedAt = _holdStartedAt,
+                   currentTime - startedAt + Self.timeEpsilon >= _configuration.maxHoldDurationSeconds {
+                    _phase = .listening
+                    _holdStartedAt = nil
+                    _lastTranscriptText = ""
+                    _lastSpeechActivityTime = nil
+                    _lastInactivityResetTime = currentTime
+                    _postTransitionCooldownUntil = currentTime + _configuration.postTransitionCooldownSeconds
+                    out.append(.releaseHeldUI(label: label, viaVoice: false, timedOut: true))
+                    out.append(.resetASRSession)
+                    out.append(.phaseChanged(.listening))
                 }
+
+            case .inactive, .processing, .acting, .awaitingConfirmation:
+                break
             }
 
             return out
@@ -882,6 +972,44 @@ public final class LiveActionController: @unchecked Sendable {
             guard _phase != nextPhase else { return [] }
             _phase = nextPhase
             return [.phaseChanged(nextPhase)]
+        }
+        emit(events)
+    }
+
+    /// Enters `.holding(label:)` phase while a UI element is held down in Live Action Mode.
+    /// Resets the ASR session immediately so the user can say `"отпусти"` / `"release"` at any moment.
+    public func beginHolding(label: String) {
+        let events: [LiveActionControllerEvent] = withLock {
+            guard _phase.isActive else { return [] }
+            let currentTime = now()
+            let nextPhase = LiveActionPhase.holding(label: label)
+            _phase = nextPhase
+            _holdStartedAt = currentTime
+            _lastTranscriptText = ""
+            _lastSpeechActivityTime = nil
+            _lastInactivityResetTime = currentTime
+            _postTransitionCooldownUntil = currentTime + min(0.25, _configuration.postTransitionCooldownSeconds)
+            return [.resetASRSession, .phaseChanged(nextPhase)]
+        }
+        emit(events)
+    }
+
+    /// Releases an active UI hold triggered via a UI button (HUD Release button).
+    public func releaseHoldFromUI() {
+        let events: [LiveActionControllerEvent] = withLock {
+            guard case .holding(let label) = _phase else { return [] }
+            let currentTime = now()
+            _phase = .listening
+            _holdStartedAt = nil
+            _lastTranscriptText = ""
+            _lastSpeechActivityTime = nil
+            _lastInactivityResetTime = currentTime
+            _postTransitionCooldownUntil = currentTime + _configuration.postTransitionCooldownSeconds
+            return [
+                .releaseHeldUI(label: label, viaVoice: false, timedOut: false),
+                .resetASRSession,
+                .phaseChanged(.listening)
+            ]
         }
         emit(events)
     }
@@ -1022,6 +1150,18 @@ public final class LiveActionController: @unchecked Sendable {
                 out.append(.phaseChanged(.listening))
                 return (true, out)
 
+            case .holding(let label):
+                _phase = .listening
+                _holdStartedAt = nil
+                _lastTranscriptText = ""
+                _lastSpeechActivityTime = nil
+                _lastInactivityResetTime = currentTime
+                _postTransitionCooldownUntil = currentTime + _configuration.postTransitionCooldownSeconds
+                out.append(.releaseHeldUI(label: label, viaVoice: false, timedOut: false))
+                out.append(.resetASRSession)
+                out.append(.phaseChanged(.listening))
+                return (true, out)
+
             case .awaitingConfirmation:
                 _phase = .listening
                 _lastTranscriptText = ""
@@ -1058,7 +1198,11 @@ public final class LiveActionController: @unchecked Sendable {
 
     private func stopLocked(reason: LiveActionStopReason, events: inout [LiveActionControllerEvent]) {
         guard _phase.isActive else { return }
+        if case .holding(let label) = _phase {
+            events.append(.releaseHeldUI(label: label, viaVoice: reason == .voiceCommand, timedOut: false))
+        }
         _phase = .inactive
+        _holdStartedAt = nil
         _lastTranscriptText = ""
         _lastSpeechActivityTime = nil
         _postTransitionCooldownUntil = 0

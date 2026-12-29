@@ -540,6 +540,26 @@ struct SettingsView: View {
                 }
 
                 Spacer()
+
+                HStack(spacing: 8) {
+                    if let appIcon = MeMeetApp.loadAppIconImage() ?? NSApp?.applicationIconImage {
+                        Image(nsImage: appIcon)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: 24, height: 24)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("MeMeet")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.88))
+                        Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0")")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(MeMeetTheme.textMuted)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
             }
             .padding(.horizontal, 10)
             .padding(.top, 46)

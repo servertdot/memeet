@@ -818,6 +818,8 @@ public struct VoiceActionPlan: Equatable, Sendable {
         case "set_volume", "toggle_mute": return L10n.tr("System Audio", ru: "Звук системы")
         case "run_shortcut": return "Apple Shortcuts"
         case "click_ui_element": return L10n.tr("Click UI", ru: "Нажать элемент")
+        case "hold_ui_element": return L10n.tr("Hold UI", ru: "Зажать элемент")
+        case "release_ui_element": return L10n.tr("Release UI", ru: "Отпустить элемент")
         case "trigger_menu_item": return L10n.tr("App Menu", ru: "Меню приложения")
         case "type_text": return L10n.tr("Type Text", ru: "Ввод текста")
         case "press_hotkey": return L10n.tr("Hotkey", ru: "Клавиша")
@@ -848,6 +850,8 @@ public struct VoiceActionPlan: Equatable, Sendable {
         case "set_volume", "toggle_mute": return "speaker.wave.2"
         case "run_shortcut": return "bolt.fill"
         case "click_ui_element": return "cursorarrow.click.2"
+        case "hold_ui_element": return "hand.tap.fill"
+        case "release_ui_element": return "hand.raised.fill"
         case "trigger_menu_item": return "menubar.rectangle"
         case "type_text": return "keyboard"
         case "press_hotkey": return "command"
@@ -1057,6 +1061,7 @@ public enum LiveActionPhase: Equatable, Sendable {
     case listening
     case processing(command: String)
     case acting(summary: String, step: Int?, maxSteps: Int?)
+    case holding(label: String)
     case awaitingConfirmation(plan: VoiceActionPlan)
 
     public var isActive: Bool {

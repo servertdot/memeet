@@ -1,6 +1,12 @@
-# MeMeet
+<p align="center">
+  <img src="docs/app-icon.png" alt="MeMeet App Icon" width="112" height="112" />
+</p>
 
-**A native macOS app for instant voice dictation and dual-channel meeting transcription — 100% local on your Mac.**
+<h1 align="center">MeMeet</h1>
+
+<p align="center">
+  <strong>A native macOS app for instant voice dictation and dual-channel meeting transcription — 100% local on your Mac.</strong>
+</p>
 
 MeMeet combines ultra-fast on-device speech recognition ([tinyasr](https://github.com/dkaraush/tinyasr), INT4), native dual-channel meeting capture without virtual audio drivers (**Core Audio Process Tap**), on-device speaker diarization on the Apple Neural Engine (**CoreML WeSpeaker**), adaptive self-learning for your vocabulary, and hybrid AI meeting notes & chat (**Offline Ollama / LM Studio / MLX** or **Cloud APIs**).
 
@@ -43,10 +49,18 @@ MeMeet combines ultra-fast on-device speech recognition ([tinyasr](https://githu
   <img src="docs/screenshots/memeet-chat.png" alt="MeMeet — Meeting Chat" width="720" />
 </p>
 
-### Voice Dictation, Floating HUD & Adaptive Self-Learning
-- **Ultra-compact Floating HUD:** bottom-center dark capsule with a 9-band vDSP FFT waveform (~47 FPS), live streaming caption above the pill, and automatic macOS system audio ducking during dictation (configurable 0–100%, 5% default).
+### Voice Command, Live Action Mode & macOS Voice Agent
+- **Live Action Mode (`⌃ ⌥ Space`):** continuous hands-free pure action mode powered by neural End-of-Utterance detection, instant voice confirmations (`"Yes"` / `"Cancel"` / `"Second"` / word from candidate title), barge-in cancellation (`"Stop"`), and a dedicated live HUD pill.
+- **Zero-Latency Local Routing (CoreML E5 on ANE):** instant offline execution for navigation (`scroll`, hotkeys), background media/volume controls, app launching, cross-window & browser tab switching, in-app search, Apple Shortcuts, and Accessibility UI controls — no Screen Recording permission required.
+- **Click & Hold UI Elements:** press or **press-and-hold** any visible macOS / Chrome / Electron control (`"Hold Camera"` → stays held in Live Mode with an amber `HOLD` badge until you say `"Release"` / `"Отпусти"`, press `Esc`, or hit the safety auto-release timeout).
+- **Partial-Match Proposals, Deep AX Search & Alias Memory:** fuzzy/bilingual substring matching across installed apps, shortcuts, and deep UI trees (up to 3,600 nodes), with ranked confirmation proposals that automatically learn your preferred target aliases so repeated commands execute immediately.
+- **Multi-Step Voice Agent & MCP Support:** Observe → Act → Verify loop with safety checkpoints, meeting context RAG (`[[FETCH_MEETING]]`), and local MCP stdio tool servers.
+
+### Voice Dictation, Smart Insertion & Adaptive Self-Learning
+- **Ultra-compact Floating HUD:** bottom-center dark capsule with a native **120 FPS Canvas** 9-band FFT waveform, live streaming caption above the pill, and automatic macOS system audio ducking during dictation (configurable 0–100%, 5% default).
+- **Smart Dictation Insertion (Granola-style):** reads the focused caret context (~2–5 ms via Accessibility) to close bare sentences with `. ` so thoughts never glue together, continue seamlessly in lowercase after a trailing space (preserving acronyms like `API` / `TinyASR` and English `I`), and **deduplicate overlapping lead-in phrases** when you pause and restart dictation repeating the last words.
 - **Push-to-Talk & Hands-Free:** hold a key (`Right ⌥`) to dictate or toggle hands-free (`⌥ Space`), lock Push-to-Talk into hands-free by tapping `Space`, or cancel cleanly with `Esc`. Automatically pastes into the active text field (or falls back to clipboard if no text input is focused).
-- **Smart Context & Auto-Learn:** reads active window context and your **Personal Dictionary** into `tinyasr`'s Aho-Corasick Context Biasing during beam search. Whenever you fix a word after pasting or inside MeMeet, `EditWatcher` and the diff-learning engine save the replacement pair (`Corrections`) automatically and flash a compact learned-diff pill.
+- **Smart Context & Auto-Learn:** reads active window context and your unified **Dictionary** into `tinyasr`'s Aho-Corasick Context Biasing during beam search. Whenever you fix a word after pasting or inside MeMeet, `EditWatcher` and the diff-learning engine save the replacement pair automatically and flash a compact learned-diff pill with one-click undo.
 - **Audio File Import:** import and transcribe `.wav`, `.m4a`, or `.mp3` files directly.
 
 <p align="center">
@@ -86,7 +100,7 @@ MeMeet combines ultra-fast on-device speech recognition ([tinyasr](https://githu
 - All on-device models (`tinyasr en-ru-uk`, `silero_vad`, `tinylid`, `tinypar`, and CoreML WeSpeaker) are **bundled inside `MeMeet.app` (~65 MB)** — no separate downloads required.
 
 ### Step 1. Download and Install
-1. Open **[GitHub Releases](https://github.com/servertdot/memeet/releases/latest)** and download **`MeMeet-0.1.0-arm64.dmg`** (or `.zip`).
+1. Open **[GitHub Releases](https://github.com/servertdot/memeet/releases/latest)** and download **`MeMeet-0.2.0-arm64.dmg`** (or `.zip`).
 2. Open the `.dmg` and drag **`MeMeet.app`** into your **`Applications`** folder (`/Applications`).
 
 ### Step 2. Activate the App with `xattr` (Required)
@@ -126,7 +140,9 @@ All shortcuts can be customized in **Settings → Hotkeys** (`⌘ ,`):
 | `Right ⌥` *(hold)* | **Push-to-Talk:** hold to speak, release to insert text |
 | `Right ⌥` + `Space` | Lock active Push-to-Talk recording into **Hands-Free** mode |
 | `⌥ Space` | **Hands-Free (Toggle):** start/finish dictation (can also finish with a single modifier tap or `✓`) |
-| `Esc` | Cancel current dictation without pasting (optional, configurable in Settings) |
+| `⌃ ⌥ Space` | **Live Action Mode:** toggle continuous hands-free voice command & UI control mode |
+| `Esc` | Cancel dictation / release held UI / stop active agent (configurable in Settings) |
+| `⌘ B` | Toggle sidebar visibility |
 | `⌘ ⇧ D` | Start / stop dictation from the Menu Bar |
 | `⌘ ,` | Open **Settings** |
 
@@ -162,7 +178,7 @@ open build/MeMeet.app
 To package reproducible macOS release artifacts (`.dmg`, `.zip`, and `SHA256SUMS.txt`) with ad-hoc signing:
 
 ```bash
-./scripts/package-release.sh 0.1.0
+./scripts/package-release.sh 0.2.0
 ```
 
 See [PLAN.md](PLAN.md) for the detailed architecture and roadmap.

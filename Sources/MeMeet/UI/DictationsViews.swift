@@ -108,12 +108,14 @@ struct DictationListView: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(MeMeetTheme.textPrimary)
                         .lineLimit(1)
-                    Spacer()
+                        .layoutPriority(1)
+                    Spacer(minLength: 4)
                     if let appName = record.appName, !appName.isEmpty {
                         Text(appName)
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(MeMeetTheme.textMuted)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
 
@@ -137,7 +139,7 @@ struct DictationListView: View {
                     .lineLimit(2)
                     .padding(.top, 2)
             }
-            .padding(.horizontal, 11)
+            .padding(.horizontal, 10)
             .padding(.vertical, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
@@ -389,7 +391,8 @@ struct DictationDetailView: View {
             }
 
             TextEditor(text: $draftText)
-                .font(.system(size: 14.5))
+                .font(.system(size: 12.5))
+                .lineSpacing(3)
                 .foregroundStyle(MeMeetTheme.textPrimary)
                 .scrollContentBackground(.hidden)
                 .padding(12)

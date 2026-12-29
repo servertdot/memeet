@@ -31,6 +31,13 @@ mkdir -p "$RELEASE_DIR" "$STAGING_DIR"
 echo "==> Staging DMG contents..."
 ditto "$BUNDLE_DIR" "$STAGING_DIR/${APP_NAME}.app"
 ln -s /Applications "$STAGING_DIR/Applications"
+if [ -f "$ROOT_DIR/Sources/MeMeet/Resources/AppIcon.icns" ]; then
+  cp "$ROOT_DIR/Sources/MeMeet/Resources/AppIcon.icns" "$STAGING_DIR/.VolumeIcon.icns"
+  if command -v SetFile >/dev/null 2>&1; then
+    SetFile -c icnC "$STAGING_DIR/.VolumeIcon.icns"
+    SetFile -a C "$STAGING_DIR"
+  fi
+fi
 
 echo "==> Creating DMG: $DMG_PATH"
 hdiutil create \

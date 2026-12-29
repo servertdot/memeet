@@ -21,9 +21,15 @@ struct WindowTitlebarConfigurator: NSViewRepresentable {
     }
 
     private func configure(_ window: NSWindow) {
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.toolbar?.showsBaselineSeparator = false
+        if window.titleVisibility != .hidden {
+            window.titleVisibility = .hidden
+        }
+        if !window.titlebarAppearsTransparent {
+            window.titlebarAppearsTransparent = true
+        }
+        if window.toolbar?.showsBaselineSeparator == true {
+            window.toolbar?.showsBaselineSeparator = false
+        }
         window.backgroundColor = NSColor(red: 0.082, green: 0.082, blue: 0.09, alpha: 1.0)
     }
 }

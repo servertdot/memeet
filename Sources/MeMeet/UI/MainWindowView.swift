@@ -4,6 +4,19 @@ import MeMeetCore
 struct MainWindowView: View {
     @ObservedObject var appState: AppState
     @Environment(\.openWindow) private var openWindow
+    @State private var contentAreaWidth: CGFloat = 888
+
+    private var hasListColumn: Bool {
+        appState.selectedSection == .dictations || appState.selectedSection == .meetings
+    }
+
+    private var toolbarSearchWidth: CGFloat {
+        let preferred: CGFloat = 300
+        guard hasListColumn else { return preferred }
+        let minimumGapFromList: CGFloat = 14
+        let maxWithoutOverlap = contentAreaWidth - 2 * (MeMeetTheme.listColumnWidth + minimumGapFromList)
+        return max(150, min(preferred, floor(maxWithoutOverlap)))
+    }
 
     var body: some View {
         NavigationSplitView(columnVisibility: $appState.columnVisibility) {
@@ -12,32 +25,33 @@ struct MainWindowView: View {
                 .background(MeMeetTheme.sidebarBg.ignoresSafeArea())
         } detail: {
             contentArea
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear
+                            .onAppear { contentAreaWidth = proxy.size.width }
+                            .onChange(of: proxy.size.width) { _, newWidth in
+                                if abs(contentAreaWidth - newWidth) >= 1 {
+                                    contentAreaWidth = newWidth
+                                }
+                            }
+                    }
+                )
                 .background(MeMeetTheme.detailBg.ignoresSafeArea())
         }
         .navigationSplitViewStyle(.balanced)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12))
-                        .foregroundStyle(MeMeetTheme.textMuted)
-                    TextField(appState.tr("Search meetings, dictations, terms…", ru: "Поиск созвонов, диктовок, терминов…"), text: $appState.searchQuery)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(MeMeetTheme.textPrimary)
-                    if !appState.searchQuery.isEmpty {
-                        Button {
-                            appState.searchQuery = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(MeMeetTheme.textMuted)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .frame(width: 320, height: 28)
+                InstantTextField(
+                    placeholder: appState.tr("Search meetings, dictations, terms…", ru: "Поиск созвонов, диктовок, терминов…"),
+                    text: $appState.searchQuery,
+                    iconName: "magnifyingglass",
+                    iconSize: 12,
+                    fontSize: 12.5,
+                    horizontalPadding: 10,
+                    height: 34,
+                    showClearButton: true
+                )
+                .frame(width: toolbarSearchWidth, height: 34)
             }
         }
         .toolbarBackground(.hidden, for: .windowToolbar)
@@ -205,7 +219,7 @@ struct MainWindowView: View {
         case .dictations:
             HStack(spacing: 0) {
                 DictationListView(appState: appState)
-                    .frame(width: 290)
+                    .frame(width: MeMeetTheme.listColumnWidth)
                     .background(MeMeetTheme.listBg)
 
                 Rectangle()

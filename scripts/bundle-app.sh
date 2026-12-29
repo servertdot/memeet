@@ -18,14 +18,26 @@ if [ ! -f "$ROOT_DIR/models/en-ru-uk.tzf" ]; then
   "$ROOT_DIR/scripts/download-models.sh"
 fi
 
+if [ ! -f "$ROOT_DIR/Sources/MeMeet/Resources/AppIcon.icns" ] && [ -f "$ROOT_DIR/Resources/AppIcon-source.png" ]; then
+  echo "AppIcon.icns missing, generating from Resources/AppIcon-source.png..."
+  swift "$ROOT_DIR/scripts/generate-icon.swift"
+fi
+
 echo "Building MeMeet (release)..."
 (cd "$ROOT_DIR" && swift build -c release)
-BIN_PATH="$(cd "$ROOT_DIR" && swift build -c release --show-bin-path)/${APP_NAME}"
+BIN_DIR="$(cd "$ROOT_DIR" && swift build -c release --show-bin-path)"
+BIN_PATH="${BIN_DIR}/${APP_NAME}"
 
 rm -rf "$BUNDLE_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR/models"
 
 cp "$BIN_PATH" "$MACOS_DIR/$APP_NAME"
+if [ -f "$ROOT_DIR/Sources/MeMeet/Resources/AppIcon.icns" ]; then
+  cp "$ROOT_DIR/Sources/MeMeet/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
+fi
+if [ -d "$BIN_DIR/MeMeet_MeMeet.bundle" ]; then
+  cp -R "$BIN_DIR/MeMeet_MeMeet.bundle" "$RESOURCES_DIR/"
+fi
 cp "$ROOT_DIR/models/"*.{tzf,onnx,tpar,bin} "$RESOURCES_DIR/models/" 2>/dev/null || true
 if [ -d "$ROOT_DIR/models/diarization" ]; then
   cp -R "$ROOT_DIR/models/diarization" "$RESOURCES_DIR/models/"
@@ -54,6 +66,8 @@ cat > "$CONTENTS/Info.plist" << EOF
     <string>MeMeet</string>
     <key>CFBundleDisplayName</key>
     <string>MeMeet</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

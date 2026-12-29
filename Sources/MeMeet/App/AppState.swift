@@ -1041,7 +1041,7 @@ final class AppState: ObservableObject {
                     }
                     if self.isLiveActionActive {
                         switch self.liveActionPhase {
-                        case .listening, .awaitingConfirmation:
+                        case .listening, .awaitingConfirmation, .holding:
                             self.liveCommittedText = update.committedText
                             self.livePartialText = update.partialText
                         case .inactive, .processing, .acting:
@@ -1108,6 +1108,15 @@ final class AppState: ObservableObject {
                 self?.systemAudioActive = ok
                 self?.systemAudioWarning = warning
             }
+        }
+
+        // Safety net: never leave a synthetic mouse hold down if the app terminates unexpectedly.
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            _ = UIInspectorEngine.releaseActiveHold()
         }
     }
 
@@ -2109,7 +2118,7 @@ final class AppState: ObservableObject {
             return partial.alternatives.first
         }()
         let tool = chosenCandidate?.tool ?? proposedPlan.tool
-        let learnableTools: Set<String> = ["open_app", "click_ui_element", "trigger_menu_item", "run_shortcut"]
+        let learnableTools: Set<String> = ["open_app", "click_ui_element", "hold_ui_element", "trigger_menu_item", "run_shortcut"]
         guard learnableTools.contains(tool) else { return }
 
         let targetTitle = chosenCandidate?.title ?? partial.matchedTarget
@@ -2120,7 +2129,7 @@ final class AppState: ObservableObject {
         let targetPath = args["path"] as? String
 
         let scopeBundleId: String? = {
-            guard tool == "click_ui_element" || tool == "trigger_menu_item" else { return nil }
+            guard tool == "click_ui_element" || tool == "hold_ui_element" || tool == "trigger_menu_item" else { return nil }
             if let uiBundle = activeUIInspectionSnapshot?.appBundleId, !uiBundle.isEmpty {
                 return uiBundle
             }
@@ -2315,6 +2324,8 @@ final class AppState: ObservableObject {
         activeAgentRunner = nil
         activeAgentTask = nil
 
+        _ = UIInspectorEngine.releaseActiveHold()
+
         micCapture.stop()
         activeSessionGeneration &+= 1
         asrWorker.cancelSession(newGeneration: activeSessionGeneration)
@@ -2364,6 +2375,8 @@ final class AppState: ObservableObject {
         activeAgentRunner = nil
         activeAgentTask = nil
 
+        _ = UIInspectorEngine.releaseActiveHold()
+
         pendingVoiceAction = nil
         activeAgentProgress = nil
         activeUIInspectionSnapshot = nil
@@ -2372,6 +2385,16 @@ final class AppState: ObservableObject {
 
         if isLiveActionActive, let ctrl = liveActionController, ctrl.phase != .listening {
             ctrl.returnToListening()
+        }
+    }
+
+    func releaseHeldUIElement() {
+        if isLiveActionActive, let ctrl = liveActionController, case .holding = ctrl.phase {
+            ctrl.releaseHoldFromUI()
+            return
+        }
+        if let label = UIInspectorEngine.releaseActiveHold() {
+            showHUDToast(tr("Released: \(label)", ru: "Отпущено: \(label)"), icon: "hand.raised.fill")
         }
     }
 
@@ -2417,7 +2440,7 @@ final class AppState: ObservableObject {
                 self.voiceCommandStatusText = tr("Thinking…", ru: "Думаю…")
             case .acting(let summary, _, _):
                 self.voiceCommandStatusText = summary.isEmpty ? nil : summary
-            case .listening, .inactive, .awaitingConfirmation:
+            case .listening, .inactive, .awaitingConfirmation, .holding:
                 self.voiceCommandStatusText = nil
             }
 
@@ -2481,6 +2504,7 @@ final class AppState: ObservableObject {
 
         case .bargeInCancelled:
             LiveSoundCuePlayer.play(.actionErrorOrCancel, enabled: liveActionSoundCuesEnabled)
+            _ = UIInspectorEngine.releaseActiveHold()
             activeLiveCommandTask?.cancel()
             activeLiveCommandTask = nil
             activeLiveCommandGeneration &+= 1
@@ -2494,6 +2518,32 @@ final class AppState: ObservableObject {
             isExecutingVoiceAction = false
             voiceCommandStatusText = nil
             showHUDToast(tr("Stopped", ru: "Остановлено"), icon: "stop.circle")
+
+        case .releaseHeldUI(let label, let viaVoice, let timedOut):
+            let releasedLabel = UIInspectorEngine.releaseActiveHold() ?? label
+            LiveSoundCuePlayer.play(
+                timedOut ? .actionErrorOrCancel : .actionSuccess,
+                enabled: liveActionSoundCuesEnabled
+            )
+            let msg: String
+            if timedOut {
+                msg = tr("Auto-released: \(releasedLabel)", ru: "Авто-отпускание: \(releasedLabel)")
+            } else {
+                msg = tr("Released: \(releasedLabel)", ru: "Отпущено: \(releasedLabel)")
+            }
+            appendLiveCommandLog(
+                rawTranscript: viaVoice ? "отпусти" : (timedOut ? "timeout" : "release"),
+                correctedCommand: viaVoice ? "отпусти" : (timedOut ? "timeout" : "release"),
+                snapshot: activeContextSnapshot,
+                routerLayer: "hold_release",
+                matchedTool: "release_ui_element",
+                matchedSummary: tr("Release \"\(releasedLabel)\"", ru: "Отпустить «\(releasedLabel)»"),
+                outcome: msg,
+                succeeded: !timedOut,
+                startedAt: ProcessInfo.processInfo.systemUptime,
+                uiSnapshot: nil
+            )
+            showHUDToast(msg, icon: "hand.raised.fill")
 
         case .stopped(let reason):
             if !isTearingDownLiveMode {
@@ -2824,7 +2874,8 @@ final class AppState: ObservableObject {
                     if let deepProposal = PartialMatchResolver.makePartialUIProposalPlan(
                         query: qInfo.query,
                         matches: Array(deepSnap.elements.prefix(4)),
-                        commandText: correctedCommand
+                        commandText: correctedCommand,
+                        hold: PartialMatchResolver.isHoldUICommand(correctedCommand)
                     ) {
                         self.activeLiveCommandTask = nil
                         self.lastVoiceActionWasOffline = true
@@ -3036,7 +3087,8 @@ final class AppState: ObservableObject {
                     mcpServers: serversSnapshot,
                     uiSnapshot: uiSnap,
                     installedApps: installedAppsSnapshot,
-                    availableShortcuts: shortcutsSnapshot
+                    availableShortcuts: shortcutsSnapshot,
+                    isLiveActionMode: true
                 )
                 guard !Task.isCancelled, self.activeLiveCommandGeneration == cmdGen else { return }
                 self.activeLiveCommandTask = nil
@@ -3058,6 +3110,13 @@ final class AppState: ObservableObject {
                     startedAt: logStartedAt,
                     uiSnapshot: uiSnap
                 )
+
+                if let heldLabel = outcome.startedHoldLabel {
+                    if self.isLiveActionActive {
+                        self.liveActionController?.beginHolding(label: heldLabel)
+                    }
+                    return
+                }
 
                 if let cardOutput = outcome.cardOutput, !cardOutput.isEmpty {
                     NSPasteboard.general.clearContents()
@@ -3392,8 +3451,18 @@ final class AppState: ObservableObject {
             }
         }
 
-        if autoPasteEnabled && SmartContextReader.hasEditableFocusedInput() {
-            let outcome = TextInjector.inject(rawText, restoreClipboard: true)
+        let caretCtx = autoPasteEnabled ? SmartContextReader.readFocusedCaretContext() : FocusedCaretContext(isEditable: false)
+        if autoPasteEnabled && caretCtx.isEditable {
+            let insertion = SmartTextInsertionFormatter.prepareInsertion(newText: rawText, context: caretCtx)
+            if insertion.isNoOp {
+                showHUDToast(tr("Already in field · Learned", ru: "Уже в поле · Запомнил"), icon: "text.cursor")
+                return
+            }
+            let outcome = TextInjector.inject(
+                insertion.textToInsert,
+                restoreClipboard: true,
+                deleteCharsBeforeCaret: insertion.deleteCharsBeforeCaret
+            )
             if outcome == .pasted {
                 showHUDToast(tr("Pasted as text · Learned", ru: "Вставлено как текст · Запомнил"), icon: "text.cursor")
                 return
@@ -3775,18 +3844,33 @@ final class AppState: ObservableObject {
         hudController.hide()
 
         let isSelfFrontmost = snapshot.appBundleId == Bundle.main.bundleIdentifier
-        let canPasteIntoInput = autoPasteEnabled && !isSelfFrontmost && SmartContextReader.hasEditableFocusedInput()
+        let caretCtx = (autoPasteEnabled && !isSelfFrontmost)
+            ? SmartContextReader.readFocusedCaretContext()
+            : FocusedCaretContext(isEditable: false)
+        let canPasteIntoInput = autoPasteEnabled && !isSelfFrontmost && caretCtx.isEditable
 
         if canPasteIntoInput {
-            let outcome = TextInjector.inject(finalText, restoreClipboard: true)
+            let insertion = SmartTextInsertionFormatter.prepareInsertion(newText: finalText, context: caretCtx)
+            if insertion.isNoOp {
+                // Entire dictated phrase was already at the end of the field — avoid duplicating it.
+                return
+            }
+            let outcome = TextInjector.inject(
+                insertion.textToInsert,
+                restoreClipboard: true,
+                deleteCharsBeforeCaret: insertion.deleteCharsBeforeCaret
+            )
             if outcome == .pasted {
                 // Silent success when pasted directly into an active input (no HUD toast!)
                 if autoLearnEnabled {
-                    editWatcher.beginWatching(
-                        dictationId: savedRecord.id,
-                        insertedText: finalText,
-                        appBundleId: bundleId
-                    )
+                    let watchedSegment = insertion.textToInsert.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !watchedSegment.isEmpty {
+                        editWatcher.beginWatching(
+                            dictationId: savedRecord.id,
+                            insertedText: watchedSegment,
+                            appBundleId: bundleId
+                        )
+                    }
                 }
             } else {
                 // Fallback: copied to clipboard -> notify in the HUD spot
@@ -4075,15 +4159,52 @@ final class AppState: ObservableObject {
                 targetLabel: trimmed,
                 targetProfileId: pid
             )
+            // Re-match any leftover unnamed fragments in this meeting against the updated profiles
+            reconcileMeetingSpeakers(meetingId: meetingId, showToast: false)
             showHUDToast(tr("Voice \"\(trimmed)\" saved to People", ru: "Голос «\(trimmed)» сохранён в People"))
         } else {
             try? database.renameSpeakerCluster(meetingId: meetingId, clusterId: clusterId, newLabel: trimmed)
+            reconcileMeetingSpeakers(meetingId: meetingId, showToast: false)
         }
 
         if trimmed != "Я" && trimmed != "Me" && !trimmed.hasPrefix("Собеседник") && !trimmed.hasPrefix("Speaker") {
             _ = try? database.upsertTerm(phrase: trimmed, source: .manual)
         }
         reloadData()
+    }
+
+    func reconcileMeetingSpeakers(meetingId: Int64, showToast: Bool = true) {
+        guard let database else { return }
+        guard let segments = try? database.fetchMeetingSegments(meetingId: meetingId),
+              let profiles = try? database.fetchSpeakerProfiles() else { return }
+
+        let updates = SpeakerDiarizer().reconcileUnnamedSegments(segments: segments, savedProfiles: profiles)
+        guard !updates.isEmpty else {
+            if showToast {
+                showHUDToast(tr("No matching speaker fragments found", ru: "Совпадающих фрагментов не найдено"))
+            }
+            return
+        }
+
+        var matchedNamedCount = 0
+        for item in updates {
+            try? database.updateSegmentSpeaker(
+                id: item.segmentId,
+                clusterId: item.clusterId,
+                label: item.label,
+                profileId: item.profileId
+            )
+            if item.profileId != nil || (!item.label.hasPrefix("Speaker") && !item.label.hasPrefix("Собеседник")) {
+                matchedNamedCount += 1
+            }
+        }
+        reloadData()
+        if showToast && matchedNamedCount > 0 {
+            showHUDToast(tr(
+                "Matched \(matchedNamedCount) fragments to known speakers",
+                ru: "Сопоставлено реплик со спикерами: \(matchedNamedCount)"
+            ))
+        }
     }
 
     func mergeSpeakerClusters(meetingId: Int64, sourceClusterId: String, targetClusterId: String) {

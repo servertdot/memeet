@@ -10,6 +10,7 @@ enum MeMeetTheme {
     static let selectedRowBg = Color(hex: 0x1F3147)
     static let border = Color.white.opacity(0.08)
     static let strongBorder = Color.white.opacity(0.14)
+    static let listColumnWidth: CGFloat = 240
 
     static let recordGreen = Color(hex: 0x2EC95A)
     static let recordRed = Color(hex: 0xE5484D)

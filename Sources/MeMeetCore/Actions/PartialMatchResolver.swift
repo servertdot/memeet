@@ -318,6 +318,25 @@ public enum PartialMatchResolver {
         "switch to ", "go to ", "open ", "launch ", "start "
     ]
 
+    private static let holdUIVerbPrefixes: [String] = [
+        "зажми на кнопку ", "зажми кнопку ", "зажми на ", "зажми по ", "зажми ",
+        "зажать кнопку ", "зажать на ", "зажать по ", "зажать ",
+        "удерживай кнопку ", "удерживай на ", "удерживай ",
+        "удержи кнопку ", "удержи на ", "удержи ",
+        "подержи кнопку ", "подержи на ", "подержи ",
+        "press and hold the button ", "press and hold button ", "press and hold the ", "press and hold ",
+        "hold down the button ", "hold down button ", "hold down the ", "hold down ",
+        "hold the button ", "hold button ", "hold on ", "hold the ", "hold ",
+        "long press the button ", "long press button ", "long press the ", "long press "
+    ]
+
+    /// Fast O(1) prefix check for whether a spoken command asks to press-and-hold a UI element.
+    public static func isHoldUICommand(_ command: String) -> Bool {
+        let normalized = normalize(command)
+        guard !normalized.isEmpty else { return false }
+        return stripPrefix(holdUIVerbPrefixes, from: normalized) != nil
+    }
+
     private static let uiCommandVerbPrefixes: [String] = [
         "переключись на вкладку ", "переключи на вкладку ", "перейди на вкладку ", "перейди во вкладку ",
         "открой вкладку ", "выбери вкладку ", "вкладка ", "вкладку ",
@@ -789,9 +808,10 @@ public enum PartialMatchResolver {
     public static func makeUIElementPlan(
         exactElement el: InspectableUIElement,
         commandText: String,
-        referencedMeetings: [String] = []
+        referencedMeetings: [String] = [],
+        hold: Bool = false
     ) -> VoiceActionPlan {
-        let candidate = makeUIElementCandidate(el)
+        let candidate = makeUIElementCandidate(el, hold: hold)
         return candidate.toExecutablePlan(
             commandText: commandText,
             risk: el.isSensitive ? .medium : .low,
@@ -803,14 +823,20 @@ public enum PartialMatchResolver {
         query: String,
         matches: [InspectableUIElement],
         commandText: String,
-        referencedMeetings: [String] = []
+        referencedMeetings: [String] = [],
+        hold: Bool = false
     ) -> VoiceActionPlan? {
         guard let primary = matches.first else { return nil }
-        let candidates = matches.map(makeUIElementCandidate)
+        let candidates = matches.map { makeUIElementCandidate($0, hold: hold) }
         let primaryCandidate = candidates[0]
-        let promptSummary = primary.kind == .menuItem
-            ? L10n.tr("Menu: \(primary.label)?", ru: "Меню: «\(primary.label)»?")
-            : L10n.tr("Click \"\(primary.label)\"?", ru: "Нажать «\(primary.label)»?")
+        let promptSummary: String
+        if hold && primary.kind != .menuItem {
+            promptSummary = L10n.tr("Hold \"\(primary.label)\"?", ru: "Зажать «\(primary.label)»?")
+        } else if primary.kind == .menuItem {
+            promptSummary = L10n.tr("Menu: \(primary.label)?", ru: "Меню: «\(primary.label)»?")
+        } else {
+            promptSummary = L10n.tr("Click \"\(primary.label)\"?", ru: "Нажать «\(primary.label)»?")
+        }
         return VoiceActionPlan(
             tool: primaryCandidate.tool,
             rawArgumentsData: primaryCandidate.rawArgumentsData,
@@ -916,6 +942,11 @@ public enum PartialMatchResolver {
         let preferTab = normalized.contains("вкладк") || normalized.contains("таб") || words.contains("tab")
         let preferMenu = normalized.contains("меню") || words.contains("menu")
 
+        if let holdTarget = stripPrefix(holdUIVerbPrefixes, from: normalized) {
+            let clean = stripTrailingPoliteWords(holdTarget)
+            guard clean.count >= 2 else { return nil }
+            return (clean, preferTab, false)
+        }
         if let uiTarget = stripPrefix(uiCommandVerbPrefixes, from: normalized) {
             let clean = stripTrailingPoliteWords(uiTarget)
             guard clean.count >= 2 else { return nil }
@@ -983,10 +1014,13 @@ public enum PartialMatchResolver {
             }
         }
 
-        // 2. Active window UI / Menu alias ("открой любимые" -> "Liked Songs · 432 songs")
+        // 2. Active window UI / Menu alias ("открой любимые" -> "Liked Songs · 432 songs", or "зажми запись" -> hold)
         if let uiSnapshot, !uiSnapshot.isEmpty {
+            let isHoldIntent = stripPrefix(holdUIVerbPrefixes, from: normalized) != nil
             let uiQuery: String?
-            if let stripped = stripPrefix(uiCommandVerbPrefixes, from: normalized) {
+            if let stripped = stripPrefix(holdUIVerbPrefixes, from: normalized) {
+                uiQuery = stripTrailingPoliteWords(stripped)
+            } else if let stripped = stripPrefix(uiCommandVerbPrefixes, from: normalized) {
                 uiQuery = stripTrailingPoliteWords(stripped)
             } else if words.count <= 3 {
                 uiQuery = stripTrailingPoliteWords(normalized)
@@ -994,7 +1028,10 @@ public enum PartialMatchResolver {
                 uiQuery = nil
             }
 
-            if let uiQuery, let alias = findMatchingAlias(query: uiQuery, tools: ["click_ui_element", "trigger_menu_item"]) {
+            if let uiQuery, let alias = findMatchingAlias(
+                query: uiQuery,
+                tools: ["click_ui_element", "hold_ui_element", "trigger_menu_item"]
+            ) {
                 let targetNorm = normalize(alias.targetTitle)
                 let matchedEl = uiSnapshot.elements.first { el in
                     normalize(el.label) == targetNorm
@@ -1004,7 +1041,7 @@ public enum PartialMatchResolver {
                     return !targetNorm.isEmpty && (normEl.contains(targetNorm) || targetNorm.contains(normEl))
                 }
                 if let el = matchedEl, !el.isSensitive {
-                    return makeUIElementPlan(exactElement: el, commandText: trimmed)
+                    return makeUIElementPlan(exactElement: el, commandText: trimmed, hold: isHoldIntent)
                 }
             }
         }
@@ -1064,7 +1101,24 @@ public enum PartialMatchResolver {
             let preferTab = normalized.contains("вкладк") || normalized.contains("таб") || words.contains("tab")
             let preferMenu = normalized.contains("меню") || words.contains("menu")
 
-            if let uiTarget = stripPrefix(uiCommandVerbPrefixes, from: normalized) {
+            if let holdTarget = stripPrefix(holdUIVerbPrefixes, from: normalized) {
+                let cleanTarget = stripTrailingPoliteWords(holdTarget)
+                if !cleanTarget.isEmpty {
+                    switch resolveUIElements(
+                        query: cleanTarget,
+                        in: uiSnapshot,
+                        preferTab: preferTab,
+                        preferMenu: false
+                    ) {
+                    case .exact(let el):
+                        return makeUIElementPlan(exactElement: el, commandText: trimmed, hold: true)
+                    case .partial(let matches):
+                        return makePartialUIProposalPlan(query: cleanTarget, matches: matches, commandText: trimmed, hold: true)
+                    case .none:
+                        break
+                    }
+                }
+            } else if let uiTarget = stripPrefix(uiCommandVerbPrefixes, from: normalized) {
                 let cleanTarget = stripTrailingPoliteWords(uiTarget)
                 if !cleanTarget.isEmpty {
                     switch resolveUIElements(
@@ -1142,8 +1196,9 @@ public enum PartialMatchResolver {
         )
     }
 
-    private static func makeUIElementCandidate(_ el: InspectableUIElement) -> VoiceActionCandidate {
-        let tool = el.kind == .menuItem ? "trigger_menu_item" : "click_ui_element"
+    private static func makeUIElementCandidate(_ el: InspectableUIElement, hold: Bool = false) -> VoiceActionCandidate {
+        let isHold = hold && el.kind != .menuItem
+        let tool = isHold ? "hold_ui_element" : (el.kind == .menuItem ? "trigger_menu_item" : "click_ui_element")
         var args: [String: Any] = ["id": el.id]
         if el.kind == .menuItem {
             args["path"] = el.label
@@ -1157,11 +1212,16 @@ public enum PartialMatchResolver {
                 value: el.label
             )
         ]
-        let summary = el.kind == .menuItem
-            ? L10n.tr("Menu: \(el.label)", ru: "Меню: \(el.label)")
-            : L10n.tr("Click \"\(el.label)\"", ru: "Нажать «\(el.label)»")
+        let summary: String
+        if isHold {
+            summary = L10n.tr("Hold \"\(el.label)\"", ru: "Зажать «\(el.label)»")
+        } else if el.kind == .menuItem {
+            summary = L10n.tr("Menu: \(el.label)", ru: "Меню: \(el.label)")
+        } else {
+            summary = L10n.tr("Click \"\(el.label)\"", ru: "Нажать «\(el.label)»")
+        }
         return VoiceActionCandidate(
-            id: "ui::\(el.id)::\(el.label.lowercased())",
+            id: "\(isHold ? "hold" : "ui")::\(el.id)::\(el.label.lowercased())",
             tool: tool,
             rawArgumentsData: data,
             argumentPreviews: previews,
