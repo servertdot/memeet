@@ -482,6 +482,7 @@ final class AppState: ObservableObject {
         }
     }
     @Published var ftsSearchHits: [FTSSearchHit] = []
+    @Published var isSearchPopupPresented: Bool = false
     @Published var showGlobalMeetingsChat: Bool = false
     @Published var isSidebarVisible: Bool = true
 
@@ -1280,8 +1281,22 @@ final class AppState: ObservableObject {
         ftsSearchHits = Array(hits.prefix(30))
     }
 
+    func openSearchPopup() {
+        isSearchPopupPresented = true
+        refreshFTSSearchHits()
+    }
+
+    func closeSearchPopup(clearQuery: Bool = false) {
+        isSearchPopupPresented = false
+        if clearQuery {
+            searchQuery = ""
+        }
+    }
+
     func openSearchHit(_ hit: FTSSearchHit) {
+        isSearchPopupPresented = false
         showGlobalMeetingsChat = false
+        searchQuery = ""
         switch hit.kind {
         case .dictation:
             selectedSection = .dictations

@@ -253,5 +253,16 @@ struct MeMeetCommands: Commands {
             }
             .keyboardShortcut("b", modifiers: .command)
         }
+
+        CommandGroup(after: .textEditing) {
+            Button(appState.tr("Quick Search…", ru: "Быстрый поиск…")) {
+                if appState.isSearchPopupPresented {
+                    appState.closeSearchPopup()
+                } else {
+                    appState.openSearchPopup()
+                }
+            }
+            .keyboardShortcut("k", modifiers: .command)
+        }
     }
 }

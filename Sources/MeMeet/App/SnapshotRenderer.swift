@@ -325,14 +325,15 @@ enum SnapshotRenderer {
             to: outDir.appendingPathComponent("memeet-settings-permissions.png")
         )
 
-        // 9c. v0.4.0 — Instant SQLite FTS5 Search Bar across Meetings, Transcripts & Dictations
+        // 9c. v0.4.0 — Spotlight-style Floating Search Popup (SQLite FTS5)
         state.selectedSection = .meetings
         state.searchQuery = "TinyASR"
         state.ftsSearchHits = [
             FTSSearchHit(kind: .meeting, recordId: 1, parentMeetingId: 1, title: "Product Sync · TinyASR", snippet: "Tested dual-channel .m4a recording and «TinyASR» INT4 latency under 40ms", rank: -3.2),
-            FTSSearchHit(kind: .segment, recordId: 2, parentMeetingId: 1, title: "Alex · Product Sync", snippet: "Sounds crystal clear! Clicking any transcript line jumps straight to that moment", rank: -2.5),
+            FTSSearchHit(kind: .segment, recordId: 2, parentMeetingId: 1, title: "Product Sync · TinyASR", snippet: "Alex: Sounds crystal clear! «TinyASR» context biasing catches every term live.", rank: -2.5),
             FTSSearchHit(kind: .dictation, recordId: 1, parentMeetingId: nil, title: "Cursor · Dictation", snippet: "Let's test «TinyASR» context biasing and automatic edit learning in MeMeet", rank: -1.9)
         ]
+        state.isSearchPopupPresented = true
         let ftsSearchView = MainWindowView(appState: state)
             .preferredColorScheme(.dark)
             .frame(width: 1120, height: 700)
@@ -341,6 +342,7 @@ enum SnapshotRenderer {
             size: NSSize(width: 1120, height: 700),
             to: outDir.appendingPathComponent("memeet-fts-search.png")
         )
+        state.isSearchPopupPresented = false
         state.searchQuery = ""
         state.ftsSearchHits = []
 

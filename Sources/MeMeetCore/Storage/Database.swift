@@ -2117,7 +2117,8 @@ public final class MeMeetDatabase: @unchecked Sendable {
                    meeting_segments_fts.meeting_id,
                    m.title,
                    meeting_segments_fts.speaker_label,
-                   snippet(meeting_segments_fts, -1, '«', '»', '…', 18) AS snip,
+                   snippet(meeting_segments_fts, 3, '«', '»', '…', 18) AS content_snip,
+                   snippet(meeting_segments_fts, -1, '«', '»', '…', 18) AS any_snip,
                    bm25(meeting_segments_fts) AS rank
             FROM meeting_segments_fts
             JOIN meetings m ON m.id = meeting_segments_fts.meeting_id
@@ -2135,13 +2136,15 @@ public final class MeMeetDatabase: @unchecked Sendable {
                     let meetingId = sqlite3_column_int64(sStmt, 1)
                     let meetingTitle = columnString(sStmt, 2)
                     let speaker = columnString(sStmt, 3).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let rawSnip = columnString(sStmt, 4).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let rank = sqlite3_column_double(sStmt, 5)
+                    let contentSnip = columnString(sStmt, 4).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let anySnip = columnString(sStmt, 5).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rank = sqlite3_column_double(sStmt, 6)
+                    let chosenSnip = !contentSnip.isEmpty ? contentSnip : anySnip
                     let formattedSnip: String
-                    if !speaker.isEmpty && !rawSnip.hasPrefix(speaker) && !rawSnip.hasPrefix("«\(speaker)") {
-                        formattedSnip = "\(speaker): \(rawSnip)"
+                    if !speaker.isEmpty && !chosenSnip.hasPrefix(speaker) && !chosenSnip.hasPrefix("«\(speaker)") {
+                        formattedSnip = "\(speaker): \(chosenSnip)"
                     } else {
-                        formattedSnip = rawSnip
+                        formattedSnip = chosenSnip
                     }
                     hits.append(FTSSearchHit(
                         kind: .segment,

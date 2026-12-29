@@ -5,8 +5,6 @@ struct MainWindowView: View {
     @ObservedObject var appState: AppState
     @Environment(\.openWindow) private var openWindow
     @State private var contentAreaWidth: CGFloat = 888
-    @State private var dismissedSearchQuery: String?
-    @State private var isFTSSearchExpanded: Bool = true
 
     private var hasListColumn: Bool {
         appState.selectedSection == .dictations || appState.selectedSection == .meetings
@@ -26,50 +24,46 @@ struct MainWindowView: View {
                 .navigationSplitViewColumnWidth(min: 214, ideal: 232, max: 260)
                 .background(MeMeetTheme.sidebarBg.ignoresSafeArea())
         } detail: {
-            VStack(spacing: 0) {
-                if shouldShowFTSSearchBar {
-                    ftsSearchResultsBar
-                }
-
-                contentArea
-            }
-            .background(
-                GeometryReader { proxy in
-                    Color.clear
-                        .onAppear { contentAreaWidth = proxy.size.width }
-                        .onChange(of: proxy.size.width) { _, newWidth in
-                            if abs(contentAreaWidth - newWidth) >= 1 {
-                                contentAreaWidth = newWidth
+            contentArea
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear
+                            .onAppear { contentAreaWidth = proxy.size.width }
+                            .onChange(of: proxy.size.width) { _, newWidth in
+                                if abs(contentAreaWidth - newWidth) >= 1 {
+                                    contentAreaWidth = newWidth
+                                }
                             }
-                        }
-                }
-            )
-            .background(MeMeetTheme.detailBg.ignoresSafeArea())
+                    }
+                )
+                .background(MeMeetTheme.detailBg.ignoresSafeArea())
         }
         .navigationSplitViewStyle(.balanced)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                InstantTextField(
+                ToolbarSearchTriggerPill(
                     placeholder: appState.tr("Search meetings, dictations, terms…", ru: "Поиск созвонов, диктовок, терминов…"),
-                    text: $appState.searchQuery,
-                    iconName: "magnifyingglass",
-                    iconSize: 12,
-                    fontSize: 12.5,
-                    horizontalPadding: 10,
+                    query: appState.searchQuery,
+                    shortcutBadge: "⌘K",
                     height: 34,
-                    showClearButton: true
+                    onTap: {
+                        appState.openSearchPopup()
+                    }
                 )
                 .frame(width: toolbarSearchWidth, height: 34)
             }
         }
         .toolbarBackground(.hidden, for: .windowToolbar)
-        .background(MeMeetTheme.detailBg)
-        .background(WindowTitlebarConfigurator())
-        .onChange(of: appState.searchQuery) { _, newValue in
-            if dismissedSearchQuery != newValue {
-                dismissedSearchQuery = nil
+        .overlay {
+            if appState.isSearchPopupPresented {
+                SpotlightSearchOverlay(appState: appState)
+                    .transition(.opacity.combined(with: .scale(scale: 0.985, anchor: .top)))
+                    .zIndex(50)
             }
         }
+        .animation(.easeOut(duration: 0.14), value: appState.isSearchPopupPresented)
+        .background(MeMeetTheme.detailBg)
+        .background(WindowTitlebarConfigurator())
         .sheet(isPresented: $appState.showOnboardingWindow) {
             OnboardingView(appState: appState, onFinish: {
                 appState.showOnboardingWindow = false
@@ -267,207 +261,6 @@ struct MainWindowView: View {
         }
     }
 
-    // MARK: - FTS5 Instant Search Results Bar
-
-    private var shouldShowFTSSearchBar: Bool {
-        let trimmed = appState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !appState.ftsSearchHits.isEmpty else { return false }
-        return dismissedSearchQuery != appState.searchQuery
-    }
-
-    private var ftsSearchResultsBar: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "sparkle.magnifyingglass")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(MeMeetTheme.accentBlue)
-
-                Text(appState.tr(
-                    "Instant Search · \(appState.ftsSearchHits.count) matches",
-                    ru: "Мгновенный поиск · \(appState.ftsSearchHits.count) совп."
-                ))
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.9))
-
-                Spacer()
-
-                Button {
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        isFTSSearchExpanded.toggle()
-                    }
-                } label: {
-                    Image(systemName: isFTSSearchExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(MeMeetTheme.textSecondary)
-                        .frame(width: 22, height: 22)
-                        .background(Circle().fill(Color.white.opacity(0.05)))
-                }
-                .buttonStyle(.plain)
-                .help(isFTSSearchExpanded
-                    ? appState.tr("Collapse results", ru: "Свернуть результаты")
-                    : appState.tr("Expand results", ru: "Развернуть результаты")
-                )
-
-                Button {
-                    appState.searchQuery = ""
-                    dismissedSearchQuery = nil
-                } label: {
-                    Text(appState.tr("Clear", ru: "Очистить"))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(MeMeetTheme.textSecondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(
-                            Capsule().fill(Color.white.opacity(0.06))
-                        )
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    dismissedSearchQuery = appState.searchQuery
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(MeMeetTheme.textMuted)
-                        .frame(width: 22, height: 22)
-                        .background(Circle().fill(Color.white.opacity(0.05)))
-                }
-                .buttonStyle(.plain)
-                .help(appState.tr("Hide quick results", ru: "Скрыть панель результатов"))
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-
-            if isFTSSearchExpanded {
-                Divider().overlay(MeMeetTheme.border)
-
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        ForEach(appState.ftsSearchHits.prefix(12)) { hit in
-                            Button {
-                                appState.openSearchHit(hit)
-                                dismissedSearchQuery = appState.searchQuery
-                            } label: {
-                                HStack(alignment: .center, spacing: 9) {
-                                    ftsKindBadge(hit.kind)
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(hit.title)
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(MeMeetTheme.textPrimary)
-                                            .lineLimit(1)
-
-                                        highlightedSnippetText(hit.snippet, query: appState.searchQuery)
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(MeMeetTheme.textSecondary)
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                    }
-
-                                    Spacer(minLength: 6)
-
-                                    Image(systemName: "arrow.up.right")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(MeMeetTheme.textMuted)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .fill(Color.white.opacity(0.03))
-                                )
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                }
-                .frame(maxHeight: 168)
-            }
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(MeMeetTheme.cardBg)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(MeMeetTheme.strongBorder, lineWidth: 1)
-                )
-        )
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
-        .padding(.bottom, 4)
-    }
-
-    private func ftsKindBadge(_ kind: FTSSearchHit.Kind) -> some View {
-        let (label, color): (String, Color) = {
-            switch kind {
-            case .meeting:
-                return (appState.tr("Meeting", ru: "Созвон"), MeMeetTheme.accentBlue)
-            case .segment:
-                return (appState.tr("Transcript", ru: "Транскрипт"), MeMeetTheme.recordGreen)
-            case .dictation:
-                return (appState.tr("Dictation", ru: "Диктовка"), MeMeetTheme.warningAmber)
-            }
-        }()
-        return Text(label)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2.5)
-            .background(
-                Capsule().fill(color.opacity(0.15))
-            )
-            .fixedSize()
-    }
-
-    private func highlightedSnippetText(_ snippet: String, query: String) -> Text {
-        // SQLite FTS5 wraps matched tokens in «...»
-        if snippet.contains("«") && snippet.contains("»") {
-            var attr = AttributedString()
-            var remaining = snippet[...]
-            while let openIdx = remaining.firstIndex(of: "«"),
-                  let closeIdx = remaining[remaining.index(after: openIdx)...].firstIndex(of: "»") {
-                let prefix = String(remaining[..<openIdx])
-                if !prefix.isEmpty {
-                    attr.append(AttributedString(prefix))
-                }
-                let matchStart = remaining.index(after: openIdx)
-                let matchText = String(remaining[matchStart..<closeIdx])
-                if !matchText.isEmpty {
-                    var highlighted = AttributedString(matchText)
-                    highlighted.foregroundColor = .white
-                    highlighted.inlinePresentationIntent = .stronglyEmphasized
-                    highlighted.backgroundColor = MeMeetTheme.accentBlue.opacity(0.28)
-                    attr.append(highlighted)
-                }
-                remaining = remaining[remaining.index(after: closeIdx)...]
-            }
-            if !remaining.isEmpty {
-                attr.append(AttributedString(String(remaining)))
-            }
-            return Text(attr)
-        }
-
-        // Fallback highlight for preview-mode or LIKE search snippets
-        var attr = AttributedString(snippet)
-        let tokens = query
-            .split(whereSeparator: { $0.isWhitespace })
-            .map(String.init)
-            .filter { $0.count >= 2 }
-        for token in tokens {
-            var searchRange = attr.startIndex..<attr.endIndex
-            while let found = attr[searchRange].range(of: token, options: .caseInsensitive) {
-                attr[found].foregroundColor = .white
-                attr[found].inlinePresentationIntent = .stronglyEmphasized
-                attr[found].backgroundColor = MeMeetTheme.accentBlue.opacity(0.28)
-                searchRange = found.upperBound..<attr.endIndex
-            }
-        }
-        return Text(attr)
-    }
-
     // MARK: - Main Content Area
 
     @ViewBuilder
@@ -500,5 +293,171 @@ struct MainWindowView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(MeMeetTheme.detailBg)
         }
+    }
+}
+
+// MARK: - AppKit-Backed Toolbar Search Trigger Pill
+
+/// Native AppKit-backed clickable search trigger hosted in the transparent macOS window toolbar.
+/// Guarantees reliable first-click activation (never swallowed by window titlebar dragging)
+/// and opens the Spotlight search overlay on tap.
+private struct ToolbarSearchTriggerPill: NSViewRepresentable {
+    let placeholder: String
+    let query: String
+    let shortcutBadge: String
+    let height: CGFloat
+    let onTap: () -> Void
+
+    func makeNSView(context: Context) -> ToolbarSearchTriggerNSView {
+        let view = ToolbarSearchTriggerNSView(preferredHeight: height)
+        view.onTap = onTap
+        view.sync(placeholder: placeholder, query: query, shortcutBadge: shortcutBadge)
+        return view
+    }
+
+    func updateNSView(_ nsView: ToolbarSearchTriggerNSView, context: Context) {
+        nsView.onTap = onTap
+        nsView.sync(placeholder: placeholder, query: query, shortcutBadge: shortcutBadge)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ToolbarSearchTriggerNSView, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? 280, height: height)
+    }
+}
+
+private final class ToolbarSearchTriggerNSView: NSView {
+    var onTap: (() -> Void)?
+
+    private let preferredHeight: CGFloat
+    private let iconView = NSImageView()
+    private let label = NSTextField(labelWithString: "")
+    private let badgeContainer = NSView()
+    private let badgeLabel = NSTextField(labelWithString: "")
+    private var isHovered = false
+    private var trackingArea: NSTrackingArea?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    init(preferredHeight: CGFloat) {
+        self.preferredHeight = preferredHeight
+        super.init(frame: NSRect(x: 0, y: 0, width: 280, height: preferredHeight))
+        setupViews()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setupViews() {
+        wantsLayer = true
+        layer?.cornerRadius = preferredHeight / 2.0
+        layer?.masksToBounds = true
+        updateAppearance()
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.imageScaling = .scaleProportionallyDown
+        let symConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        iconView.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
+            .withSymbolConfiguration(symConfig)
+        iconView.contentTintColor = NSColor.white.withAlphaComponent(0.48)
+        addSubview(iconView)
+
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        addSubview(label)
+
+        badgeContainer.translatesAutoresizingMaskIntoConstraints = false
+        badgeContainer.wantsLayer = true
+        badgeContainer.layer?.cornerRadius = 4.5
+        badgeContainer.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.07).cgColor
+        addSubview(badgeContainer)
+
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        badgeLabel.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold)
+        badgeLabel.textColor = NSColor.white.withAlphaComponent(0.48)
+        badgeLabel.alignment = .center
+        badgeContainer.addSubview(badgeLabel)
+
+        NSLayoutConstraint.activate([
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 14),
+            iconView.heightAnchor.constraint(equalToConstant: 14),
+
+            label.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 7),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: badgeContainer.leadingAnchor, constant: -8),
+
+            badgeContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
+            badgeContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
+            badgeContainer.heightAnchor.constraint(equalToConstant: 19),
+
+            badgeLabel.leadingAnchor.constraint(equalTo: badgeContainer.leadingAnchor, constant: 6),
+            badgeLabel.trailingAnchor.constraint(equalTo: badgeContainer.trailingAnchor, constant: -6),
+            badgeLabel.centerYAnchor.constraint(equalTo: badgeContainer.centerYAnchor)
+        ])
+    }
+
+    func sync(placeholder: String, query: String, shortcutBadge: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            label.stringValue = placeholder
+            label.textColor = NSColor.white.withAlphaComponent(0.44)
+            iconView.contentTintColor = NSColor.white.withAlphaComponent(0.48)
+        } else {
+            label.stringValue = trimmed
+            label.textColor = NSColor.white.withAlphaComponent(0.92)
+            iconView.contentTintColor = NSColor(srgbRed: 0.23, green: 0.51, blue: 0.96, alpha: 1.0)
+        }
+        badgeLabel.stringValue = shortcutBadge
+    }
+
+    override func layout() {
+        super.layout()
+        layer?.cornerRadius = bounds.height / 2.0
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateAppearance()
+        NSCursor.pointingHand.push()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateAppearance()
+        NSCursor.pop()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onTap?()
+    }
+
+    private func updateAppearance() {
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(isHovered ? 0.09 : 0.055).cgColor
+        layer?.borderWidth = 1.0
+        layer?.borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.18 : 0.11).cgColor
     }
 }
