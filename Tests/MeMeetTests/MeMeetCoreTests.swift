@@ -1099,5 +1099,67 @@ final class MeMeetCoreTests: XCTestCase {
         XCTAssertTrue(boxB.didCancel)
         XCTAssertTrue(boxB.executedTools.isEmpty)
     }
+
+    func testMeetingRecorderPerChannelMuteGatesAndClearsCallbacks() {
+        let recorder = MeetingRecorder()
+        let lock = NSLock()
+        var clearedPartials: [MeetingChannel] = []
+        var zeroedLevels: [MeetingChannel] = []
+
+        recorder.onPartialText = { channel, text in
+            guard text.isEmpty else { return }
+            lock.lock()
+            clearedPartials.append(channel)
+            lock.unlock()
+        }
+        recorder.onAudioLevel = { channel, level in
+            guard level == 0 else { return }
+            lock.lock()
+            zeroedLevels.append(channel)
+            lock.unlock()
+        }
+
+        XCTAssertFalse(recorder.isMicMuted)
+        XCTAssertFalse(recorder.isSystemAudioMuted)
+        XCTAssertTrue(recorder.shouldCapture(channel: .me))
+        XCTAssertTrue(recorder.shouldCapture(channel: .remote))
+
+        // Mute mic only
+        recorder.setMicMuted(true)
+        XCTAssertTrue(recorder.isMicMuted)
+        XCTAssertFalse(recorder.isSystemAudioMuted)
+        XCTAssertFalse(recorder.shouldCapture(channel: .me))
+        XCTAssertTrue(recorder.shouldCapture(channel: .remote))
+
+        // Mute system audio too
+        recorder.setSystemAudioMuted(true)
+        XCTAssertTrue(recorder.isMicMuted)
+        XCTAssertTrue(recorder.isSystemAudioMuted)
+        XCTAssertFalse(recorder.shouldCapture(channel: .me))
+        XCTAssertFalse(recorder.shouldCapture(channel: .remote))
+
+        // Unmute mic independently
+        recorder.setMicMuted(false)
+        XCTAssertFalse(recorder.isMicMuted)
+        XCTAssertTrue(recorder.isSystemAudioMuted)
+        XCTAssertTrue(recorder.shouldCapture(channel: .me))
+        XCTAssertFalse(recorder.shouldCapture(channel: .remote))
+
+        lock.lock()
+        let partialsSnapshot = clearedPartials
+        let levelsSnapshot = zeroedLevels
+        lock.unlock()
+        XCTAssertTrue(partialsSnapshot.contains(.me))
+        XCTAssertTrue(partialsSnapshot.contains(.remote))
+        XCTAssertTrue(levelsSnapshot.contains(.me))
+        XCTAssertTrue(levelsSnapshot.contains(.remote))
+
+        // Stop resets mute state cleanly
+        recorder.stop(discardPending: true)
+        XCTAssertFalse(recorder.isMicMuted)
+        XCTAssertFalse(recorder.isSystemAudioMuted)
+        XCTAssertTrue(recorder.shouldCapture(channel: .me))
+        XCTAssertTrue(recorder.shouldCapture(channel: .remote))
+    }
 }
 #endif

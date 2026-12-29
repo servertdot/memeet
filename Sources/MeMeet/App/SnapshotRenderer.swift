@@ -154,6 +154,7 @@ enum SnapshotRenderer {
 
         // 6. Floating Meeting Overlay (expanded upward live transcript + control pill)
         state.isMeetingRecording = true
+        state.systemAudioActive = true
         state.activeRecordingMeetingId = 1
         state.meetingElapsedSeconds = 252
         state.liveMeetingMeLevel = 0.72

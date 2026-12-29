@@ -421,20 +421,32 @@ struct MeetingDetailView: View {
                 .frame(width: 1, height: 16)
 
             channelMeter(
-                icon: "mic.fill",
-                tooltip: appState.tr("Me (microphone)", ru: "Я (микрофон)"),
+                icon: appState.isMeetingMicMuted ? "mic.slash.fill" : "mic.fill",
+                tooltip: appState.isMeetingMicMuted
+                    ? appState.tr("Microphone muted in MeMeet (click to unmute)", ru: "Микрофон заглушен для MeMeet (нажмите, чтобы включить)")
+                    : appState.tr("Me (microphone — click to mute in MeMeet)", ru: "Я (микрофон — нажмите, чтобы заглушить для MeMeet)"),
                 level: appState.liveMeetingMeLevel,
-                color: MeMeetTheme.recordGreen
-            )
+                color: appState.isMeetingMicMuted ? MeMeetTheme.recordRed : MeMeetTheme.recordGreen,
+                isMuted: appState.isMeetingMicMuted
+            ) {
+                appState.toggleMeetingMicMute()
+            }
 
             channelMeter(
-                icon: appState.systemAudioActive ? "speaker.wave.2.fill" : "speaker.slash.fill",
-                tooltip: appState.systemAudioActive
-                    ? appState.tr("Speakers (system audio)", ru: "Собеседники (системный звук)")
-                    : appState.tr("No system audio access", ru: "Нет доступа к системному звуку"),
+                icon: (appState.isMeetingSystemAudioMuted || !appState.systemAudioActive) ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                tooltip: appState.isMeetingSystemAudioMuted
+                    ? appState.tr("System audio muted in MeMeet (click to unmute)", ru: "Звук динамиков заглушен для MeMeet (нажмите, чтобы включить)")
+                    : (appState.systemAudioActive
+                        ? appState.tr("Speakers (system audio — click to mute in MeMeet)", ru: "Собеседники (системный звук — нажмите, чтобы заглушить для MeMeet)")
+                        : appState.tr("No system audio access", ru: "Нет доступа к системному звуку")),
                 level: appState.liveMeetingRemoteLevel,
-                color: appState.systemAudioActive ? MeMeetTheme.accentBlue : MeMeetTheme.warningAmber
-            )
+                color: appState.isMeetingSystemAudioMuted
+                    ? MeMeetTheme.recordRed
+                    : (appState.systemAudioActive ? MeMeetTheme.accentBlue : MeMeetTheme.warningAmber),
+                isMuted: appState.isMeetingSystemAudioMuted
+            ) {
+                appState.toggleMeetingSystemAudioMute()
+            }
 
             Spacer(minLength: 8)
 
@@ -480,24 +492,42 @@ struct MeetingDetailView: View {
         )
     }
 
-    private func channelMeter(icon: String, tooltip: String, level: Float, color: Color) -> some View {
+    private func channelMeter(
+        icon: String,
+        tooltip: String,
+        level: Float,
+        color: Color,
+        isMuted: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
         let trackWidth: CGFloat = 52
-        let fillWidth = max(5, trackWidth * CGFloat(min(1, max(0, level))))
-        return HStack(spacing: 6) {
-            Image(systemName: icon)
-                .font(.system(size: 11))
-                .foregroundStyle(color)
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.white.opacity(0.08))
-                    .frame(width: trackWidth, height: 5)
-                Capsule()
-                    .fill(color)
-                    .frame(width: fillWidth, height: 5)
-                    .animation(.easeOut(duration: 0.1), value: level)
+        let fillWidth = isMuted ? 5 : max(5, trackWidth * CGFloat(min(1, max(0, level))))
+        return Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(color)
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.08))
+                        .frame(width: trackWidth, height: 5)
+                    Capsule()
+                        .fill(isMuted ? color.opacity(0.35) : color)
+                        .frame(width: fillWidth, height: 5)
+                        .animation(.easeOut(duration: 0.1), value: level)
+                }
             }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(
+                Capsule().fill(isMuted ? MeMeetTheme.recordRed.opacity(0.14) : Color.white.opacity(0.04))
+            )
+            .overlay(
+                Capsule().stroke(isMuted ? MeMeetTheme.recordRed.opacity(0.4) : Color.white.opacity(0.06), lineWidth: 0.8)
+            )
+            .fixedSize()
         }
-        .fixedSize()
+        .buttonStyle(.plain)
         .help(tooltip)
     }
 

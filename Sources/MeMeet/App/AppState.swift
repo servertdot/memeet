@@ -475,6 +475,8 @@ final class AppState: ObservableObject {
     @Published var isDiarizationReady: Bool = false
     @Published var isMeetingRecording: Bool = false
     @Published var isMeetingPaused: Bool = false
+    @Published var isMeetingMicMuted: Bool = false
+    @Published var isMeetingSystemAudioMuted: Bool = false
     @Published var activeRecordingMeetingId: Int64?
     @Published var meetingOverlayMode: MeetingOverlayMode = .pill {
         didSet {
@@ -1069,8 +1071,18 @@ final class AppState: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.isMeetingRecording else { return }
                 switch channel {
-                case .me: self.liveMeetingMePartial = partial
-                case .remote: self.liveMeetingRemotePartial = partial
+                case .me:
+                    guard !self.isMeetingPaused, !self.isMeetingMicMuted else {
+                        self.liveMeetingMePartial = ""
+                        return
+                    }
+                    self.liveMeetingMePartial = partial
+                case .remote:
+                    guard !self.isMeetingPaused, !self.isMeetingSystemAudioMuted else {
+                        self.liveMeetingRemotePartial = ""
+                        return
+                    }
+                    self.liveMeetingRemotePartial = partial
                 }
             }
         }
@@ -1078,8 +1090,10 @@ final class AppState: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.isMeetingRecording else { return }
                 switch channel {
-                case .me: self.liveMeetingMeLevel = level
-                case .remote: self.liveMeetingRemoteLevel = level
+                case .me:
+                    self.liveMeetingMeLevel = (self.isMeetingPaused || self.isMeetingMicMuted) ? 0 : level
+                case .remote:
+                    self.liveMeetingRemoteLevel = (self.isMeetingPaused || self.isMeetingSystemAudioMuted) ? 0 : level
                 }
             }
         }
@@ -3244,6 +3258,8 @@ final class AppState: ObservableObject {
             selectedSection = .meetings
             isMeetingRecording = true
             isMeetingPaused = false
+            isMeetingMicMuted = false
+            isMeetingSystemAudioMuted = false
             liveRecordingSegments = []
             meetingStartedAt = Date()
             meetingElapsedSeconds = 0
@@ -3284,6 +3300,26 @@ final class AppState: ObservableObject {
         }
     }
 
+    func toggleMeetingMicMute() {
+        guard isMeetingRecording else { return }
+        isMeetingMicMuted.toggle()
+        meetingRecorder.setMicMuted(isMeetingMicMuted)
+        if isMeetingMicMuted {
+            liveMeetingMePartial = ""
+            liveMeetingMeLevel = 0
+        }
+    }
+
+    func toggleMeetingSystemAudioMute() {
+        guard isMeetingRecording else { return }
+        isMeetingSystemAudioMuted.toggle()
+        meetingRecorder.setSystemAudioMuted(isMeetingSystemAudioMuted)
+        if isMeetingSystemAudioMuted {
+            liveMeetingRemotePartial = ""
+            liveMeetingRemoteLevel = 0
+        }
+    }
+
     func stopMeeting() {
         guard isMeetingRecording else { return }
         meetingTimer?.invalidate()
@@ -3294,6 +3330,8 @@ final class AppState: ObservableObject {
 
         isMeetingRecording = false
         isMeetingPaused = false
+        isMeetingMicMuted = false
+        isMeetingSystemAudioMuted = false
         liveMeetingMePartial = ""
         liveMeetingRemotePartial = ""
         liveMeetingMeLevel = 0

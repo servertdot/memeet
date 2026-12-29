@@ -27,7 +27,7 @@ final class MeetingOverlayController {
     static func panelSize(for mode: MeetingOverlayMode) -> CGSize {
         switch mode {
         case .minimized: return CGSize(width: 96, height: 52)
-        case .pill:      return CGSize(width: 316, height: 56)
+        case .pill:      return CGSize(width: 372, height: 56)
         case .expanded:  return CGSize(width: 388, height: 416)
         }
     }
@@ -210,7 +210,7 @@ struct MeetingOverlayRootView: View {
     private var controlPill: some View {
         let isExpanded = appState.meetingOverlayMode == .expanded
 
-        return HStack(spacing: 8) {
+        return HStack(spacing: 6) {
             // REC / PAUSED status dot + elapsed timer
             HStack(spacing: 6) {
                 Circle()
@@ -223,12 +223,40 @@ struct MeetingOverlayRootView: View {
             }
             .padding(.leading, 4)
 
-            // Tiny live dual-channel level indicators (Me green + Remote blue)
-            HStack(spacing: 4) {
-                miniLevelDot(level: appState.liveMeetingMeLevel, color: MeMeetTheme.recordGreen)
-                miniLevelDot(level: appState.liveMeetingRemoteLevel, color: MeMeetTheme.accentBlue)
+            Rectangle()
+                .fill(Color.white.opacity(0.12))
+                .frame(width: 1, height: 14)
+
+            // Interactive audio source mute toggles with integrated live level bars
+            HStack(spacing: 5) {
+                OverlayAudioMuteButton(
+                    activeIcon: "mic.fill",
+                    mutedIcon: "mic.slash.fill",
+                    isMuted: appState.isMeetingMicMuted,
+                    isUnavailable: false,
+                    isPaused: appState.isMeetingPaused,
+                    level: appState.liveMeetingMeLevel,
+                    activeColor: MeMeetTheme.recordGreen,
+                    tooltip: appState.isMeetingMicMuted
+                        ? appState.tr("Unmute microphone in MeMeet", ru: "Включить микрофон для MeMeet")
+                        : appState.tr("Mute microphone in MeMeet", ru: "Выключить микрофон для MeMeet")
+                ) {
+                    appState.toggleMeetingMicMute()
+                }
+
+                OverlayAudioMuteButton(
+                    activeIcon: "speaker.wave.2.fill",
+                    mutedIcon: "speaker.slash.fill",
+                    isMuted: appState.isMeetingSystemAudioMuted,
+                    isUnavailable: !appState.systemAudioActive,
+                    isPaused: appState.isMeetingPaused,
+                    level: appState.liveMeetingRemoteLevel,
+                    activeColor: MeMeetTheme.accentBlue,
+                    tooltip: systemAudioMuteTooltip
+                ) {
+                    appState.toggleMeetingSystemAudioMute()
+                }
             }
-            .padding(.horizontal, 2)
 
             Rectangle()
                 .fill(Color.white.opacity(0.12))
@@ -253,7 +281,7 @@ struct MeetingOverlayRootView: View {
                     Capsule().fill(isExpanded ? Color.white.opacity(0.08) : MeMeetTheme.accentBlue.opacity(0.16))
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OverlayPressButtonStyle())
             .help(isExpanded
                 ? appState.tr("Hide live transcript", ru: "Скрыть живой транскрипт")
                 : appState.tr("Open live transcript", ru: "Открыть живой транскрипт вверх"))
@@ -268,7 +296,7 @@ struct MeetingOverlayRootView: View {
                     .frame(width: 24, height: 24)
                     .background(Circle().fill(Color.white.opacity(0.07)))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OverlayPressButtonStyle())
             .help(appState.isMeetingPaused
                 ? appState.tr("Resume recording", ru: "Продолжить запись")
                 : appState.tr("Pause", ru: "Пауза"))
@@ -283,7 +311,7 @@ struct MeetingOverlayRootView: View {
                     .frame(width: 24, height: 24)
                     .background(Circle().fill(MeMeetTheme.recordRed))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OverlayPressButtonStyle())
             .help(appState.tr("Stop meeting recording", ru: "Остановить запись созвона"))
 
             // Collapse down to single mini button
@@ -296,7 +324,7 @@ struct MeetingOverlayRootView: View {
                     .frame(width: 24, height: 24)
                     .background(Circle().fill(Color.white.opacity(0.07)))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(OverlayPressButtonStyle())
             .help(appState.tr("Minimize to compact button", ru: "Свернуть в мини-кнопку"))
         }
         .padding(.horizontal, 8)
@@ -307,13 +335,17 @@ struct MeetingOverlayRootView: View {
         .shadow(color: .black.opacity(0.55), radius: 16, y: 6)
     }
 
-    private func miniLevelDot(level: Float, color: Color) -> some View {
-        let clamped = CGFloat(min(1.0, max(0.0, level)))
-        let h = max(4, 4 + clamped * 10)
-        return Capsule()
-            .fill(appState.isMeetingPaused ? Color.white.opacity(0.2) : color)
-            .frame(width: 3, height: h)
-            .animation(.easeOut(duration: 0.08), value: level)
+    private var systemAudioMuteTooltip: String {
+        if appState.isMeetingSystemAudioMuted {
+            return appState.tr("Unmute system audio in MeMeet", ru: "Включить звук динамиков для MeMeet")
+        }
+        if !appState.systemAudioActive {
+            return appState.tr(
+                "System audio unavailable (click to mute capture)",
+                ru: "Системный звук недоступен (нажмите, чтобы заглушить захват)"
+            )
+        }
+        return appState.tr("Mute system audio in MeMeet", ru: "Выключить звук динамиков для MeMeet")
     }
 
     // MARK: - State 3: Upward-Opening Live Transcript & Notes Drawer
@@ -412,19 +444,27 @@ struct MeetingOverlayRootView: View {
         return ScrollViewReader { proxy in
             ScrollView {
                 if segments.isEmpty && !hasLivePartials {
+                    let bothMuted = appState.isMeetingMicMuted && appState.isMeetingSystemAudioMuted
                     VStack(spacing: 8) {
-                        Image(systemName: "waveform")
+                        Image(systemName: bothMuted ? "speaker.slash" : "waveform")
                             .font(.system(size: 22))
-                            .foregroundStyle(MeMeetTheme.textMuted)
+                            .foregroundStyle(bothMuted ? MeMeetTheme.recordRed.opacity(0.85) : MeMeetTheme.textMuted)
                         Text(appState.isMeetingPaused
                             ? appState.tr("Recording paused", ru: "Запись на паузе")
-                            : appState.tr("Listening to conversation…", ru: "Слушаю разговор…"))
+                            : (bothMuted
+                                ? appState.tr("Mic & speakers muted", ru: "Микрофон и звук выключены")
+                                : appState.tr("Listening to conversation…", ru: "Слушаю разговор…")))
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(MeMeetTheme.textSecondary)
-                        Text(appState.tr(
-                            "Turns from \"Me\" and remote speakers will appear here in real time.",
-                            ru: "Реплики «Я» и собеседников появятся здесь в реальном времени."
-                        ))
+                        Text(bothMuted && !appState.isMeetingPaused
+                            ? appState.tr(
+                                "Unmute your mic or system audio below to capture speech.",
+                                ru: "Включите микрофон или системный звук на панели ниже, чтобы продолжить запись."
+                            )
+                            : appState.tr(
+                                "Turns from \"Me\" and remote speakers will appear here in real time.",
+                                ru: "Реплики «Я» и собеседников появятся здесь в реальном времени."
+                            ))
                             .font(.system(size: 11))
                             .foregroundStyle(MeMeetTheme.textMuted)
                             .multilineTextAlignment(.center)
@@ -549,5 +589,86 @@ struct MeetingOverlayRootView: View {
                 }
         }
         .padding(12)
+    }
+}
+
+private struct OverlayPressButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
+            .opacity(configuration.isPressed ? 0.88 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+private struct OverlayAudioMuteButton: View {
+    let activeIcon: String
+    let mutedIcon: String
+    let isMuted: Bool
+    let isUnavailable: Bool
+    let isPaused: Bool
+    let level: Float
+    let activeColor: Color
+    let tooltip: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    private var backgroundFill: Color {
+        if isMuted {
+            return MeMeetTheme.recordRed.opacity(isHovered ? 0.28 : 0.20)
+        }
+        if isUnavailable {
+            return MeMeetTheme.warningAmber.opacity(isHovered ? 0.22 : 0.15)
+        }
+        return Color.white.opacity(isHovered ? 0.12 : 0.07)
+    }
+
+    private var strokeColor: Color {
+        if isMuted {
+            return MeMeetTheme.recordRed.opacity(0.48)
+        }
+        if isUnavailable {
+            return MeMeetTheme.warningAmber.opacity(0.38)
+        }
+        return Color.white.opacity(isHovered ? 0.16 : 0.08)
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if isMuted {
+                    Image(systemName: mutedIcon)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.recordRed)
+                } else if isUnavailable {
+                    Image(systemName: mutedIcon)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.warningAmber)
+                } else {
+                    Image(systemName: activeIcon)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(isPaused ? MeMeetTheme.textMuted : MeMeetTheme.textPrimary)
+                    levelBar
+                }
+            }
+            .frame(width: 34, height: 24)
+            .background(Capsule().fill(backgroundFill))
+            .overlay(Capsule().stroke(strokeColor, lineWidth: 0.85))
+            .animation(.easeOut(duration: 0.15), value: isMuted)
+            .animation(.easeOut(duration: 0.12), value: isHovered)
+        }
+        .buttonStyle(OverlayPressButtonStyle())
+        .onHover { isHovered = $0 }
+        .help(tooltip)
+    }
+
+    private var levelBar: some View {
+        let clamped = CGFloat(min(1.0, max(0.0, level)))
+        let h = isPaused ? 4 : max(4, 4 + clamped * 9)
+        return Capsule()
+            .fill(isPaused ? Color.white.opacity(0.22) : activeColor)
+            .frame(width: 3, height: h)
+            .animation(.easeOut(duration: 0.08), value: level)
     }
 }

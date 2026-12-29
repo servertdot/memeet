@@ -97,6 +97,22 @@ struct MenuBarContentView: View {
             }
 
             Button(
+                appState.isMeetingMicMuted
+                    ? appState.tr("Unmute Mic in MeMeet", ru: "Включить микрофон в MeMeet")
+                    : appState.tr("Mute Mic in MeMeet", ru: "Заглушить микрофон в MeMeet")
+            ) {
+                appState.toggleMeetingMicMute()
+            }
+
+            Button(
+                appState.isMeetingSystemAudioMuted
+                    ? appState.tr("Unmute System Audio in MeMeet", ru: "Включить звук динамиков в MeMeet")
+                    : appState.tr("Mute System Audio in MeMeet", ru: "Заглушить звук динамиков в MeMeet")
+            ) {
+                appState.toggleMeetingSystemAudioMute()
+            }
+
+            Button(
                 appState.showMeetingOverlay
                     ? appState.tr("Hide Floating Overlay", ru: "Скрыть плавающий оверлей")
                     : appState.tr("Show Floating Overlay", ru: "Показать плавающий оверлей")

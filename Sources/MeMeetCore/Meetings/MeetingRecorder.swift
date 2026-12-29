@@ -106,6 +106,7 @@ public final class MeetingRecorder: @unchecked Sendable {
     private let meQueue = DispatchQueue(label: "com.memeet.meeting.me", qos: .userInteractive)
     private let remoteQueue = DispatchQueue(label: "com.memeet.meeting.remote", qos: .userInteractive)
 
+    private let stateLock = NSLock()
     private var meetingId: Int64 = 0
     private var startedUptime: TimeInterval = 0
     private var meSession: TinyASRSession?
@@ -117,8 +118,47 @@ public final class MeetingRecorder: @unchecked Sendable {
     private var speakerEmbedder: SpeakerEmbedder?
     private var isRecording = false
     private var paused = false
+    private var micMuted = false
+    private var systemAudioMuted = false
     private var pausedAccumulatedSec: TimeInterval = 0
     private var pauseStartedUptime: TimeInterval?
+
+    public var isPaused: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return paused
+    }
+
+    public var isMicMuted: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return micMuted
+    }
+
+    public var isSystemAudioMuted: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return systemAudioMuted
+    }
+
+    public func isChannelMuted(_ channel: MeetingChannel) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        switch channel {
+        case .me: return micMuted
+        case .remote: return systemAudioMuted
+        }
+    }
+
+    public func shouldCapture(channel: MeetingChannel) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !paused else { return false }
+        switch channel {
+        case .me: return !micMuted
+        case .remote: return !systemAudioMuted
+        }
+    }
 
     // Rolling audio ring buffer for remote channel (~45 s @ 16 kHz) so we can slice exact speech clips for WeSpeaker
     private var remoteAudioBuffer: [Float] = []
@@ -147,7 +187,11 @@ public final class MeetingRecorder: @unchecked Sendable {
         self.remoteCommittedWordCount = 0
         self.echoDeduplicator.reset()
         self.diarizer.reset()
+        stateLock.lock()
         self.paused = false
+        self.micMuted = false
+        self.systemAudioMuted = false
+        stateLock.unlock()
         self.pausedAccumulatedSec = 0
         self.pauseStartedUptime = nil
         remoteQueue.sync {
@@ -173,22 +217,22 @@ public final class MeetingRecorder: @unchecked Sendable {
 
         // Wire Microphone -> Channel A ("Me")
         micCapture.onWaveformBars = { [weak self] bars in
-            guard let self, !self.paused else { return }
+            guard let self, self.shouldCapture(channel: .me) else { return }
             let avg = bars.isEmpty ? 0 : bars.reduce(0, +) / Float(bars.count)
             self.onAudioLevel?(.me, avg)
         }
         micCapture.onAudioChunk = { [weak self] samples in
-            guard let self, !self.paused else { return }
+            guard let self, self.shouldCapture(channel: .me) else { return }
             self.handleAudio(channel: .me, samples: samples)
         }
 
         // Wire System Audio Process Tap -> Channel B ("Speaker")
         systemTap.onLevel = { [weak self] level in
-            guard let self, !self.paused else { return }
+            guard let self, self.shouldCapture(channel: .remote) else { return }
             self.onAudioLevel?(.remote, level)
         }
         systemTap.onAudioChunk = { [weak self] samples in
-            guard let self, !self.paused else { return }
+            guard let self, self.shouldCapture(channel: .remote) else { return }
             self.handleAudio(channel: .remote, samples: samples)
         }
 
@@ -202,33 +246,87 @@ public final class MeetingRecorder: @unchecked Sendable {
             onSystemAudioStatus?(false, error.localizedDescription)
         }
 
+        stateLock.lock()
         isRecording = true
+        stateLock.unlock()
     }
 
     public func setPaused(_ pause: Bool) {
-        guard isRecording, pause != paused else { return }
-        paused = pause
+        stateLock.lock()
+        let changed = pause != paused
+        if isRecording && changed {
+            paused = pause
+        }
+        let active = isRecording
+        stateLock.unlock()
+
+        guard active, changed else { return }
         if pause {
             pauseStartedUptime = ProcessInfo.processInfo.systemUptime
             onPartialText?(.me, "")
             onPartialText?(.remote, "")
             onAudioLevel?(.me, 0)
             onAudioLevel?(.remote, 0)
+            meQueue.async { [weak self] in
+                self?.onPartialText?(.me, "")
+                self?.onAudioLevel?(.me, 0)
+            }
+            remoteQueue.async { [weak self] in
+                self?.onPartialText?(.remote, "")
+                self?.onAudioLevel?(.remote, 0)
+            }
         } else if let pStart = pauseStartedUptime {
             pausedAccumulatedSec += max(0, ProcessInfo.processInfo.systemUptime - pStart)
             pauseStartedUptime = nil
         }
     }
 
+    public func setMicMuted(_ muted: Bool) {
+        stateLock.lock()
+        let changed = muted != micMuted
+        micMuted = muted
+        stateLock.unlock()
+
+        guard changed, muted else { return }
+        onPartialText?(.me, "")
+        onAudioLevel?(.me, 0)
+        meQueue.async { [weak self] in
+            self?.onPartialText?(.me, "")
+            self?.onAudioLevel?(.me, 0)
+        }
+    }
+
+    public func setSystemAudioMuted(_ muted: Bool) {
+        stateLock.lock()
+        let changed = muted != systemAudioMuted
+        systemAudioMuted = muted
+        stateLock.unlock()
+
+        guard changed, muted else { return }
+        onPartialText?(.remote, "")
+        onAudioLevel?(.remote, 0)
+        remoteQueue.async { [weak self] in
+            self?.onPartialText?(.remote, "")
+            self?.onAudioLevel?(.remote, 0)
+        }
+    }
+
     public func stop(discardPending: Bool = false) {
         micCapture.stop()
         systemTap.stop()
-        guard isRecording else {
+        stateLock.lock()
+        let wasRecording = isRecording
+        isRecording = false
+        paused = false
+        micMuted = false
+        systemAudioMuted = false
+        stateLock.unlock()
+
+        guard wasRecording else {
             meQueue.sync { self.meSession = nil }
             remoteQueue.sync { self.remoteSession = nil }
             return
         }
-        isRecording = false
 
         if !discardPending {
             let group = DispatchGroup()
@@ -263,7 +361,7 @@ public final class MeetingRecorder: @unchecked Sendable {
     private func handleAudio(channel: MeetingChannel, samples: [Float]) {
         let queue = channel == .me ? meQueue : remoteQueue
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.shouldCapture(channel: channel) else { return }
             if channel == .remote {
                 self.remoteAudioBuffer.append(contentsOf: samples)
                 if self.remoteAudioBuffer.count > self.maxRemoteRingSamples {
