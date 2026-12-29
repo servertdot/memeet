@@ -2,13 +2,25 @@ import Foundation
 import CoreAudio
 import AudioToolbox
 
-/// Smoothly ducks macOS default output volume (e.g. down to 3%) during voice dictation
+/// Smoothly ducks macOS default output volume (e.g. down to 5%) during voice dictation
 /// and reliably restores the exact previous volume when dictation finishes, cancels, or the app terminates.
+///
+/// Bluetooth / AirPods aware: when AirPods switch between A2DP (48 kHz music) and HFP/SCO
+/// (24/16 kHz mic active), macOS can transiently swap output gain profiles. While ducked,
+/// `SystemVolumeDucker` listens for a Bluetooth sample-rate transition and smoothly re-applies
+/// the target ducked level without losing `savedVolume`, and verifies post-restore A2DP volume.
 public final class SystemVolumeDucker: @unchecked Sendable {
     private let lock = NSLock()
+    private let observerQueue = DispatchQueue(label: "com.memeet.volumeducker.observer", qos: .utility)
+
     private var isDucked = false
     private var savedDeviceID: AudioObjectID = kAudioObjectUnknown
     private var savedVolume: Float = 0
+    private var targetDuckedVolume: Float = 0
+    private var savedDeviceIsBluetooth = false
+    private var generation: UInt64 = 0
+    private var sampleRateListenerDeviceID: AudioObjectID = kAudioObjectUnknown
+    private var sampleRateListener: AudioObjectPropertyListenerBlock?
 
     public init() {}
 
@@ -33,10 +45,17 @@ public final class SystemVolumeDucker: @unchecked Sendable {
             return // Already quieter than target; don't touch it
         }
 
+        let isBT = Self.isBluetoothDevice(deviceID: deviceID)
         if Self.setVolume(clampedTarget, deviceID: deviceID) {
+            generation &+= 1
             savedDeviceID = deviceID
             savedVolume = currentVolume
+            targetDuckedVolume = clampedTarget
+            savedDeviceIsBluetooth = isBT
             isDucked = true
+            if isBT {
+                installBluetoothSampleRateListenerLocked(deviceID: deviceID, expectedGeneration: generation)
+            }
         }
     }
 
@@ -56,6 +75,7 @@ public final class SystemVolumeDucker: @unchecked Sendable {
             : (Self.defaultOutputDeviceID() ?? kAudioObjectUnknown)
         guard targetDevice != kAudioObjectUnknown else { return }
         let effectiveLevel = min(savedVolume, clampedTarget)
+        targetDuckedVolume = effectiveLevel
         _ = Self.setVolume(effectiveLevel, deviceID: targetDevice)
     }
 
@@ -65,27 +85,122 @@ public final class SystemVolumeDucker: @unchecked Sendable {
     public func abandonSavedRestore() {
         lock.lock()
         defer { lock.unlock() }
+        generation &+= 1
+        removeBluetoothSampleRateListenerLocked()
         isDucked = false
         savedDeviceID = kAudioObjectUnknown
         savedVolume = 0
+        targetDuckedVolume = 0
+        savedDeviceIsBluetooth = false
     }
 
     /// Restores the volume saved prior to `duck(to:)`. Safe to call multiple times.
     public func restore() {
         lock.lock()
-        defer { lock.unlock() }
-        guard isDucked else { return }
+        guard isDucked else {
+            lock.unlock()
+            return
+        }
+
+        generation &+= 1
+        let restoreGen = generation
+        removeBluetoothSampleRateListenerLocked()
 
         let targetDevice = savedDeviceID != kAudioObjectUnknown ? savedDeviceID : (Self.defaultOutputDeviceID() ?? kAudioObjectUnknown)
-        if targetDevice != kAudioObjectUnknown {
-            _ = Self.setVolume(savedVolume, deviceID: targetDevice)
-        }
+        let volumeToRestore = savedVolume
+        let wasBT = savedDeviceIsBluetooth
+
         isDucked = false
         savedDeviceID = kAudioObjectUnknown
         savedVolume = 0
+        targetDuckedVolume = 0
+        savedDeviceIsBluetooth = false
+        lock.unlock()
+
+        if targetDevice != kAudioObjectUnknown {
+            _ = Self.setVolume(volumeToRestore, deviceID: targetDevice)
+
+            // When AirPods exit HFP back to A2DP ~300–500 ms after mic stop, macOS can revert
+            // A2DP volume to the ducked level. Perform one guarded verification so audio returns cleanly.
+            if wasBT {
+                observerQueue.asyncAfter(deadline: .now() + 0.50) { [weak self] in
+                    guard let self else { return }
+                    self.lock.lock()
+                    let stillMatches = (!self.isDucked && self.generation == restoreGen)
+                    self.lock.unlock()
+                    guard stillMatches else { return }
+                    if let current = Self.getVolume(deviceID: targetDevice),
+                       abs(current - volumeToRestore) > 0.04 {
+                        _ = Self.setVolume(volumeToRestore, deviceID: targetDevice)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Bluetooth Profile Switch Stability
+
+    private func installBluetoothSampleRateListenerLocked(deviceID: AudioObjectID, expectedGeneration: UInt64) {
+        removeBluetoothSampleRateListenerLocked()
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            // Wait ~100 ms for AirPods A2DP -> HFP volume handoff to settle, then re-apply duck ONCE
+            self.observerQueue.asyncAfter(deadline: .now() + 0.10) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let shouldReapply = self.isDucked
+                    && self.generation == expectedGeneration
+                    && self.savedDeviceID == deviceID
+                let desired = self.targetDuckedVolume
+                self.lock.unlock()
+                guard shouldReapply else { return }
+                if let current = Self.getVolume(deviceID: deviceID), current > desired + 0.02 {
+                    _ = Self.setVolume(desired, deviceID: deviceID)
+                }
+            }
+        }
+        let status = AudioObjectAddPropertyListenerBlock(deviceID, &addr, observerQueue, block)
+        if status == noErr {
+            sampleRateListenerDeviceID = deviceID
+            sampleRateListener = block
+        }
+    }
+
+    private func removeBluetoothSampleRateListenerLocked() {
+        guard let listener = sampleRateListener, sampleRateListenerDeviceID != kAudioObjectUnknown else {
+            return
+        }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectRemovePropertyListenerBlock(sampleRateListenerDeviceID, &addr, observerQueue, listener)
+        sampleRateListener = nil
+        sampleRateListenerDeviceID = kAudioObjectUnknown
     }
 
     // MARK: - Core Audio Helpers
+
+    private static func isBluetoothDevice(deviceID: AudioObjectID) -> Bool {
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &transport) == noErr else {
+            return false
+        }
+        return transport == kAudioDeviceTransportTypeBluetooth
+            || transport == kAudioDeviceTransportTypeBluetoothLE
+    }
 
     private static func defaultOutputDeviceID() -> AudioObjectID? {
         var deviceID = AudioObjectID(kAudioObjectUnknown)

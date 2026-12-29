@@ -44,6 +44,10 @@ public final class MicCapture: @unchecked Sendable {
     private var configObserver: NSObjectProtocol?
     private var defaultInputListener: AudioObjectPropertyListenerBlock?
     private var pendingRestartWorkItem: DispatchWorkItem?
+    private var activeInputDeviceID: AudioDeviceID = kAudioObjectUnknown
+    private var activeInputSampleRate: Double = 0
+    private var activeInputChannels: AVAudioChannelCount = 0
+    private var recentRebuildTimestamps: [TimeInterval] = []
     private let fftLog2n: vDSP_Length = 8 // 256-point FFT @ 16 kHz -> 62.5 Hz per bin
     private var fftSetup: FFTSetup?
 
@@ -139,28 +143,49 @@ public final class MicCapture: @unchecked Sendable {
             pendingRestartWorkItem = nil
             removeRouteChangeObserversLocked()
             teardownEngineLocked()
+            activeInputDeviceID = kAudioObjectUnknown
+            activeInputSampleRate = 0
+            activeInputChannels = 0
+            recentRebuildTimestamps.removeAll()
             barHistory = Array(repeating: 0.08, count: 9)
         }
     }
 
     // MARK: - Engine Setup & Hot-Swap Recovery
 
+    private func resolveTargetInputDeviceIDLocked() -> AudioDeviceID {
+        if let uid = preferredDeviceUID, !uid.isEmpty,
+           let devID = AudioDeviceManager.deviceID(forUID: uid) {
+            return devID
+        }
+        return Self.defaultSystemInputDeviceID()
+    }
+
+    private static func defaultSystemInputDeviceID() -> AudioDeviceID {
+        var devID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            &size,
+            &devID
+        )
+        return status == noErr ? devID : AudioDeviceID(kAudioObjectUnknown)
+    }
+
     private func startEngineLocked() throws {
         teardownEngineLocked()
         engine = AVAudioEngine()
 
         // Re-bind configuration change observer to the fresh AVAudioEngine instance
-        if let old = configObserver {
-            NotificationCenter.default.removeObserver(old)
-            configObserver = nil
-        }
-        configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: engine,
-            queue: nil
-        ) { [weak self] _ in
-            self?.scheduleRestart(delay: 0.30, attempt: 1)
-        }
+        attachConfigObserverLocked(to: engine)
 
         guard let targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -173,6 +198,7 @@ public final class MicCapture: @unchecked Sendable {
 
         var activeInputNode = engine.inputNode
         var boundPreferredDevice = false
+        var resolvedDeviceID = Self.defaultSystemInputDeviceID()
         if let uid = preferredDeviceUID,
            !uid.isEmpty,
            var devID = AudioDeviceManager.deviceID(forUID: uid),
@@ -186,6 +212,9 @@ public final class MicCapture: @unchecked Sendable {
                 UInt32(MemoryLayout<AudioDeviceID>.size)
             )
             boundPreferredDevice = (status == noErr)
+            if boundPreferredDevice {
+                resolvedDeviceID = devID
+            }
         }
 
         var candidateFormat = activeInputNode.outputFormat(forBus: 0)
@@ -193,19 +222,10 @@ public final class MicCapture: @unchecked Sendable {
             // Preferred device became unavailable mid-bind; gracefully fall back to system default input
             teardownEngineLocked()
             engine = AVAudioEngine()
-            if let old = configObserver {
-                NotificationCenter.default.removeObserver(old)
-                configObserver = nil
-            }
-            configObserver = NotificationCenter.default.addObserver(
-                forName: .AVAudioEngineConfigurationChange,
-                object: engine,
-                queue: nil
-            ) { [weak self] _ in
-                self?.scheduleRestart(delay: 0.30, attempt: 1)
-            }
+            attachConfigObserverLocked(to: engine)
             activeInputNode = engine.inputNode
             candidateFormat = activeInputNode.outputFormat(forBus: 0)
+            resolvedDeviceID = Self.defaultSystemInputDeviceID()
         }
 
         let inputNode = activeInputNode
@@ -213,42 +233,83 @@ public final class MicCapture: @unchecked Sendable {
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw MicCaptureError.formatCreationFailed
         }
-        guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-            throw MicCaptureError.converterCreationFailed
-        }
+
+        activeInputDeviceID = resolvedDeviceID
+        activeInputSampleRate = inputFormat.sampleRate
+        activeInputChannels = inputFormat.channelCount
 
         inputNode.removeTap(onBus: 0)
-        // 1024 frames @ 48 kHz ~= 21ms (~47 FPS) for ultra-snappy, lively HUD waveform motion
+        // ~21 ms frames @ 48 kHz (scales cleanly to 24 kHz / 16 kHz Bluetooth HFP)
         let tapBufferSize: AVAudioFrameCount = 1024
 
-        inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: inputFormat) { [weak self] buffer, _ in
+        // Adaptive converter state: lazily recreated if Bluetooth HFP changes hardware sample rate
+        // (e.g. AirPods Pro 2 transitioning 48 kHz -> 24 kHz / 16 kHz) without tearing down the engine!
+        final class TapConverterState: @unchecked Sendable {
+            var converter: AVAudioConverter?
+            var sourceSampleRate: Double = 0
+            var sourceChannels: AVAudioChannelCount = 0
+            var sourceCommonFormat: AVAudioCommonFormat = .otherFormat
+            var sourceInterleaved: Bool = false
+        }
+        let tapState = TapConverterState()
+
+        // Pass `format: nil` so AVAudioEngine delivers buffers in the live hardware format
+        // instead of failing silently when AirPods switch between 48 kHz and 24/16 kHz HFP.
+        inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: nil) { [weak self] buffer, _ in
             guard let self, buffer.frameLength > 0 else { return }
-            let ratio = Self.targetSampleRate / inputFormat.sampleRate
-            let outCapacity = max(1, AVAudioFrameCount(Double(buffer.frameLength) * ratio + 64))
-            guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else {
-                return
-            }
+            let bufFmt = buffer.format
+            guard bufFmt.sampleRate > 0, bufFmt.channelCount > 0 else { return }
 
-            var provided = false
-            var convError: NSError?
-            let status = converter.convert(to: outBuffer, error: &convError) { _, outStatus in
-                if provided {
-                    outStatus.pointee = .noDataNow
-                    return nil
+            let rawSamples: [Float]
+            if bufFmt.sampleRate == Self.targetSampleRate,
+               bufFmt.channelCount == 1,
+               bufFmt.commonFormat == .pcmFormatFloat32,
+               !bufFmt.isInterleaved,
+               let ch0 = buffer.floatChannelData?[0] {
+                // Fast zero-conversion path for native 16 kHz mono Float32 (e.g. AirPods HFP 16 kHz)
+                rawSamples = Array(UnsafeBufferPointer(start: ch0, count: Int(buffer.frameLength)))
+            } else {
+                if tapState.converter == nil
+                    || tapState.sourceSampleRate != bufFmt.sampleRate
+                    || tapState.sourceChannels != bufFmt.channelCount
+                    || tapState.sourceCommonFormat != bufFmt.commonFormat
+                    || tapState.sourceInterleaved != bufFmt.isInterleaved {
+                    tapState.converter = AVAudioConverter(from: bufFmt, to: targetFormat)
+                    tapState.sourceSampleRate = bufFmt.sampleRate
+                    tapState.sourceChannels = bufFmt.channelCount
+                    tapState.sourceCommonFormat = bufFmt.commonFormat
+                    tapState.sourceInterleaved = bufFmt.isInterleaved
                 }
-                provided = true
-                outStatus.pointee = .haveData
-                return buffer
+                guard let converter = tapState.converter else { return }
+
+                let ratio = Self.targetSampleRate / bufFmt.sampleRate
+                let outCapacity = max(1, AVAudioFrameCount(Double(buffer.frameLength) * ratio + 64))
+                guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else {
+                    return
+                }
+
+                var provided = false
+                var convError: NSError?
+                let status = converter.convert(to: outBuffer, error: &convError) { _, outStatus in
+                    if provided {
+                        outStatus.pointee = .noDataNow
+                        return nil
+                    }
+                    provided = true
+                    outStatus.pointee = .haveData
+                    return buffer
+                }
+
+                if status == .error || convError != nil {
+                    converter.reset()
+                    return
+                }
+                guard let chData = outBuffer.floatChannelData?[0], outBuffer.frameLength > 0 else {
+                    return
+                }
+                rawSamples = Array(UnsafeBufferPointer(start: chData, count: Int(outBuffer.frameLength)))
             }
 
-            guard status != .error, convError == nil,
-                  let chData = outBuffer.floatChannelData?[0],
-                  outBuffer.frameLength > 0 else {
-                return
-            }
-
-            let count = Int(outBuffer.frameLength)
-            let rawSamples = Array(UnsafeBufferPointer(start: chData, count: count))
             let samples: [Float]
             if let processor = self.audioPreprocessor {
                 samples = processor(rawSamples)
@@ -262,6 +323,62 @@ public final class MicCapture: @unchecked Sendable {
 
         engine.prepare()
         try engine.start()
+    }
+
+    private func attachConfigObserverLocked(to targetEngine: AVAudioEngine) {
+        if let old = configObserver {
+            NotificationCenter.default.removeObserver(old)
+            configObserver = nil
+        }
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: targetEngine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleEngineConfigurationChange()
+        }
+    }
+
+    /// Handles CoreAudio configuration notifications carefully so Bluetooth headsets (AirPods Pro 2)
+    /// negotiating A2DP -> HFP/SCO NEVER enter a teardown/restart ping-pong loop!
+    private func handleEngineConfigurationChange() {
+        controlQueue.async { [weak self] in
+            guard let self, self.shouldBeRunning else { return }
+
+            let currentDevID = self.resolveTargetInputDeviceIDLocked()
+            let currentFormat = self.engine.inputNode.outputFormat(forBus: 0)
+            let deviceChanged = (currentDevID != kAudioObjectUnknown && currentDevID != self.activeInputDeviceID)
+            let formatChanged = currentFormat.sampleRate > 0
+                && (currentFormat.sampleRate != self.activeInputSampleRate
+                    || currentFormat.channelCount != self.activeInputChannels)
+
+            // 1. Spurious notification (e.g. output earcon/volume change) while engine is healthy -> ignore!
+            if self.engine.isRunning && !deviceChanged && !formatChanged {
+                return
+            }
+
+            // 2. If macOS paused the engine during a one-time AirPods A2DP -> HFP transition on the SAME
+            // device & format, resume in-place immediately (< 60ms) WITHOUT tearing down the engine
+            // (tearing down drops HFP back to A2DP and causes an infinite bounce loop!).
+            if !self.engine.isRunning && !deviceChanged && !formatChanged {
+                self.pendingRestartWorkItem?.cancel()
+                let resumeItem = DispatchWorkItem { [weak self] in
+                    guard let self, self.shouldBeRunning, !self.engine.isRunning else { return }
+                    do {
+                        self.engine.prepare()
+                        try self.engine.start()
+                    } catch {
+                        self.scheduleRebuildLocked(delay: 0.12, attempt: 1)
+                    }
+                }
+                self.pendingRestartWorkItem = resumeItem
+                self.controlQueue.asyncAfter(deadline: .now() + 0.05, execute: resumeItem)
+                return
+            }
+
+            // 3. Hardware device or input format genuinely changed -> rebuild quickly while SCO link stays open
+            self.scheduleRebuildLocked(delay: deviceChanged ? 0.20 : 0.08, attempt: 1)
+        }
     }
 
     private func teardownEngineLocked() {
@@ -282,8 +399,17 @@ public final class MicCapture: @unchecked Sendable {
             mElement: kAudioObjectPropertyElementMain
         )
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            // AirPods Bluetooth SCO switch triggers rapid device transitions; debounce ~350ms
-            self?.scheduleRestart(delay: 0.35, attempt: 1)
+            guard let self, self.shouldBeRunning else { return }
+            // Ignore system default changes when user explicitly pinned a connected mic
+            if let uid = self.preferredDeviceUID, !uid.isEmpty,
+               AudioDeviceManager.deviceID(forUID: uid) != nil {
+                return
+            }
+            let newDefaultID = Self.defaultSystemInputDeviceID()
+            guard newDefaultID != kAudioObjectUnknown, newDefaultID != self.activeInputDeviceID else {
+                return
+            }
+            self.scheduleRebuildLocked(delay: 0.22, attempt: 1)
         }
         let status = AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
@@ -317,25 +443,33 @@ public final class MicCapture: @unchecked Sendable {
         }
     }
 
-    private func scheduleRestart(delay: TimeInterval, attempt: Int) {
-        controlQueue.async { [weak self] in
-            guard let self, self.shouldBeRunning else { return }
-            self.pendingRestartWorkItem?.cancel()
+    private func scheduleRebuildLocked(delay: TimeInterval, attempt: Int) {
+        guard shouldBeRunning else { return }
 
-            let item = DispatchWorkItem { [weak self] in
-                guard let self, self.shouldBeRunning else { return }
-                do {
-                    try self.startEngineLocked()
-                } catch {
-                    // During AirPods HFP/SCO negotiation the input format can momentarily be 0 Hz; retry cleanly
-                    if attempt < 5 {
-                        self.scheduleRestart(delay: 0.45, attempt: attempt + 1)
-                    }
+        // Rate-limit rebuilds to prevent Bluetooth A2DP <-> HFP infinite ping-pong loops
+        let now = ProcessInfo.processInfo.systemUptime
+        recentRebuildTimestamps.removeAll { now - $0 > 4.0 }
+        if recentRebuildTimestamps.count >= 3 && attempt == 1 {
+            return
+        }
+
+        pendingRestartWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.shouldBeRunning else { return }
+            let ts = ProcessInfo.processInfo.systemUptime
+            self.recentRebuildTimestamps.removeAll { ts - $0 > 4.0 }
+            self.recentRebuildTimestamps.append(ts)
+            do {
+                try self.startEngineLocked()
+            } catch {
+                // During AirPods HFP/SCO negotiation the input format can momentarily be 0 Hz; retry cleanly
+                if attempt < 4 {
+                    self.scheduleRebuildLocked(delay: 0.25, attempt: attempt + 1)
                 }
             }
-            self.pendingRestartWorkItem = item
-            self.controlQueue.asyncAfter(deadline: .now() + delay, execute: item)
         }
+        pendingRestartWorkItem = item
+        controlQueue.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     private func emitWaveform(samples: [Float]) {
