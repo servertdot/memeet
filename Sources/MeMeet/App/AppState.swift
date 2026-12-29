@@ -1377,13 +1377,16 @@ final class AppState: ObservableObject {
     }
 
     func requestScreenRecordingPermission() {
-        let granted = VisionScreenCapture.requestScreenRecordingAccess()
-        screenRecordingGranted = granted || VisionScreenCapture.isScreenRecordingAuthorized()
-        if !screenRecordingGranted {
-            openSystemSettings(pane: "Privacy_ScreenCapture")
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            self?.refreshPermissions()
+        Task {
+            let sckGranted = await VisionScreenCapture.verifyScreenCaptureKitAccess()
+            await MainActor.run {
+                let granted = sckGranted || VisionScreenCapture.isScreenRecordingAuthorized()
+                self.screenRecordingGranted = granted
+                if !granted {
+                    _ = VisionScreenCapture.requestScreenRecordingAccess()
+                    self.openSystemSettings(pane: "Privacy_ScreenCapture")
+                }
+            }
         }
     }
 

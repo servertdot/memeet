@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import CoreGraphics
+import ScreenCaptureKit
 
 /// Snapshot of the frontmost macOS window encoded as a downscaled base64 JPEG
 /// together with its on-screen window frame for normalized-coordinate click mapping.
@@ -137,9 +138,22 @@ public enum VisionScreenCapture {
         "right side"
     ]
 
+    private static let authLock = NSLock()
+    private static var sckConfirmedAuthorized = false
+
     /// Returns `true` if macOS Screen Recording permission is already granted (never prompts).
+    /// Combines `CGPreflightScreenCaptureAccess()`, confirmed `ScreenCaptureKit` state, and a
+    /// non-prompting window-title probe (macOS only exposes other apps' `kCGWindowName` when
+    /// Screen Recording is granted — works live on macOS 15–27 even when `CGPreflight` is stale).
     public static func isScreenRecordingAuthorized() -> Bool {
-        CGPreflightScreenCaptureAccess()
+        if CGPreflightScreenCaptureAccess() {
+            return true
+        }
+        let sckOk = authLock.withLock { sckConfirmedAuthorized }
+        if sckOk {
+            return true
+        }
+        return canReadOtherAppWindowTitles()
     }
 
     /// Prompts the user for macOS Screen Recording permission via the system dialog.
@@ -148,12 +162,62 @@ public enum VisionScreenCapture {
         CGRequestScreenCaptureAccess()
     }
 
+    /// Authoritative async macOS 14+ ScreenCaptureKit authorization check/prompt.
+    /// Triggers the native macOS ScreenCaptureKit consent flow if not yet granted and caches
+    /// confirmation for the current process when granted.
+    public static func verifyScreenCaptureKitAccess() async -> Bool {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let ok = !content.displays.isEmpty || !content.windows.isEmpty
+            setSCKConfirmedAuthorized(ok)
+            return ok
+        } catch {
+            setSCKConfirmedAuthorized(false)
+            return isScreenRecordingAuthorized()
+        }
+    }
+
+    private static func setSCKConfirmedAuthorized(_ value: Bool) {
+        authLock.withLock {
+            sckConfirmedAuthorized = value
+        }
+    }
+
+    /// Non-prompting fallback probe: macOS redacts `kCGWindowName` on all regular windows owned
+    /// by other applications unless Screen Recording permission is actively granted to this process.
+    private static func canReadOtherAppWindowTitles() -> Bool {
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        guard let windowInfoList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return false
+        }
+        let ignoredOwners: Set<String> = ["Window Server", "Dock", "Control Center", "SystemUIServer", "Wallpaper", "Notification Center"]
+        for info in windowInfoList {
+            guard let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  ownerPID != myPID else {
+                continue
+            }
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? -1
+            guard layer == 0 else { continue }
+            let ownerName = (info[kCGWindowOwnerName as String] as? String) ?? ""
+            if ignoredOwners.contains(ownerName) { continue }
+            if let title = info[kCGWindowName as String] as? String,
+               !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Returns the on-screen Quartz frame of the frontmost app's primary window, if available.
     public static func frontmostWindowFrame() -> CGRect? {
         findFrontmostWindowDescriptor()?.frame
     }
 
-    /// Captures the frontmost app's active onscreen window as a downscaled JPEG snapshot.
+    /// Captures the frontmost app's active onscreen window as a downscaled JPEG snapshot via
+    /// modern ScreenCaptureKit (`SCScreenshotManager`).
     /// Returns `nil` immediately if Screen Recording permission is not already authorized
     /// (never triggers an unexpected permission prompt).
     public static func captureFrontmostWindow(
@@ -163,11 +227,10 @@ public enum VisionScreenCapture {
         guard isScreenRecordingAuthorized() else { return nil }
         guard let target = findFrontmostWindowDescriptor() else { return nil }
 
-        guard let rawImage = CGWindowListCreateImage(
-            target.frame,
-            .optionIncludingWindow,
-            target.windowID,
-            [.boundsIgnoreFraming, .bestResolution]
+        guard let rawImage = captureWindowImageViaScreenCaptureKit(
+            windowID: target.windowID,
+            fallbackBounds: target.frame,
+            maxDimension: maxDimension
         ) else {
             return nil
         }
@@ -194,6 +257,44 @@ public enum VisionScreenCapture {
             windowTitle: target.windowTitle,
             byteCount: jpegData.count
         )
+    }
+
+    private static func captureWindowImageViaScreenCaptureKit(
+        windowID: CGWindowID,
+        fallbackBounds: CGRect,
+        maxDimension: CGFloat
+    ) -> CGImage? {
+        final class ImageBox: @unchecked Sendable {
+            var image: CGImage?
+        }
+        let box = ImageBox()
+        let semaphore = DispatchSemaphore(value: 0)
+
+        Task.detached(priority: .userInitiated) {
+            defer { semaphore.signal() }
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                guard let scWindow = content.windows.first(where: { $0.windowID == windowID }) else {
+                    return
+                }
+                let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+                let config = SCStreamConfiguration()
+                let srcW = max(1.0, Double(scWindow.frame.width > 0 ? scWindow.frame.width : fallbackBounds.width))
+                let srcH = max(1.0, Double(scWindow.frame.height > 0 ? scWindow.frame.height : fallbackBounds.height))
+                let scale = min(2.0, Double(maxDimension) / max(srcW, srcH))
+                config.width = max(64, Int((srcW * scale).rounded()))
+                config.height = max(64, Int((srcH * scale).rounded()))
+                config.showsCursor = false
+                config.captureResolution = .best
+                box.image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                setSCKConfirmedAuthorized(true)
+            } catch {
+                box.image = nil
+            }
+        }
+
+        _ = semaphore.wait(timeout: .now() + 2.5)
+        return box.image
     }
 
     /// Decides whether the current Accessibility snapshot + user command warrants attaching a
