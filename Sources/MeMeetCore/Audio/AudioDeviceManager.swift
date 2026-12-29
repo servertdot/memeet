@@ -134,6 +134,31 @@ public enum AudioDeviceManager {
         return listInputDevices().first(where: { $0.uid == uid })?.id
     }
 
+    /// Returns true if the resolved input device (explicit `uid` or current System Default Input)
+    /// uses Bluetooth Classic / BLE transport (e.g. AirPods, Bluetooth headsets).
+    public static func isInputDeviceBluetooth(uid: String? = nil) -> Bool {
+        let resolvedID: AudioDeviceID
+        if let uid, !uid.isEmpty, let explicitID = deviceID(forUID: uid) {
+            resolvedID = explicitID
+        } else {
+            resolvedID = defaultInputDeviceID() ?? AudioDeviceID(kAudioObjectUnknown)
+        }
+        guard resolvedID != kAudioObjectUnknown else { return false }
+
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(resolvedID, &addr, 0, nil, &size, &transport) == noErr else {
+            return false
+        }
+        return transport == kAudioDeviceTransportTypeBluetooth
+            || transport == kAudioDeviceTransportTypeBluetoothLE
+    }
+
     public static func listRunningAppsForAudioFilter() -> [RunningAudioApp] {
         let ownPID = getpid()
         let ownBundleId = Bundle.main.bundleIdentifier

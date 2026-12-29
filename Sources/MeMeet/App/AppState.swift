@@ -900,6 +900,7 @@ final class AppState: ObservableObject {
     let meetingOverlayController = MeetingOverlayController()
     var permissionTimer: Timer?
     var micConnectingGraceWorkItem: DispatchWorkItem?
+    var micConnectingTimeoutWorkItem: DispatchWorkItem?
     var micHasReceivedAudioInCurrentSession: Bool = false
     var pendingMicReadyCue: EarconCue?
     var pendingMicReadyDuckVolume: Float?
@@ -1353,25 +1354,55 @@ final class AppState: ObservableObject {
 
     func beginMicWarmup(startCue: EarconCue, duckVolume: Float?) {
         micConnectingGraceWorkItem?.cancel()
+        micConnectingTimeoutWorkItem?.cancel()
         micHasReceivedAudioInCurrentSession = false
         pendingMicReadyCue = startCue
         pendingMicReadyDuckVolume = duckVolume
-        isMicConnecting = false
 
-        // Show subtle loading indicator ONLY if audio takes > 130 ms (e.g. AirPods HFP handshake).
-        // On built-in MacBook / USB mics the first buffer arrives in ~20–40 ms, so the spinner never flashes.
-        let grace = DispatchWorkItem { [weak self] in
-            guard let self, !self.micHasReceivedAudioInCurrentSession else { return }
-            guard self.dictationPhase == .recording || self.isLiveActionActive else { return }
-            self.isMicConnecting = true
+        let explicitUID = selectedMicUID.isEmpty ? nil : selectedMicUID
+        let isBluetooth = AudioDeviceManager.isInputDeviceBluetooth(uid: explicitUID)
+
+        if isBluetooth {
+            // Immediately show clean connecting spinner on AirPods/Bluetooth (never flash waveform first!)
+            isMicConnecting = true
+        } else {
+            // Built-in / USB mic starts in ~20ms; stay straight in waveform and only show spinner if stalled > 250ms
+            isMicConnecting = false
+            let grace = DispatchWorkItem { [weak self] in
+                guard let self, !self.micHasReceivedAudioInCurrentSession else { return }
+                guard self.dictationPhase == .recording || self.isLiveActionActive else { return }
+                self.isMicConnecting = true
+            }
+            micConnectingGraceWorkItem = grace
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: grace)
         }
-        micConnectingGraceWorkItem = grace
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.13, execute: grace)
+
+        // Hard safety timeout: never leave the HUD spinning forever if Bluetooth mic fails to deliver audio
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, !self.micHasReceivedAudioInCurrentSession else { return }
+            if self.dictationPhase == .recording {
+                self.cancelDictation()
+                self.showHUDToast(
+                    self.tr("Microphone did not respond — check AirPods / input device", ru: "Микрофон не ответил — проверьте AirPods или устройство ввода"),
+                    icon: "exclamationmark.triangle.fill"
+                )
+            } else if self.isLiveActionActive {
+                self.stopLiveActionMode(reason: .error("Microphone timeout"))
+                self.showHUDToast(
+                    self.tr("Microphone did not respond — check AirPods / input device", ru: "Микрофон не ответил — проверьте AirPods или устройство ввода"),
+                    icon: "exclamationmark.triangle.fill"
+                )
+            }
+        }
+        micConnectingTimeoutWorkItem = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: timeout)
     }
 
     func markMicAudioReady() {
         micConnectingGraceWorkItem?.cancel()
         micConnectingGraceWorkItem = nil
+        micConnectingTimeoutWorkItem?.cancel()
+        micConnectingTimeoutWorkItem = nil
         micHasReceivedAudioInCurrentSession = true
         if isMicConnecting {
             isMicConnecting = false
@@ -1395,6 +1426,8 @@ final class AppState: ObservableObject {
     func cancelMicWarmup() {
         micConnectingGraceWorkItem?.cancel()
         micConnectingGraceWorkItem = nil
+        micConnectingTimeoutWorkItem?.cancel()
+        micConnectingTimeoutWorkItem = nil
         micHasReceivedAudioInCurrentSession = false
         pendingMicReadyCue = nil
         pendingMicReadyDuckVolume = nil
