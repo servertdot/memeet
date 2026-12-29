@@ -48,6 +48,9 @@ public final class MicCapture: @unchecked Sendable {
     private var activeInputSampleRate: Double = 0
     private var activeInputChannels: AVAudioChannelCount = 0
     private var recentRebuildTimestamps: [TimeInterval] = []
+    private var startGeneration: UInt64 = 0
+    private let firstBufferLock = NSLock()
+    private var hasEmittedFirstBufferForSession = false
     private let fftLog2n: vDSP_Length = 8 // 256-point FFT @ 16 kHz -> 62.5 Hz per bin
     private var fftSetup: FFTSetup?
 
@@ -90,6 +93,9 @@ public final class MicCapture: @unchecked Sendable {
 
     public var onAudioChunk: (([Float]) -> Void)?
     public var onWaveformBars: (([Float]) -> Void)?
+    /// Fired once per `start()`/`startAsync()` session at the exact moment the first real
+    /// non-empty audio buffer arrives from the hardware tap (e.g. after AirPods HFP handshake finishes).
+    public var onFirstAudioBuffer: (() -> Void)?
 
     public init() {
         self.fftSetup = vDSP_create_fftsetup(fftLog2n, FFTRadix(kFFTRadix2))
@@ -124,6 +130,8 @@ public final class MicCapture: @unchecked Sendable {
     public func start() throws {
         try controlQueue.sync {
             if shouldBeRunning && engine.isRunning { return }
+            startGeneration &+= 1
+            resetFirstBufferFlag()
             shouldBeRunning = true
             installRouteChangeObserversLocked()
             do {
@@ -136,13 +144,72 @@ public final class MicCapture: @unchecked Sendable {
         }
     }
 
+    /// Starts microphone capture asynchronously off the calling thread so slow Bluetooth HFP/SCO
+    /// handshakes (e.g. AirPods Pro 2 taking 1–2s) NEVER freeze the UI thread.
+    /// Safe against `stop()` being called before startup finishes.
+    public func startAsync(completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
+        let token: UInt64 = firstBufferLock.withLock {
+            hasEmittedFirstBufferForSession = false
+            return 0
+        }
+        _ = token
+
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.startGeneration &+= 1
+            let myGen = self.startGeneration
+            if self.shouldBeRunning && self.engine.isRunning {
+                completion(.success(()))
+                return
+            }
+            self.resetFirstBufferFlag()
+            self.shouldBeRunning = true
+            self.installRouteChangeObserversLocked()
+            do {
+                try self.startEngineLocked()
+                // If `stop()` arrived while startEngineLocked was running, clean up immediately
+                guard self.shouldBeRunning, self.startGeneration == myGen else {
+                    self.removeRouteChangeObserversLocked()
+                    self.teardownEngineLocked()
+                    return
+                }
+                completion(.success(()))
+            } catch {
+                if self.startGeneration == myGen {
+                    self.shouldBeRunning = false
+                    self.removeRouteChangeObserversLocked()
+                }
+                completion(.failure(error))
+            }
+        }
+    }
+
+    private func resetFirstBufferFlag() {
+        firstBufferLock.withLock {
+            hasEmittedFirstBufferForSession = false
+        }
+    }
+
+    private func notifyFirstBufferIfNeeded() {
+        let shouldFire = firstBufferLock.withLock { () -> Bool in
+            if hasEmittedFirstBufferForSession { return false }
+            hasEmittedFirstBufferForSession = true
+            return true
+        }
+        if shouldFire {
+            onFirstAudioBuffer?()
+        }
+    }
+
     public func stop() {
         controlQueue.sync {
+            startGeneration &+= 1
             shouldBeRunning = false
             pendingRestartWorkItem?.cancel()
             pendingRestartWorkItem = nil
             removeRouteChangeObserversLocked()
             teardownEngineLocked()
+            resetFirstBufferFlag()
             activeInputDeviceID = kAudioObjectUnknown
             activeInputSampleRate = 0
             activeInputChannels = 0
@@ -317,6 +384,7 @@ public final class MicCapture: @unchecked Sendable {
             } else {
                 samples = rawSamples
             }
+            self.notifyFirstBufferIfNeeded()
             self.emitWaveform(samples: samples)
             self.onAudioChunk?(samples)
         }

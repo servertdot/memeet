@@ -511,6 +511,7 @@ final class AppState: ObservableObject {
         }
     }
     @Published var activeDictationIntent: DictationIntent = .dictate
+    @Published var isMicConnecting: Bool = false
     @Published var voiceCommandStatusText: String?
     @Published var voiceCommandSelectionChars: Int = 0
     @Published var voiceCommandCard: VoiceCommandResult? {
@@ -898,6 +899,10 @@ final class AppState: ObservableObject {
     let hudController = FloatingHUDController()
     let meetingOverlayController = MeetingOverlayController()
     var permissionTimer: Timer?
+    var micConnectingGraceWorkItem: DispatchWorkItem?
+    var micHasReceivedAudioInCurrentSession: Bool = false
+    var pendingMicReadyCue: EarconCue?
+    var pendingMicReadyDuckVolume: Float?
     var toastDismissWorkItem: DispatchWorkItem?
 
     static let liveLogQueue = DispatchQueue(label: "com.memeet.livelog", qos: .utility)
@@ -1344,6 +1349,58 @@ final class AppState: ObservableObject {
         showOnboardingWindow = true
     }
 
+    // MARK: - Mic Warmup / Bluetooth HFP Connecting State
+
+    func beginMicWarmup(startCue: EarconCue, duckVolume: Float?) {
+        micConnectingGraceWorkItem?.cancel()
+        micHasReceivedAudioInCurrentSession = false
+        pendingMicReadyCue = startCue
+        pendingMicReadyDuckVolume = duckVolume
+        isMicConnecting = false
+
+        // Show subtle loading indicator ONLY if audio takes > 130 ms (e.g. AirPods HFP handshake).
+        // On built-in MacBook / USB mics the first buffer arrives in ~20–40 ms, so the spinner never flashes.
+        let grace = DispatchWorkItem { [weak self] in
+            guard let self, !self.micHasReceivedAudioInCurrentSession else { return }
+            guard self.dictationPhase == .recording || self.isLiveActionActive else { return }
+            self.isMicConnecting = true
+        }
+        micConnectingGraceWorkItem = grace
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.13, execute: grace)
+    }
+
+    func markMicAudioReady() {
+        micConnectingGraceWorkItem?.cancel()
+        micConnectingGraceWorkItem = nil
+        micHasReceivedAudioInCurrentSession = true
+        if isMicConnecting {
+            isMicConnecting = false
+        }
+        guard dictationPhase == .recording || isLiveActionActive else {
+            pendingMicReadyCue = nil
+            pendingMicReadyDuckVolume = nil
+            return
+        }
+        if let cue = pendingMicReadyCue {
+            pendingMicReadyCue = nil
+            let shouldPlay = isLiveActionActive ? (earconsEnabled && liveActionSoundCuesEnabled) : earconsEnabled
+            EarconEngine.shared.play(cue, enabled: shouldPlay, volume: earconVolume)
+        }
+        if let duck = pendingMicReadyDuckVolume {
+            pendingMicReadyDuckVolume = nil
+            volumeDucker.duck(to: duck)
+        }
+    }
+
+    func cancelMicWarmup() {
+        micConnectingGraceWorkItem?.cancel()
+        micConnectingGraceWorkItem = nil
+        micHasReceivedAudioInCurrentSession = false
+        pendingMicReadyCue = nil
+        pendingMicReadyDuckVolume = nil
+        isMicConnecting = false
+    }
+
     // MARK: - Setup & Permissions
 
     func refreshPermissions() {
@@ -1480,6 +1537,12 @@ final class AppState: ObservableObject {
 
         micCapture.onWaveformBars = { [weak self] bars in
             self?.waveformBuffer.update(bars)
+        }
+
+        micCapture.onFirstAudioBuffer = { [weak self] in
+            DispatchQueue.main.async {
+                self?.markMicAudioReady()
+            }
         }
 
         let worker = asrWorker

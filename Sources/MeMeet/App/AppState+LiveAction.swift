@@ -306,33 +306,43 @@ extension AppState {
         }
         refreshLiveEchoCancellation(forceActiveCheck: true)
 
-        do {
-            micCapture.preferredDeviceUID = selectedMicUID.isEmpty ? nil : selectedMicUID
-            try micCapture.start()
-        } catch {
-            outputRouteDetector.stopObserving()
-            teardownLiveEchoCancellation()
-            liveControllerToken &+= 1
-            controller.stop(reason: .error(error.localizedDescription))
-            liveActionController = nil
-            liveActionPhase = .inactive
-            showHUDToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
-            return
-        }
-
-        EarconEngine.shared.play(.liveStart, enabled: earconsEnabled, volume: earconVolume)
-
-        if liveActionDuckVolumePercent < 99.5 {
-            volumeDucker.duck(to: Float(liveActionDuckVolumePercent / 100.0))
-        }
+        let targetLiveDuck: Float? = liveActionDuckVolumePercent < 99.5
+            ? Float(liveActionDuckVolumePercent / 100.0)
+            : nil
 
         controller.start()
         liveActionPhase = .listening
+        beginMicWarmup(startCue: .liveStart, duckVolume: targetLiveDuck)
 
         liveTickTimer?.invalidate()
         liveTickTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.liveActionController?.tick()
+            }
+        }
+
+        micCapture.preferredDeviceUID = selectedMicUID.isEmpty ? nil : selectedMicUID
+        micCapture.startAsync { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard self.liveControllerToken == token, self.isLiveActionActive else {
+                    if case .success = result {
+                        self.micCapture.stop()
+                    }
+                    return
+                }
+                if case .failure(let error) = result {
+                    self.cancelMicWarmup()
+                    self.liveTickTimer?.invalidate()
+                    self.liveTickTimer = nil
+                    self.outputRouteDetector.stopObserving()
+                    self.teardownLiveEchoCancellation()
+                    self.liveControllerToken &+= 1
+                    controller.stop(reason: .error(error.localizedDescription))
+                    self.liveActionController = nil
+                    self.liveActionPhase = .inactive
+                    self.showHUDToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
+                }
             }
         }
     }
@@ -343,6 +353,7 @@ extension AppState {
         isTearingDownLiveMode = true
         defer { isTearingDownLiveMode = false }
 
+        cancelMicWarmup()
         liveTickTimer?.invalidate()
         liveTickTimer = nil
         liveControllerToken &+= 1

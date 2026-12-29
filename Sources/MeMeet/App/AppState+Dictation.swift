@@ -191,26 +191,40 @@ extension AppState {
             captureAudioMaxSamples: captureAudioMaxSamples
         )
 
-        do {
-            micCapture.preferredDeviceUID = selectedMicUID.isEmpty ? nil : selectedMicUID
-            micCapture.audioPreprocessor = nil
-            try micCapture.start()
-            EarconEngine.shared.play(.dictationStart, enabled: earconsEnabled, volume: earconVolume)
-            if dictationDuckVolumePercent < 99.5 {
-                volumeDucker.duck(to: Float(dictationDuckVolumePercent / 100.0))
+        micCapture.preferredDeviceUID = selectedMicUID.isEmpty ? nil : selectedMicUID
+        micCapture.audioPreprocessor = nil
+        let targetDuck: Float? = dictationDuckVolumePercent < 99.5
+            ? Float(dictationDuckVolumePercent / 100.0)
+            : nil
+        beginMicWarmup(startCue: .dictationStart, duckVolume: targetDuck)
+        if trackSelection {
+            startVoiceCommandSelectionPolling()
+        }
+
+        // Start asynchronously off @MainActor so AirPods Pro 2 Bluetooth HFP negotiation (1–2s)
+        // never freezes the HUD. Tactile start click + ducking trigger the exact millisecond
+        // the first live audio frame arrives.
+        micCapture.startAsync { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard self.activeSessionGeneration == gen, self.dictationPhase == .recording else {
+                    if case .success = result {
+                        self.micCapture.stop()
+                    }
+                    return
+                }
+                if case .failure(let error) = result {
+                    self.cancelMicWarmup()
+                    self.stopVoiceCommandSelectionPolling()
+                    self.volumeDucker.restore()
+                    self.dictationPhase = .idle
+                    self.activeDictationIntent = .dictate
+                    self.activeDictationUsesWhisperHTTP = false
+                    self.voiceCommandSelectionChars = 0
+                    self.hudController.hide()
+                    self.showHUDToast(error.localizedDescription)
+                }
             }
-            if trackSelection {
-                startVoiceCommandSelectionPolling()
-            }
-        } catch {
-            stopVoiceCommandSelectionPolling()
-            volumeDucker.restore()
-            dictationPhase = .idle
-            activeDictationIntent = .dictate
-            activeDictationUsesWhisperHTTP = false
-            voiceCommandSelectionChars = 0
-            hudController.hide()
-            showHUDToast(error.localizedDescription)
         }
     }
 
@@ -249,6 +263,7 @@ extension AppState {
 
     func cancelDictation() {
         guard dictationPhase != .idle else { return }
+        cancelMicWarmup()
         stopVoiceCommandSelectionPolling()
         activeSessionGeneration &+= 1
         micCapture.stop()
@@ -268,6 +283,13 @@ extension AppState {
 
     func finishDictation() {
         guard dictationPhase == .recording else { return }
+        let neverReceivedAudio = !micHasReceivedAudioInCurrentSession
+        cancelMicWarmup()
+        if neverReceivedAudio {
+            // User released Push-to-Talk or finished before Bluetooth mic even connected; cancel cleanly
+            cancelDictation()
+            return
+        }
         stopVoiceCommandSelectionPolling()
         dictationPhase = .finalizing
         let useWhisperHTTP = activeDictationUsesWhisperHTTP

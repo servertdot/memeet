@@ -179,6 +179,7 @@ struct FloatingHUDView: View {
         .padding(.bottom, 4)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .animation(.spring(response: 0.22, dampingFraction: 0.86), value: appState.dictationPhase)
+        .animation(.spring(response: 0.20, dampingFraction: 0.86), value: appState.isMicConnecting)
         .animation(.spring(response: 0.22, dampingFraction: 0.86), value: appState.liveActionPhase)
         .animation(.easeOut(duration: 0.16), value: appState.liveActionHistory.last?.id)
         .animation(.easeOut(duration: 0.14), value: appState.liveDisplayText.isEmpty)
@@ -786,17 +787,33 @@ struct FloatingHUDView: View {
             }
             .fixedSize()
 
-            // Compact live 120Hz waveform (coral/red while listening, amber while holding, blue while processing/acting)
-            SmoothWaveformCanvas(
-                buffer: appState.waveformBuffer,
-                isFinalizing: isBusy,
-                barColor: accentColor
-            )
-            .frame(width: 36, height: 16)
-            .fixedSize()
+            // Compact live 120Hz waveform — or crisp mini spinner while Bluetooth mic (AirPods) connects
+            if appState.isMicConnecting {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(accentColor)
+                    .frame(width: 18, height: 16)
+                    .fixedSize()
+            } else {
+                SmoothWaveformCanvas(
+                    buffer: appState.waveformBuffer,
+                    isFinalizing: isBusy,
+                    barColor: accentColor
+                )
+                .frame(width: 36, height: 16)
+                .fixedSize()
+            }
 
             // Concise phase-specific status
-            liveActionStatusView(for: phase)
+            if appState.isMicConnecting {
+                Text(appState.tr("Connecting mic…", ru: "Подключаю микрофон…"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.76))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            } else {
+                liveActionStatusView(for: phase)
+            }
 
             // Right-side controls: Release (when holding), Stop current action (when busy) + Exit Live Mode (always)
             HStack(spacing: 5) {
@@ -974,7 +991,34 @@ struct FloatingHUDView: View {
                 .padding(.trailing, 5)
             }
 
-            if commandMode && appState.dictationPhase == .finalizing, let status = appState.voiceCommandStatusText {
+            if appState.dictationPhase == .recording && appState.isMicConnecting {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(barColor)
+                    Text(appState.tr("Connecting…", ru: "Микрофон…"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.78))
+                        .lineLimit(1)
+                }
+                .padding(.leading, commandMode ? 2 : 10)
+                .padding(.trailing, showControls ? 9 : 11)
+
+                if showControls {
+                    Button {
+                        appState.cancelDictation()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.55))
+                            .frame(width: 14, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(appState.tr("Cancel", ru: "Отменить"))
+                    .padding(.trailing, 8)
+                }
+            } else if commandMode && appState.dictationPhase == .finalizing, let status = appState.voiceCommandStatusText {
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.mini)
