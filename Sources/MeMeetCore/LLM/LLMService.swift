@@ -29,6 +29,8 @@ public enum LLMError: LocalizedError {
     }
 }
 
+public typealias LLMServiceError = LLMError
+
 public struct LLMUsageStats: Equatable, Sendable {
     public let inputTokens: Int
     public let outputTokens: Int
@@ -65,6 +67,14 @@ public struct LLMChatResponse: Equatable, Sendable {
         self.text = text
         self.usage = usage
     }
+}
+
+public typealias LLMTextResult = LLMChatResponse
+
+public enum SSEChunkResult: Equatable, Sendable {
+    case delta(String)
+    case done
+    case ignore
 }
 
 public struct SystemPromptBlock: Equatable, Sendable {
@@ -199,21 +209,11 @@ public final class LLMService: @unchecked Sendable {
         return trimmed.isEmpty ? text : trimmed
     }
 
-    /// Generates structured meeting notes (Summary, Decisions, Action Items, Open Questions) from speaker-labeled segments.
-    public func generateMeetingSummary(
+    private static func buildMeetingSummaryPrompts(
         title: String,
         contextHint: String,
-        segments: [MeetingSegment],
-        config: LLMConfiguration,
-        apiKey: String
-    ) async throws -> String {
-        guard config.meetingSummaryMode != .off else {
-            throw LLMError.disabled
-        }
-        guard !segments.isEmpty else {
-            throw LLMError.emptyResponse
-        }
-
+        segments: [MeetingSegment]
+    ) -> (system: String, user: String) {
         let transcript = segments.map { seg in
             "[\(Self.formatTimestamp(seg.startSec))] \(seg.speakerLabel): \(seg.displayText)"
         }.joined(separator: "\n")
@@ -235,16 +235,75 @@ public final class LLMService: @unchecked Sendable {
             user += "Context / participants: \(contextHint)\n"
         }
         user += "\nTranscript:\n\(transcript)"
+        return (system, user)
+    }
+
+    /// Generates structured meeting notes (Summary, Decisions, Action Items, Open Questions) from speaker-labeled segments.
+    public func generateMeetingSummary(
+        title: String,
+        contextHint: String,
+        segments: [MeetingSegment],
+        config: LLMConfiguration,
+        apiKey: String
+    ) async throws -> String {
+        guard config.meetingSummaryMode != .off else {
+            throw LLMError.disabled
+        }
+        guard !segments.isEmpty else {
+            throw LLMError.emptyResponse
+        }
+
+        let prompts = Self.buildMeetingSummaryPrompts(
+            title: title,
+            contextHint: contextHint,
+            segments: segments
+        )
 
         return try await complete(
             mode: config.meetingSummaryMode,
             config: config,
             apiKey: apiKey,
-            systemPrompt: system,
-            userPrompt: user,
+            systemPrompt: prompts.system,
+            userPrompt: prompts.user,
             temperature: 0.25,
             maxTokens: 4096
         )
+    }
+
+    /// Streaming variant of meeting summary generation using SSE.
+    public func summarizeMeetingStreaming(
+        meetingTitle: String,
+        contextHint: String,
+        segments: [MeetingSegment],
+        config: LLMConfiguration,
+        apiKey: String?,
+        onDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> String {
+        guard config.meetingSummaryMode != .off else {
+            throw LLMError.disabled
+        }
+        guard !segments.isEmpty else {
+            throw LLMError.emptyResponse
+        }
+
+        let prompts = Self.buildMeetingSummaryPrompts(
+            title: meetingTitle,
+            contextHint: contextHint,
+            segments: segments
+        )
+
+        let result = try await streamTurnsWithUsage(
+            mode: config.meetingSummaryMode,
+            config: config,
+            apiKey: apiKey ?? "",
+            systemBlocks: [SystemPromptBlock(text: prompts.system, cacheable: false)],
+            turns: [(role: "user", content: prompts.user)],
+            temperature: 0.25,
+            maxTokens: 4096,
+            cacheOptions: .none,
+            onDelta: onDelta
+        )
+        return result.text
     }
 
     /// Multi-turn chat about a meeting's transcript, summary, and notes using the user's configured LLM.
@@ -325,6 +384,193 @@ public final class LLMService: @unchecked Sendable {
             maxTokens: 2048,
             cacheOptions: cacheOptions
         )
+    }
+
+    /// Streaming multi-turn chat about a single meeting, reusing the prompt-cached system/context/history structure.
+    public func chatAboutMeetingStreaming(
+        meetingTitle: String,
+        contextHint: String,
+        summaryMarkdown: String,
+        segments: [MeetingSegment],
+        history: [MeetingChatMessage],
+        question: String,
+        config: LLMConfiguration,
+        apiKey: String?,
+        onDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> LLMTextResult {
+        let mode: LLMProcessingMode = config.meetingSummaryMode != .off
+            ? config.meetingSummaryMode
+            : config.dictationMode
+        guard mode != .off else {
+            throw LLMError.disabled
+        }
+
+        let systemBlocks = Self.buildMeetingChatSystemBlocks(
+            title: meetingTitle,
+            contextHint: contextHint,
+            summaryMarkdown: summaryMarkdown,
+            segments: segments,
+            isLiveRecording: false
+        )
+
+        var rawTurns: [(role: String, content: String)] = history.map { (role: $0.role.rawValue, content: $0.text) }
+        let cleanQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanQuestion.isEmpty {
+            let alreadyTrailingUser = history.last.map {
+                $0.role == .user && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == cleanQuestion
+            } ?? false
+            if !alreadyTrailingUser {
+                rawTurns.append((role: "user", content: cleanQuestion))
+            }
+        }
+
+        let turns = Self.prepareNormalizedTurns(
+            rawTurns,
+            maxTurns: Self.defaultChatMaxTurns,
+            trimBatch: Self.defaultChatTrimBatch
+        )
+        guard !turns.isEmpty else {
+            throw LLMError.emptyResponse
+        }
+
+        let meetingId = history.first(where: { $0.meetingId > 0 })?.meetingId
+        let cacheOptions = PromptCacheOptions(
+            cacheKey: Self.meetingCacheKey(meetingId: meetingId, title: meetingTitle),
+            cacheConversationTail: true
+        )
+
+        return try await streamTurnsWithUsage(
+            mode: mode,
+            config: config,
+            apiKey: apiKey ?? "",
+            systemBlocks: systemBlocks,
+            turns: turns,
+            temperature: 0.3,
+            maxTokens: 2048,
+            cacheOptions: cacheOptions,
+            onDelta: onDelta
+        )
+    }
+
+    /// Streaming cross-meeting Q&A grounded in retrieved meeting summaries, speaker excerpts, dates, and catalog.
+    public func chatAcrossAllMeetingsStreaming(
+        question: String,
+        retrievedMeetings: [RetrievedMeetingContext],
+        catalog: [MeetingCatalogItem],
+        history: [GlobalChatMessage],
+        config: LLMConfiguration,
+        apiKey: String?,
+        onDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> LLMTextResult {
+        let mode: LLMProcessingMode = config.meetingSummaryMode != .off
+            ? config.meetingSummaryMode
+            : config.dictationMode
+        guard mode != .off else {
+            throw LLMError.disabled
+        }
+
+        let systemBlocks = Self.buildGlobalMeetingsChatSystemBlocks(
+            retrievedMeetings: retrievedMeetings,
+            catalog: catalog
+        )
+
+        var rawTurns: [(role: String, content: String)] = history.map { (role: $0.role.rawValue, content: $0.text) }
+        let cleanQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanQuestion.isEmpty {
+            let alreadyTrailingUser = history.last.map {
+                $0.role == .user && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == cleanQuestion
+            } ?? false
+            if !alreadyTrailingUser {
+                rawTurns.append((role: "user", content: cleanQuestion))
+            }
+        }
+
+        let turns = Self.prepareNormalizedTurns(
+            rawTurns,
+            maxTurns: Self.defaultChatMaxTurns,
+            trimBatch: Self.defaultChatTrimBatch
+        )
+        guard !turns.isEmpty else {
+            throw LLMError.emptyResponse
+        }
+
+        let cacheOptions = PromptCacheOptions(
+            cacheKey: "memeet-global-meetings-chat",
+            cacheConversationTail: true
+        )
+
+        return try await streamTurnsWithUsage(
+            mode: mode,
+            config: config,
+            apiKey: apiKey ?? "",
+            systemBlocks: systemBlocks,
+            turns: turns,
+            temperature: 0.3,
+            maxTokens: 2048,
+            cacheOptions: cacheOptions,
+            onDelta: onDelta
+        )
+    }
+
+    /// Builds prefix-stable system prompt blocks for cross-meeting global Q&A.
+    public static func buildGlobalMeetingsChatSystemBlocks(
+        retrievedMeetings: [RetrievedMeetingContext],
+        catalog: [MeetingCatalogItem]
+    ) -> [SystemPromptBlock] {
+        let instructions = """
+        You are a helpful AI assistant inside MeMeet that answers questions across all of the user's recorded meetings.
+        Rules:
+        1. Reply concisely and clearly in the language of the user's question, using clean Markdown formatting.
+        2. Ground every answer strictly in the provided meeting summaries, speaker excerpts, dates, and catalog. Never fabricate decisions, action items, owners, dates, or quotes.
+        3. Whenever you reference a decision, action item, quote, or fact from a meeting, cite the exact meeting title and date (e.g. **"Sprint Planning" (2026-04-12 14:00)**).
+        4. If the answer cannot be found in the provided meetings, say so honestly instead of guessing.
+        """
+
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+
+        var contextSections: [String] = []
+        if !retrievedMeetings.isEmpty {
+            var block = "=== RETRIEVED RELEVANT MEETINGS ===\n"
+            for ctx in retrievedMeetings {
+                let dateStr = df.string(from: ctx.startedAt)
+                block += "\n[Meeting #\(ctx.meetingId)] \(ctx.title) | Date: \(dateStr)"
+                if !ctx.speakers.isEmpty {
+                    block += " | Speakers: \(ctx.speakers.joined(separator: ", "))"
+                }
+                block += "\n"
+                let cleanSummary = ctx.summaryMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanSummary.isEmpty {
+                    block += "Summary:\n\(cleanSummary)\n"
+                }
+                if !ctx.excerpts.isEmpty {
+                    block += "Speaker excerpts:\n\(ctx.excerpts.joined(separator: "\n"))\n"
+                }
+            }
+            contextSections.append(block.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
+        if !catalog.isEmpty {
+            let loadedIds = Set(retrievedMeetings.map(\.meetingId))
+            let otherItems = catalog.filter { !loadedIds.contains($0.id) }
+            let catalogItems = otherItems.isEmpty ? catalog : otherItems
+            var catalogBlock = "=== RECORDED MEETINGS CATALOG ===\n"
+            for item in catalogItems {
+                let spk = item.speakers.isEmpty ? "" : " · Speakers: \(item.speakers.joined(separator: ", "))"
+                catalogBlock += "- #\(item.id): \(item.title) (\(item.dateLabel))\(spk)\n"
+            }
+            contextSections.append(catalogBlock.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
+        if contextSections.isEmpty {
+            contextSections.append("=== RECORDED MEETINGS ===\nNo recorded meetings are currently available.")
+        }
+
+        return [
+            SystemPromptBlock(text: instructions, cacheable: true),
+            SystemPromptBlock(text: contextSections.joined(separator: "\n\n"), cacheable: true)
+        ]
     }
 
     /// Builds prefix-stable system prompt blocks for meeting chat:
@@ -425,12 +671,21 @@ public final class LLMService: @unchecked Sendable {
         maxTurns: Int = LLMService.defaultChatMaxTurns,
         trimBatch: Int = LLMService.defaultChatTrimBatch
     ) -> [(role: String, content: String)] {
+        let rawTurns = history.map { (role: $0.role.rawValue, content: $0.text) }
+        return prepareNormalizedTurns(rawTurns, maxTurns: maxTurns, trimBatch: trimBatch)
+    }
+
+    private static func prepareNormalizedTurns(
+        _ rawTurns: [(role: String, content: String)],
+        maxTurns: Int = LLMService.defaultChatMaxTurns,
+        trimBatch: Int = LLMService.defaultChatTrimBatch
+    ) -> [(role: String, content: String)] {
         var normalized: [(role: String, content: String)] = []
 
-        for msg in history {
-            let text = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for msg in rawTurns {
+            let text = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
-            let role = msg.role.rawValue
+            let role = msg.role
 
             // Anthropic and Gemini require conversations to begin with a user turn
             if normalized.isEmpty && role != "user" {
@@ -855,7 +1110,9 @@ public final class LLMService: @unchecked Sendable {
         apiKey: String,
         referenceDate: Date = Date(),
         liveSessionHistory: [LiveActionHistoryEntry] = [],
-        isLiveActionMode: Bool = false
+        isLiveActionMode: Bool = false,
+        visionSnapshot: VisionWindowSnapshot? = nil,
+        visionFallbackEnabled: Bool = false
     ) async throws -> AgentTurnDirective {
         let mode = config.voiceCommandMode
         guard mode != .off else {
@@ -866,6 +1123,7 @@ public final class LLMService: @unchecked Sendable {
             throw LLMError.emptyResponse
         }
 
+        let effectiveVisionEnabled = visionFallbackEnabled || visionSnapshot != nil
         let systemPrompt = buildMultiStepAgentSystemPrompt(
             stepIndex: stepIndex,
             maxSteps: maxSteps,
@@ -876,12 +1134,14 @@ public final class LLMService: @unchecked Sendable {
             availableMCPTools: availableMCPTools,
             referenceDate: referenceDate,
             liveSessionHistory: liveSessionHistory,
-            isLiveActionMode: isLiveActionMode
+            isLiveActionMode: isLiveActionMode,
+            visionFallbackEnabled: effectiveVisionEnabled
         )
         let userPrompt = buildMultiStepAgentUserPrompt(
             goal: cleanGoal,
             history: history,
-            uiSnapshot: uiSnapshot
+            uiSnapshot: uiSnapshot,
+            visionSnapshot: visionSnapshot
         )
 
         let reply = try await complete(
@@ -892,7 +1152,8 @@ public final class LLMService: @unchecked Sendable {
             userPrompt: userPrompt,
             temperature: 0.15,
             maxTokens: 768,
-            disableThinking: true
+            disableThinking: true,
+            visionSnapshot: visionSnapshot
         )
 
         let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -917,7 +1178,8 @@ public final class LLMService: @unchecked Sendable {
         availableMCPTools: [MCPToolDescriptor],
         referenceDate: Date,
         liveSessionHistory: [LiveActionHistoryEntry] = [],
-        isLiveActionMode: Bool = false
+        isLiveActionMode: Bool = false,
+        visionFallbackEnabled: Bool = false
     ) -> String {
         var system = """
         You are MeMeet Multi-Step macOS Agent operating in an Observe → Act → Verify loop.
@@ -966,6 +1228,14 @@ public final class LLMService: @unchecked Sendable {
             system += "\n\n\(toolsBlock)"
         }
 
+        if visionFallbackEnabled {
+            system += "\n\n" + """
+            VISION FALLBACK TOOLS (optional visual interaction for canvas/WebView/unlabeled UIs):
+            - click_screen_point: {"x": 0.0..1.0, "y": 0.0..1.0, "label": "<optional target description>", "double_click": false, "right_click": false} — click a normalized point relative to the active window screenshot (0.0,0.0 = top-left; 1.0,1.0 = bottom-right). Prefer `click_ui_element` when an Accessibility element ID exists; use `click_screen_point` when the target is only visible in the screenshot.
+            - inspect_screen_vision: {} — capture a fresh screenshot of the frontmost window to inspect visually on the next step when Accessibility elements are missing or insufficient.
+            """
+        }
+
         let liveHistoryBlock = Self.formatLiveSessionHistory(liveSessionHistory)
         if !liveHistoryBlock.isEmpty {
             system += "\n\n\(liveHistoryBlock)"
@@ -986,7 +1256,8 @@ public final class LLMService: @unchecked Sendable {
     private func buildMultiStepAgentUserPrompt(
         goal: String,
         history: [AgentStepRecord],
-        uiSnapshot: UIInspectionSnapshot
+        uiSnapshot: UIInspectionSnapshot,
+        visionSnapshot: VisionWindowSnapshot? = nil
     ) -> String {
         var parts: [String] = []
         parts.append("Goal: \(goal)")
@@ -996,6 +1267,12 @@ public final class LLMService: @unchecked Sendable {
             if !uiSnapshot.appName.isEmpty { meta.append("App: \(uiSnapshot.appName)") }
             if !uiSnapshot.windowTitle.isEmpty { meta.append("Window: \(uiSnapshot.windowTitle)") }
             parts.append("Frontmost context: \(meta.joined(separator: " | "))")
+        }
+
+        if let visionSnapshot {
+            parts.append(
+                "Attached screenshot: frontmost window of \(visionSnapshot.appName) (\(visionSnapshot.imageWidth)x\(visionSnapshot.imageHeight) px). Normalized coordinates (x, y) in [0.0, 1.0] map from top-left (0.0, 0.0) to bottom-right (1.0, 1.0) of this window."
+            )
         }
 
         if history.isEmpty {
@@ -1026,6 +1303,243 @@ public final class LLMService: @unchecked Sendable {
         return reply.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    // MARK: - Multimodal Vision & SSE Streaming Helpers
+
+    /// Builds a provider-specific multimodal user message attaching a JPEG window screenshot.
+    public static func buildVisionUserMessagePayload(
+        text: String,
+        snapshot: VisionWindowSnapshot,
+        provider: CloudLLMProvider,
+        isLocal: Bool
+    ) -> [String: Any] {
+        if isLocal || provider == .openAICompatible {
+            return [
+                "role": "user",
+                "content": [
+                    ["type": "text", "text": text],
+                    [
+                        "type": "image_url",
+                        "image_url": [
+                            "url": "data:image/jpeg;base64,\(snapshot.base64JPEG)",
+                            "detail": "high"
+                        ]
+                    ]
+                ]
+            ]
+        }
+
+        switch provider {
+        case .openAICompatible:
+            return [
+                "role": "user",
+                "content": [
+                    ["type": "text", "text": text],
+                    [
+                        "type": "image_url",
+                        "image_url": [
+                            "url": "data:image/jpeg;base64,\(snapshot.base64JPEG)",
+                            "detail": "high"
+                        ]
+                    ]
+                ]
+            ]
+        case .anthropic:
+            return [
+                "role": "user",
+                "content": [
+                    [
+                        "type": "image",
+                        "source": [
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": snapshot.base64JPEG
+                        ]
+                    ],
+                    ["type": "text", "text": text]
+                ]
+            ]
+        case .gemini:
+            return [
+                "role": "user",
+                "parts": [
+                    ["text": text],
+                    [
+                        "inlineData": [
+                            "mimeType": "image/jpeg",
+                            "data": snapshot.base64JPEG
+                        ]
+                    ]
+                ]
+            ]
+        }
+    }
+
+    /// Parses a single Server-Sent Events (SSE) line across OpenAI-compatible/local, Anthropic, and Gemini providers.
+    public static func parseSSELine(
+        _ line: String,
+        provider: CloudLLMProvider,
+        isLocal: Bool
+    ) -> SSEChunkResult {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .ignore }
+        if trimmed.hasPrefix(":") || trimmed.hasPrefix("event:") || trimmed.hasPrefix("id:") || trimmed.hasPrefix("retry:") {
+            return .ignore
+        }
+        guard trimmed.hasPrefix("data:") else {
+            return .ignore
+        }
+
+        let payload = trimmed.dropFirst("data:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !payload.isEmpty else { return .ignore }
+        if payload == "[DONE]" {
+            return .done
+        }
+
+        guard let data = payload.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .ignore
+        }
+
+        if isLocal || provider == .openAICompatible {
+            guard let choices = json["choices"] as? [[String: Any]],
+                  let first = choices.first,
+                  let delta = first["delta"] as? [String: Any] else {
+                return .ignore
+            }
+            if let content = delta["content"] as? String {
+                return content.isEmpty ? .ignore : .delta(content)
+            }
+            if let parts = delta["content"] as? [[String: Any]] {
+                let text = parts.compactMap { part -> String? in
+                    let type = part["type"] as? String
+                    if type == nil || type == "text" || type == "output_text" {
+                        return part["text"] as? String
+                    }
+                    return nil
+                }.joined()
+                return text.isEmpty ? .ignore : .delta(text)
+            }
+            return .ignore
+        }
+
+        switch provider {
+        case .openAICompatible:
+            return .ignore
+        case .anthropic:
+            guard let eventType = json["type"] as? String else { return .ignore }
+            if eventType == "message_stop" {
+                return .done
+            }
+            if eventType == "content_block_delta",
+               let delta = json["delta"] as? [String: Any] {
+                let deltaType = delta["type"] as? String
+                if deltaType == nil || deltaType == "text_delta",
+                   let text = delta["text"] as? String, !text.isEmpty {
+                    return .delta(text)
+                }
+            }
+            return .ignore
+        case .gemini:
+            guard let candidates = json["candidates"] as? [[String: Any]],
+                  let first = candidates.first,
+                  let content = first["content"] as? [String: Any],
+                  let parts = content["parts"] as? [[String: Any]] else {
+                return .ignore
+            }
+            let text = parts.compactMap { part -> String? in
+                if (part["thought"] as? Bool) == true { return nil }
+                return part["text"] as? String
+            }.joined()
+            return text.isEmpty ? .ignore : .delta(text)
+        }
+    }
+
+    private struct StreamingUsageAccumulator {
+        var inputTokens: Int = 0
+        var outputTokens: Int = 0
+        var cachedInputTokens: Int = 0
+        var cacheWriteTokens: Int = 0
+
+        mutating func ingest(line: String, provider: CloudLLMProvider, isLocal: Bool) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("data:") else { return }
+            let payload = trimmed.dropFirst("data:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !payload.isEmpty, payload != "[DONE]",
+                  let data = payload.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return
+            }
+
+            if isLocal || provider == .openAICompatible {
+                if let stats = LLMService.parseOpenAIUsage(from: json["usage"] as? [String: Any]) {
+                    inputTokens = stats.inputTokens
+                    outputTokens = stats.outputTokens
+                    cachedInputTokens = stats.cachedInputTokens
+                    cacheWriteTokens = stats.cacheWriteTokens
+                }
+                return
+            }
+
+            switch provider {
+            case .openAICompatible:
+                break
+            case .anthropic:
+                let eventType = json["type"] as? String
+                if eventType == "message_start",
+                   let message = json["message"] as? [String: Any],
+                   let usage = message["usage"] as? [String: Any] {
+                    let uncached = (usage["input_tokens"] as? Int) ?? 0
+                    let cacheWrite = (usage["cache_creation_input_tokens"] as? Int) ?? 0
+                    let cacheRead = (usage["cache_read_input_tokens"] as? Int) ?? 0
+                    inputTokens = uncached + cacheWrite + cacheRead
+                    cacheWriteTokens = cacheWrite
+                    cachedInputTokens = cacheRead
+                    if let out = usage["output_tokens"] as? Int {
+                        outputTokens = max(outputTokens, out)
+                    }
+                } else if eventType == "message_delta",
+                          let usage = json["usage"] as? [String: Any],
+                          let out = usage["output_tokens"] as? Int {
+                    outputTokens = max(outputTokens, out)
+                }
+            case .gemini:
+                if let usage = json["usageMetadata"] as? [String: Any] {
+                    if let inp = usage["promptTokenCount"] as? Int { inputTokens = inp }
+                    if let out = usage["candidatesTokenCount"] as? Int { outputTokens = out }
+                    if let cached = usage["cachedContentTokenCount"] as? Int { cachedInputTokens = cached }
+                }
+            }
+        }
+
+        func build() -> LLMUsageStats? {
+            let stats = LLMUsageStats(
+                inputTokens: inputTokens,
+                outputTokens: outputTokens,
+                cachedInputTokens: cachedInputTokens,
+                cacheWriteTokens: cacheWriteTokens
+            )
+            return stats.hasData ? stats : nil
+        }
+    }
+
+    private static func parseSSEError(from line: String) -> LLMError? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("data:") else { return nil }
+        let payload = trimmed.dropFirst("data:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !payload.isEmpty, payload != "[DONE]",
+              let data = payload.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        if let errObj = json["error"] as? [String: Any] {
+            let msg = (errObj["message"] as? String) ?? "\(errObj)"
+            let code = (errObj["code"] as? Int) ?? 500
+            return .httpError(code, msg)
+        }
+        return nil
+    }
+
     // MARK: - Provider Dispatch
 
     private func complete(
@@ -1037,7 +1551,8 @@ public final class LLMService: @unchecked Sendable {
         temperature: Double,
         maxTokens: Int,
         allowReasoningFallback: Bool = false,
-        disableThinking: Bool = false
+        disableThinking: Bool = false,
+        visionSnapshot: VisionWindowSnapshot? = nil
     ) async throws -> String {
         try await completeTurns(
             mode: mode,
@@ -1048,7 +1563,8 @@ public final class LLMService: @unchecked Sendable {
             temperature: temperature,
             maxTokens: maxTokens,
             allowReasoningFallback: allowReasoningFallback,
-            disableThinking: disableThinking
+            disableThinking: disableThinking,
+            visionSnapshot: visionSnapshot
         )
     }
 
@@ -1061,7 +1577,8 @@ public final class LLMService: @unchecked Sendable {
         temperature: Double,
         maxTokens: Int,
         allowReasoningFallback: Bool = false,
-        disableThinking: Bool = false
+        disableThinking: Bool = false,
+        visionSnapshot: VisionWindowSnapshot? = nil
     ) async throws -> String {
         let blocks = systemPrompt.isEmpty ? [] : [SystemPromptBlock(text: systemPrompt, cacheable: false)]
         let response = try await completeTurnsWithUsage(
@@ -1074,7 +1591,8 @@ public final class LLMService: @unchecked Sendable {
             maxTokens: maxTokens,
             cacheOptions: .none,
             allowReasoningFallback: allowReasoningFallback,
-            disableThinking: disableThinking
+            disableThinking: disableThinking,
+            visionSnapshot: visionSnapshot
         )
         return response.text
     }
@@ -1089,7 +1607,8 @@ public final class LLMService: @unchecked Sendable {
         maxTokens: Int,
         cacheOptions: PromptCacheOptions = .none,
         allowReasoningFallback: Bool = false,
-        disableThinking: Bool = false
+        disableThinking: Bool = false,
+        visionSnapshot: VisionWindowSnapshot? = nil
     ) async throws -> LLMChatResponse {
         switch mode {
         case .off:
@@ -1106,7 +1625,8 @@ public final class LLMService: @unchecked Sendable {
                 maxTokens: maxTokens,
                 cacheOptions: cacheOptions,
                 allowReasoningFallback: allowReasoningFallback,
-                disableThinking: disableThinking
+                disableThinking: disableThinking,
+                visionSnapshot: visionSnapshot
             )
         case .cloudHybrid:
             let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1126,7 +1646,8 @@ public final class LLMService: @unchecked Sendable {
                     maxTokens: maxTokens,
                     cacheOptions: cacheOptions,
                     allowReasoningFallback: allowReasoningFallback,
-                    disableThinking: disableThinking
+                    disableThinking: disableThinking,
+                    visionSnapshot: visionSnapshot
                 )
             case .anthropic:
                 return try await callAnthropic(
@@ -1137,7 +1658,8 @@ public final class LLMService: @unchecked Sendable {
                     turns: turns,
                     temperature: temperature,
                     maxTokens: maxTokens,
-                    cacheOptions: cacheOptions
+                    cacheOptions: cacheOptions,
+                    visionSnapshot: visionSnapshot
                 )
             case .gemini:
                 return try await callGemini(
@@ -1148,10 +1670,276 @@ public final class LLMService: @unchecked Sendable {
                     turns: turns,
                     temperature: temperature,
                     maxTokens: maxTokens,
-                    disableThinking: disableThinking
+                    disableThinking: disableThinking,
+                    visionSnapshot: visionSnapshot
                 )
             }
         }
+    }
+
+    private func streamTurnsWithUsage(
+        mode: LLMProcessingMode,
+        config: LLMConfiguration,
+        apiKey: String,
+        systemBlocks: [SystemPromptBlock],
+        turns: [(role: String, content: String)],
+        temperature: Double,
+        maxTokens: Int,
+        cacheOptions: PromptCacheOptions = .none,
+        disableThinking: Bool = false,
+        visionSnapshot: VisionWindowSnapshot? = nil,
+        onDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> LLMTextResult {
+        switch mode {
+        case .off:
+            throw LLMError.disabled
+        case .offlineLocal:
+            return try await streamOpenAICompatible(
+                baseURL: config.localBaseURL,
+                model: config.localModel,
+                apiKey: nil,
+                isLocal: true,
+                systemBlocks: systemBlocks,
+                turns: turns,
+                temperature: temperature,
+                maxTokens: maxTokens,
+                cacheOptions: cacheOptions,
+                disableThinking: disableThinking,
+                visionSnapshot: visionSnapshot,
+                onDelta: onDelta
+            )
+        case .cloudHybrid:
+            let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else {
+                throw LLMError.missingAPIKey(config.cloudProvider.displayName)
+            }
+            switch config.cloudProvider {
+            case .openAICompatible:
+                return try await streamOpenAICompatible(
+                    baseURL: config.cloudBaseURL,
+                    model: config.cloudModel,
+                    apiKey: key,
+                    isLocal: false,
+                    systemBlocks: systemBlocks,
+                    turns: turns,
+                    temperature: temperature,
+                    maxTokens: maxTokens,
+                    cacheOptions: cacheOptions,
+                    disableThinking: disableThinking,
+                    visionSnapshot: visionSnapshot,
+                    onDelta: onDelta
+                )
+            case .anthropic:
+                return try await streamAnthropic(
+                    baseURL: config.cloudBaseURL,
+                    model: config.cloudModel,
+                    apiKey: key,
+                    systemBlocks: systemBlocks,
+                    turns: turns,
+                    temperature: temperature,
+                    maxTokens: maxTokens,
+                    cacheOptions: cacheOptions,
+                    visionSnapshot: visionSnapshot,
+                    onDelta: onDelta
+                )
+            case .gemini:
+                return try await streamGemini(
+                    baseURL: config.cloudBaseURL,
+                    model: config.cloudModel,
+                    apiKey: key,
+                    systemBlocks: systemBlocks,
+                    turns: turns,
+                    temperature: temperature,
+                    maxTokens: maxTokens,
+                    disableThinking: disableThinking,
+                    visionSnapshot: visionSnapshot,
+                    onDelta: onDelta
+                )
+            }
+        }
+    }
+
+    private func sendStreamingRequest(
+        _ request: URLRequest,
+        provider: CloudLLMProvider,
+        isLocal: Bool,
+        onDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> LLMTextResult {
+        try Task.checkCancellation()
+        let (bytes, response) = try await session.bytes(for: request)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            var errorData = Data()
+            for try await byte in bytes {
+                errorData.append(byte)
+                if errorData.count >= 16_384 { break }
+            }
+            let body = String(data: errorData, encoding: .utf8) ?? ""
+            throw LLMServiceError.httpError(http.statusCode, body)
+        }
+
+        var accumulated = ""
+        var usageAcc = StreamingUsageAccumulator()
+
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            usageAcc.ingest(line: line, provider: provider, isLocal: isLocal)
+            switch Self.parseSSELine(line, provider: provider, isLocal: isLocal) {
+            case .delta(let chunk):
+                if !chunk.isEmpty {
+                    accumulated += chunk
+                    onDelta(chunk)
+                }
+            case .done:
+                let finalText = Self.stripThinkBlocks(accumulated).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !finalText.isEmpty else { throw LLMError.emptyResponse }
+                return LLMTextResult(text: finalText, usage: usageAcc.build())
+            case .ignore:
+                if let streamErr = Self.parseSSEError(from: line) {
+                    throw streamErr
+                }
+            }
+        }
+
+        try Task.checkCancellation()
+        let finalText = Self.stripThinkBlocks(accumulated).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !finalText.isEmpty else { throw LLMError.emptyResponse }
+        return LLMTextResult(text: finalText, usage: usageAcc.build())
+    }
+
+    private func streamOpenAICompatible(
+        baseURL: String,
+        model: String,
+        apiKey: String?,
+        isLocal: Bool,
+        systemBlocks: [SystemPromptBlock],
+        turns: [(role: String, content: String)],
+        temperature: Double,
+        maxTokens: Int,
+        cacheOptions: PromptCacheOptions = .none,
+        disableThinking: Bool = false,
+        visionSnapshot: VisionWindowSnapshot? = nil,
+        onDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> LLMTextResult {
+        let trimmedBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let endpoint = trimmedBase.hasSuffix("/chat/completions") ? trimmedBase : "\(trimmedBase)/chat/completions"
+        guard let url = URL(string: endpoint) else {
+            throw LLMError.invalidURL(endpoint)
+        }
+        let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isOpenRouter = !isLocal && Self.isOpenRouterEndpoint(trimmedBase)
+        let cacheKey = "\(trimmedBase.lowercased())|\(cleanModel.lowercased())"
+        let initialStrategy: ThinkingParamStrategy = disableThinking ? thinkingPreference(for: cacheKey) : .omit
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        if let apiKey, !apiKey.isEmpty {
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        if isOpenRouter {
+            req.setValue("https://github.com/servertdot/memeet", forHTTPHeaderField: "HTTP-Referer")
+            req.setValue("MeMeet", forHTTPHeaderField: "X-Title")
+        }
+
+        let payload = Self.buildOpenAICompatiblePayload(
+            baseURL: trimmedBase,
+            model: model,
+            isLocal: isLocal,
+            systemBlocks: systemBlocks,
+            turns: turns,
+            temperature: temperature,
+            maxTokens: maxTokens,
+            cacheOptions: cacheOptions,
+            disableThinking: disableThinking,
+            thinkingStrategy: initialStrategy,
+            visionSnapshot: visionSnapshot,
+            stream: true
+        )
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        return try await sendStreamingRequest(req, provider: .openAICompatible, isLocal: isLocal, onDelta: onDelta)
+    }
+
+    private func streamAnthropic(
+        baseURL: String,
+        model: String,
+        apiKey: String,
+        systemBlocks: [SystemPromptBlock],
+        turns: [(role: String, content: String)],
+        temperature: Double,
+        maxTokens: Int,
+        cacheOptions: PromptCacheOptions = .none,
+        visionSnapshot: VisionWindowSnapshot? = nil,
+        onDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> LLMTextResult {
+        let trimmedBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let endpoint = trimmedBase.hasSuffix("/messages") ? trimmedBase : "\(trimmedBase)/messages"
+        guard let url = URL(string: endpoint) else {
+            throw LLMError.invalidURL(endpoint)
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+
+        let payload = Self.buildAnthropicPayload(
+            model: model,
+            systemBlocks: systemBlocks,
+            turns: turns,
+            temperature: temperature,
+            maxTokens: maxTokens,
+            cacheOptions: cacheOptions,
+            visionSnapshot: visionSnapshot,
+            stream: true
+        )
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        return try await sendStreamingRequest(req, provider: .anthropic, isLocal: false, onDelta: onDelta)
+    }
+
+    private func streamGemini(
+        baseURL: String,
+        model: String,
+        apiKey: String,
+        systemBlocks: [SystemPromptBlock],
+        turns: [(role: String, content: String)],
+        temperature: Double,
+        maxTokens: Int,
+        disableThinking: Bool = false,
+        visionSnapshot: VisionWindowSnapshot? = nil,
+        onDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> LLMTextResult {
+        let trimmedBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endpoint = "\(trimmedBase)/models/\(cleanModel):streamGenerateContent?alt=sse"
+        guard let url = URL(string: endpoint) else {
+            throw LLMError.invalidURL(endpoint)
+        }
+
+        let cacheKey = "gemini|\(cleanModel.lowercased())"
+        let useThinkingZero = disableThinking && thinkingPreference(for: cacheKey) != .omit
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+
+        let payload = Self.buildGeminiPayload(
+            systemBlocks: systemBlocks,
+            turns: turns,
+            temperature: temperature,
+            maxTokens: maxTokens,
+            disableThinking: useThinkingZero,
+            visionSnapshot: visionSnapshot
+        )
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        return try await sendStreamingRequest(req, provider: .gemini, isLocal: false, onDelta: onDelta)
     }
 
     private func callOpenAICompatible(
@@ -1165,7 +1953,8 @@ public final class LLMService: @unchecked Sendable {
         maxTokens: Int,
         cacheOptions: PromptCacheOptions = .none,
         allowReasoningFallback: Bool = false,
-        disableThinking: Bool = false
+        disableThinking: Bool = false,
+        visionSnapshot: VisionWindowSnapshot? = nil
     ) async throws -> LLMChatResponse {
         let trimmedBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let endpoint = trimmedBase.hasSuffix("/chat/completions") ? trimmedBase : "\(trimmedBase)/chat/completions"
@@ -1199,7 +1988,8 @@ public final class LLMService: @unchecked Sendable {
                 maxTokens: maxTokens,
                 cacheOptions: cacheOptions,
                 disableThinking: disableThinking,
-                thinkingStrategy: strategy
+                thinkingStrategy: strategy,
+                visionSnapshot: visionSnapshot
             )
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
@@ -1237,7 +2027,9 @@ public final class LLMService: @unchecked Sendable {
         maxTokens: Int,
         cacheOptions: PromptCacheOptions = .none,
         disableThinking: Bool = false,
-        thinkingStrategy: ThinkingParamStrategy = .disable
+        thinkingStrategy: ThinkingParamStrategy = .disable,
+        visionSnapshot: VisionWindowSnapshot? = nil,
+        stream: Bool = false
     ) -> [String: Any] {
         let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let isOpenRouter = !isLocal && isOpenRouterEndpoint(baseURL)
@@ -1273,7 +2065,16 @@ public final class LLMService: @unchecked Sendable {
 
         for (idx, t) in turns.enumerated() {
             let isLast = idx == turns.count - 1
-            if useTailBreakpoint && isLast && !t.content.isEmpty {
+            if isLast, t.role == "user", let visionSnapshot {
+                messages.append(
+                    buildVisionUserMessagePayload(
+                        text: t.content,
+                        snapshot: visionSnapshot,
+                        provider: .openAICompatible,
+                        isLocal: isLocal
+                    )
+                )
+            } else if useTailBreakpoint && isLast && !t.content.isEmpty {
                 let part: [String: Any] = [
                     "type": "text",
                     "text": t.content,
@@ -1291,6 +2092,13 @@ public final class LLMService: @unchecked Sendable {
             "max_tokens": maxTokens,
             "messages": messages
         ]
+
+        if stream {
+            payload["stream"] = true
+            if isOpenAI || isOpenRouter {
+                payload["stream_options"] = ["include_usage": true]
+            }
+        }
 
         if let rawKey = cacheOptions.cacheKey?.trimmingCharacters(in: .whitespacesAndNewlines), !rawKey.isEmpty {
             let safeKey = String(rawKey.prefix(64))
@@ -1418,7 +2226,8 @@ public final class LLMService: @unchecked Sendable {
         turns: [(role: String, content: String)],
         temperature: Double,
         maxTokens: Int,
-        cacheOptions: PromptCacheOptions = .none
+        cacheOptions: PromptCacheOptions = .none,
+        visionSnapshot: VisionWindowSnapshot? = nil
     ) async throws -> LLMChatResponse {
         let trimmedBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let endpoint = trimmedBase.hasSuffix("/messages") ? trimmedBase : "\(trimmedBase)/messages"
@@ -1438,7 +2247,8 @@ public final class LLMService: @unchecked Sendable {
             turns: turns,
             temperature: temperature,
             maxTokens: maxTokens,
-            cacheOptions: cacheOptions
+            cacheOptions: cacheOptions,
+            visionSnapshot: visionSnapshot
         )
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
@@ -1454,7 +2264,9 @@ public final class LLMService: @unchecked Sendable {
         turns: [(role: String, content: String)],
         temperature: Double,
         maxTokens: Int,
-        cacheOptions: PromptCacheOptions = .none
+        cacheOptions: PromptCacheOptions = .none,
+        visionSnapshot: VisionWindowSnapshot? = nil,
+        stream: Bool = false
     ) -> [String: Any] {
         let nonEmptySystem = systemBlocks.filter { !$0.text.isEmpty }
         let hasCacheableSystem = nonEmptySystem.contains(where: \.cacheable)
@@ -1463,7 +2275,16 @@ public final class LLMService: @unchecked Sendable {
         for (idx, t) in turns.enumerated() {
             let role = t.role == "assistant" ? "assistant" : "user"
             let isLast = idx == turns.count - 1
-            if cacheOptions.cacheConversationTail && isLast && !t.content.isEmpty {
+            if isLast, role == "user", let visionSnapshot {
+                messages.append(
+                    buildVisionUserMessagePayload(
+                        text: t.content,
+                        snapshot: visionSnapshot,
+                        provider: .anthropic,
+                        isLocal: false
+                    )
+                )
+            } else if cacheOptions.cacheConversationTail && isLast && !t.content.isEmpty {
                 let block: [String: Any] = [
                     "type": "text",
                     "text": t.content,
@@ -1481,6 +2302,10 @@ public final class LLMService: @unchecked Sendable {
             "temperature": temperature,
             "messages": messages
         ]
+
+        if stream {
+            payload["stream"] = true
+        }
 
         if !nonEmptySystem.isEmpty {
             if hasCacheableSystem {
@@ -1544,7 +2369,8 @@ public final class LLMService: @unchecked Sendable {
         turns: [(role: String, content: String)],
         temperature: Double,
         maxTokens: Int,
-        disableThinking: Bool = false
+        disableThinking: Bool = false,
+        visionSnapshot: VisionWindowSnapshot? = nil
     ) async throws -> LLMChatResponse {
         let trimmedBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1567,7 +2393,8 @@ public final class LLMService: @unchecked Sendable {
                 turns: turns,
                 temperature: temperature,
                 maxTokens: maxTokens,
-                disableThinking: disableThinkingFlag
+                disableThinking: disableThinkingFlag,
+                visionSnapshot: visionSnapshot
             )
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
@@ -1590,10 +2417,20 @@ public final class LLMService: @unchecked Sendable {
         turns: [(role: String, content: String)],
         temperature: Double,
         maxTokens: Int,
-        disableThinking: Bool = false
+        disableThinking: Bool = false,
+        visionSnapshot: VisionWindowSnapshot? = nil
     ) -> [String: Any] {
-        let contents: [[String: Any]] = turns.map { t in
-            [
+        let contents: [[String: Any]] = turns.enumerated().map { idx, t in
+            let isLast = idx == turns.count - 1
+            if isLast, t.role != "assistant", let visionSnapshot {
+                return buildVisionUserMessagePayload(
+                    text: t.content,
+                    snapshot: visionSnapshot,
+                    provider: .gemini,
+                    isLocal: false
+                )
+            }
+            return [
                 "role": t.role == "assistant" ? "model" : "user",
                 "parts": [["text": t.content]]
             ]

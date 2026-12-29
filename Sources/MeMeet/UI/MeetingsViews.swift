@@ -17,9 +17,18 @@ struct MeetingsWorkspaceView: View {
                 .fill(MeMeetTheme.border)
                 .frame(width: 1)
 
-            MeetingDetailView(appState: appState)
+            if appState.showGlobalMeetingsChat {
+                GlobalMeetingsChatView(
+                    appState: appState,
+                    onClose: { appState.showGlobalMeetingsChat = false }
+                )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(MeMeetTheme.detailBg)
+            } else {
+                MeetingDetailView(appState: appState)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(MeMeetTheme.detailBg)
+            }
         }
     }
 }
@@ -73,6 +82,58 @@ struct MeetingListView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
+
+            // Prominent "Ask All Meetings" global cross-meeting AI chat entry
+            Button {
+                appState.showGlobalMeetingsChat = true
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(appState.showGlobalMeetingsChat ? .white : MeMeetTheme.accentBlue)
+                    Text(appState.tr("Ask All Meetings", ru: "Спросить по всем созвонам"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(appState.showGlobalMeetingsChat ? .white : MeMeetTheme.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Image(systemName: "bubble.left.and.text.bubble.right")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(appState.showGlobalMeetingsChat ? Color.white.opacity(0.85) : MeMeetTheme.textSecondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7.5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(
+                            appState.showGlobalMeetingsChat
+                                ? LinearGradient(
+                                    colors: [MeMeetTheme.accentBlue, MeMeetTheme.accentBlue.opacity(0.82)],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                                : LinearGradient(
+                                    colors: [MeMeetTheme.accentBlue.opacity(0.15), Color(hex: 0xA855F7).opacity(0.12)],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(
+                                    appState.showGlobalMeetingsChat
+                                        ? MeMeetTheme.accentBlue.opacity(0.85)
+                                        : MeMeetTheme.accentBlue.opacity(0.32),
+                                    lineWidth: 1
+                                )
+                        )
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 10)
+            .help(appState.tr("Ask AI across all recorded meetings", ru: "Задать вопрос AI по всем записанным созвонам"))
 
             // Pre-meeting context input (fed into both tinyasr channels on Start)
             if !appState.isMeetingRecording {
@@ -142,10 +203,11 @@ struct MeetingListView: View {
     }
 
     private func meetingRow(_ meeting: MeetingRecord) -> some View {
-        let isSelected = appState.selectedMeeting?.id == meeting.id
+        let isSelected = !appState.showGlobalMeetingsChat && appState.selectedMeeting?.id == meeting.id
         let isLive = appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id
 
         return Button {
+            appState.showGlobalMeetingsChat = false
             appState.selectMeeting(id: meeting.id)
         } label: {
             VStack(alignment: .leading, spacing: 4) {
@@ -251,6 +313,11 @@ struct MeetingDetailView: View {
 
                             if appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id {
                                 liveDualChannelBar
+                            } else if hasAudioPlayback(for: meeting) {
+                                MeetingAudioPlaybackBar(
+                                    playbackStore: appState.playbackStore,
+                                    language: appState.appLanguage
+                                )
                             }
 
                             tabBar
@@ -268,6 +335,11 @@ struct MeetingDetailView: View {
 
                                 if appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id {
                                     liveDualChannelBar
+                                } else if hasAudioPlayback(for: meeting) {
+                                    MeetingAudioPlaybackBar(
+                                        playbackStore: appState.playbackStore,
+                                        language: appState.appLanguage
+                                    )
                                 }
 
                                 if let warning = appState.systemAudioWarning,
@@ -318,6 +390,9 @@ struct MeetingDetailView: View {
         activeBannerPopoverClusterId = nil
         speakerFilter = "ALL"
         showUnnamedBanner = true
+        if appState.playbackStore.loadedMeetingId != meeting.id {
+            appState.playbackStore.prepare(meetingId: meeting.id, audioPath: meeting.audioPath)
+        }
         if let forcedInitialTab {
             selectedTab = forcedInitialTab
         } else if appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id {
@@ -327,6 +402,15 @@ struct MeetingDetailView: View {
         } else {
             selectedTab = .transcript
         }
+    }
+
+    private func hasAudioPlayback(for meeting: MeetingRecord) -> Bool {
+        guard !(appState.isMeetingRecording && appState.activeRecordingMeetingId == meeting.id) else {
+            return false
+        }
+        let hasPath = !(meeting.audioPath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return appState.playbackStore.loadedMeetingId == meeting.id
+            && (appState.playbackStore.duration > 0 || hasPath)
     }
 
     // MARK: - Header & Live Audio Bar
@@ -353,7 +437,40 @@ struct MeetingDetailView: View {
 
                 Spacer(minLength: 8)
 
+                if appState.isRetranscribingMeeting {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text(appState.tr("Re-transcribing…", ru: "Перерасшифровка…"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(MeMeetTheme.accentBlue)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule()
+                            .fill(MeMeetTheme.accentBlue.opacity(0.14))
+                            .overlay(Capsule().stroke(MeMeetTheme.accentBlue.opacity(0.35), lineWidth: 0.8))
+                    )
+                    .fixedSize()
+                }
+
                 Menu {
+                    if let audioPath = meeting.audioPath, !audioPath.isEmpty {
+                        Button {
+                            appState.retranscribeMeeting(meeting)
+                        } label: {
+                            Label(
+                                appState.tr("Re-transcribe & Re-diarize", ru: "Перерасшифровать и разделить спикеров"),
+                                systemImage: "waveform.badge.magnifyingglass"
+                            )
+                        }
+                        .disabled(appState.isRetranscribingMeeting)
+
+                        Divider()
+                    }
+
                     Button {
                         appState.copyMeetingToClipboard(meeting: meeting)
                     } label: {
@@ -826,7 +943,7 @@ struct MeetingDetailView: View {
 
                 Spacer()
 
-                if !editableSummary.isEmpty {
+                if !editableSummary.isEmpty && !appState.isGeneratingSummary {
                     if isEditingSummary {
                         Button(appState.tr("Done", ru: "Готово")) {
                             if editableSummary != meeting.summaryMarkdown {
@@ -885,7 +1002,64 @@ struct MeetingDetailView: View {
                 )
             }
 
-            if editableSummary.isEmpty && !appState.isGeneratingSummary {
+            if appState.isGeneratingSummary {
+                HStack(spacing: 9) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.accentBlue)
+                    Text(
+                        appState.streamingMeetingSummaryText.isEmpty
+                            ? appState.tr("Generating summary…", ru: "Генерация конспекта…")
+                            : appState.tr("Streaming summary…", ru: "Потоковая генерация конспекта…")
+                    )
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(MeMeetTheme.textSecondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        appState.cancelMeetingSummaryStream()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 9))
+                            Text(appState.tr("Stop", ru: "Стоп"))
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(MeMeetTheme.recordRed)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule()
+                                .fill(MeMeetTheme.recordRed.opacity(0.14))
+                                .overlay(Capsule().stroke(MeMeetTheme.recordRed.opacity(0.4), lineWidth: 0.8))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(MeMeetTheme.infoBg.opacity(0.75))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(MeMeetTheme.accentBlue.opacity(0.32), lineWidth: 0.8)
+                        )
+                )
+
+                if !appState.streamingMeetingSummaryText.isEmpty {
+                    MarkdownSummaryView(markdown: appState.streamingMeetingSummaryText)
+                        .padding(.top, 4)
+                } else if !editableSummary.isEmpty {
+                    MarkdownSummaryView(markdown: editableSummary)
+                        .opacity(0.45)
+                        .padding(.top, 4)
+                }
+            } else if editableSummary.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "doc.text.magnifyingglass")
                         .font(.system(size: 28))
@@ -1168,15 +1342,41 @@ struct MeetingDetailView: View {
                                 }
 
                                 if appState.isSendingChatMessage {
-                                    HStack(spacing: 8) {
-                                        ProgressView()
-                                            .controlSize(.small)
-                                        Text(appState.tr("Thinking…", ru: "Думаю…"))
-                                            .font(.system(size: 12))
-                                            .foregroundStyle(MeMeetTheme.textSecondary)
+                                    if !appState.streamingMeetingChatText.isEmpty {
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            MarkdownSummaryView(markdown: appState.streamingMeetingChatText)
+
+                                            HStack(spacing: 6) {
+                                                ProgressView()
+                                                    .controlSize(.mini)
+                                                Text(appState.tr("Streaming…", ru: "Генерация ответа…"))
+                                                    .font(.system(size: 10.5, weight: .medium))
+                                                    .foregroundStyle(MeMeetTheme.textMuted)
+                                                Spacer()
+                                            }
+                                        }
+                                        .padding(12)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                                .fill(Color.white.opacity(0.04))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                                        .stroke(MeMeetTheme.accentBlue.opacity(0.35), lineWidth: 1)
+                                                )
+                                        )
+                                        .id("chat_streaming")
+                                    } else {
+                                        HStack(spacing: 8) {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                            Text(appState.tr("Thinking…", ru: "Думаю…"))
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(MeMeetTheme.textSecondary)
+                                        }
+                                        .padding(.vertical, 4)
+                                        .id("chat_thinking")
                                     }
-                                    .padding(.vertical, 4)
-                                    .id("chat_thinking")
                                 }
 
                                 Color.clear
@@ -1192,6 +1392,11 @@ struct MeetingDetailView: View {
                         }
                         .onChange(of: appState.isSendingChatMessage) { _, _ in
                             proxy.scrollTo("chat_bottom", anchor: .bottom)
+                        }
+                        .onChange(of: appState.streamingMeetingChatText) { _, newValue in
+                            if !newValue.isEmpty {
+                                proxy.scrollTo("chat_bottom", anchor: .bottom)
+                            }
                         }
                     }
                 }
@@ -1244,20 +1449,36 @@ struct MeetingDetailView: View {
                             submitChatDraft(for: meeting)
                         }
 
-                    Button {
-                        submitChatDraft(for: meeting)
-                    } label: {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(canSend ? .white : MeMeetTheme.textMuted)
-                            .frame(width: 34, height: 34)
-                            .background(
-                                Circle().fill(canSend ? MeMeetTheme.accentBlue : Color.white.opacity(0.08))
-                            )
+                    if appState.isSendingChatMessage {
+                        Button {
+                            appState.cancelMeetingChatStream()
+                        } label: {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 34, height: 34)
+                                .background(
+                                    Circle().fill(MeMeetTheme.recordRed)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help(appState.tr("Stop generating", ru: "Остановить генерацию"))
+                    } else {
+                        Button {
+                            submitChatDraft(for: meeting)
+                        } label: {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(canSend ? .white : MeMeetTheme.textMuted)
+                                .frame(width: 34, height: 34)
+                                .background(
+                                    Circle().fill(canSend ? MeMeetTheme.accentBlue : Color.white.opacity(0.08))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canSend)
+                        .help(appState.tr("Send (Enter)", ru: "Отправить (Enter)"))
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!canSend)
-                    .help(appState.tr("Send (Enter)", ru: "Отправить (Enter)"))
                 }
                 .padding(.top, 10)
             }
@@ -1532,18 +1753,28 @@ struct MeetingDetailView: View {
 
     private func segmentRow(_ segment: MeetingSegment, meeting: MeetingRecord) -> some View {
         let isEditing = editingSegmentId == segment.id
-        let barColor = MeMeetTheme.speakerColor(clusterId: segment.speakerClusterId, channel: segment.channel)
+        let audioAvailable = hasAudioPlayback(for: meeting)
+        let isActive = audioAvailable && appState.playbackStore.isSegmentActive(segment)
+        let baseBarColor = MeMeetTheme.speakerColor(clusterId: segment.speakerClusterId, channel: segment.channel)
+        let barColor = isActive ? MeMeetTheme.accentBlue : baseBarColor
         let isSpeakerPopoverOpen = Binding<Bool>(
             get: { activeSpeakerPopoverSegmentId == segment.id },
             set: { if !$0 { activeSpeakerPopoverSegmentId = nil } }
         )
 
         return VStack(alignment: .leading, spacing: 4) {
-            // Compact timestamp · clickable speaker label line
+            // Compact clickable timestamp · clickable speaker label line
             HStack(spacing: 5) {
-                Text(LLMService.formatTimestamp(segment.startSec))
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(MeMeetTheme.textMuted)
+                SegmentTimestampBadge(
+                    startSec: segment.startSec,
+                    audioAvailable: audioAvailable,
+                    isActive: isActive,
+                    isPlaying: appState.playbackStore.isPlaying,
+                    language: appState.appLanguage
+                ) {
+                    appState.playbackStore.seek(to: segment.startSec, autoPlay: true)
+                }
+
                 Text("·")
                     .font(.system(size: 11))
                     .foregroundStyle(MeMeetTheme.textMuted)
@@ -1558,11 +1789,11 @@ struct MeetingDetailView: View {
                     HStack(spacing: 4) {
                         Text(segment.speakerLabel)
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(MeMeetTheme.textSecondary)
+                            .foregroundStyle(isActive ? MeMeetTheme.textPrimary : MeMeetTheme.textSecondary)
                         if segment.speakerProfileId != nil {
                             Image(systemName: "checkmark.seal.fill")
                                 .font(.system(size: 9))
-                                .foregroundStyle(barColor)
+                                .foregroundStyle(baseBarColor)
                         }
                     }
                 }
@@ -1583,8 +1814,8 @@ struct MeetingDetailView: View {
             // Left vertical accent bar + compact 12.5pt transcript text
             HStack(alignment: .top, spacing: 10) {
                 Capsule()
-                    .fill(barColor.opacity(0.88))
-                    .frame(width: 2.5)
+                    .fill(isActive ? MeMeetTheme.accentBlue : barColor.opacity(0.88))
+                    .frame(width: isActive ? 3.5 : 2.5)
                     .padding(.vertical, 2)
 
                 if isEditing {
@@ -1640,6 +1871,17 @@ struct MeetingDetailView: View {
             }
             .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isActive ? MeMeetTheme.accentBlue.opacity(0.12) : Color.clear)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(isActive ? MeMeetTheme.accentBlue.opacity(0.38) : Color.clear, lineWidth: 1)
+                )
+        )
+        .animation(.easeInOut(duration: 0.16), value: isActive)
     }
 
     private func speakerManagementPopover(
@@ -2121,4 +2363,181 @@ private func formatMeetingDuration(_ ms: Int, language: AppLanguage) -> String {
     let m = sec / 60
     let s = sec % 60
     return language == .russian ? "\(m)м \(s)с" : "\(m)m \(s)s"
+}
+
+// MARK: - Inline Meeting Audio Playback Bar (@Observable-isolated)
+
+private struct MeetingAudioPlaybackBar: View {
+    let playbackStore: MeetingPlaybackStore
+    let language: AppLanguage
+
+    @State private var isScrubbing: Bool = false
+    @State private var scrubTime: Double = 0
+
+    private var speedLabel: String {
+        let rate = playbackStore.playbackRate
+        if rate < 1.25 { return "1×" }
+        if rate < 1.75 { return "1.5×" }
+        return "2×"
+    }
+
+    private func nextSpeedRate(from current: Float) -> Float {
+        if current < 1.25 { return 1.5 }
+        if current < 1.75 { return 2.0 }
+        return 1.0
+    }
+
+    var body: some View {
+        let maxDuration = max(playbackStore.duration, 1)
+        let displayedTime = isScrubbing
+            ? scrubTime
+            : min(max(playbackStore.currentTime, 0), maxDuration)
+
+        let sliderBinding = Binding<Double>(
+            get: { displayedTime },
+            set: { newValue in
+                scrubTime = newValue
+                playbackStore.seek(to: newValue)
+            }
+        )
+
+        HStack(spacing: 10) {
+            Button {
+                playbackStore.togglePlayPause()
+            } label: {
+                Image(systemName: playbackStore.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .offset(x: playbackStore.isPlaying ? 0 : 1)
+                    .frame(width: 28, height: 28)
+                    .background(Circle().fill(MeMeetTheme.accentBlue))
+            }
+            .buttonStyle(.plain)
+            .help(
+                playbackStore.isPlaying
+                    ? L10n.tr("Pause recording", ru: "Пауза", language: language)
+                    : L10n.tr("Play recording", ru: "Воспроизвести запись", language: language)
+            )
+
+            Text(LLMService.formatTimestamp(displayedTime))
+                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(MeMeetTheme.textPrimary)
+                .frame(minWidth: 38, alignment: .trailing)
+
+            Slider(value: sliderBinding, in: 0...maxDuration, onEditingChanged: { editing in
+                isScrubbing = editing
+                if editing {
+                    scrubTime = playbackStore.currentTime
+                } else {
+                    playbackStore.seek(to: scrubTime)
+                }
+            })
+            .controlSize(.small)
+            .tint(MeMeetTheme.accentBlue)
+
+            Text(LLMService.formatTimestamp(playbackStore.duration))
+                .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(MeMeetTheme.textSecondary)
+                .frame(minWidth: 38, alignment: .leading)
+
+            Button {
+                playbackStore.setRate(nextSpeedRate(from: playbackStore.playbackRate))
+            } label: {
+                Text(speedLabel)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(playbackStore.playbackRate > 1.05 ? MeMeetTheme.accentBlue : MeMeetTheme.textSecondary)
+                    .frame(minWidth: 34)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule()
+                            .fill(playbackStore.playbackRate > 1.05 ? MeMeetTheme.accentBlue.opacity(0.15) : Color.white.opacity(0.06))
+                            .overlay(
+                                Capsule()
+                                    .stroke(
+                                        playbackStore.playbackRate > 1.05 ? MeMeetTheme.accentBlue.opacity(0.4) : MeMeetTheme.border,
+                                        lineWidth: 0.8
+                                    )
+                            )
+                    )
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help(L10n.tr("Playback speed (1× / 1.5× / 2×)", ru: "Скорость воспроизведения (1× / 1.5× / 2×)", language: language))
+
+            if let err = playbackStore.errorMessage, !err.isEmpty {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(MeMeetTheme.warningAmber)
+                    .help(err)
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 42)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(MeMeetTheme.cardBg)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(
+                            playbackStore.isPlaying ? MeMeetTheme.accentBlue.opacity(0.38) : MeMeetTheme.border,
+                            lineWidth: 1
+                        )
+                )
+        )
+    }
+}
+
+// MARK: - Clickable Transcript Segment Timestamp Badge
+
+private struct SegmentTimestampBadge: View {
+    let startSec: Double
+    let audioAvailable: Bool
+    let isActive: Bool
+    let isPlaying: Bool
+    let language: AppLanguage
+    let onSeekAndPlay: () -> Void
+
+    @State private var isHovering: Bool = false
+
+    var body: some View {
+        let formatted = LLMService.formatTimestamp(startSec)
+        if audioAvailable {
+            Button(action: onSeekAndPlay) {
+                HStack(spacing: 4) {
+                    Image(systemName: isActive && isPlaying ? "waveform" : (isHovering || isActive ? "play.circle.fill" : "play.circle"))
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(isActive || isHovering ? MeMeetTheme.accentBlue : MeMeetTheme.textMuted)
+                    Text(formatted)
+                        .font(.system(size: 11, weight: isActive ? .semibold : .regular, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(isActive ? MeMeetTheme.accentBlue : (isHovering ? MeMeetTheme.textPrimary : MeMeetTheme.textMuted))
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    Capsule()
+                        .fill(
+                            isActive
+                                ? MeMeetTheme.accentBlue.opacity(0.18)
+                                : (isHovering ? Color.white.opacity(0.08) : Color.white.opacity(0.035))
+                        )
+                )
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                isHovering = hovering
+            }
+            .help(L10n.tr("Play from \(formatted)", ru: "Воспроизвести с \(formatted)", language: language))
+        } else {
+            Text(formatted)
+                .font(.system(size: 11, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(MeMeetTheme.textMuted)
+        }
+    }
 }

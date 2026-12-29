@@ -1,5 +1,4 @@
-#if canImport(XCTest)
-import XCTest
+import Testing
 import Foundation
 @testable import MeMeetCore
 
@@ -75,7 +74,8 @@ private final class MockLLMURLProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-final class MeetingChatPromptCacheTests: XCTestCase {
+@Suite("Meeting Chat Prompt Cache", .serialized)
+struct MeetingChatPromptCacheTests {
     private func makeMockedService() -> LLMService {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [MockLLMURLProtocol.self]
@@ -125,7 +125,7 @@ final class MeetingChatPromptCacheTests: XCTestCase {
 
     // MARK: - 1. System Prompt Block Ordering & Edit Resilience
 
-    func testSystemBlocksPutTranscriptBeforeMutableMetadata() {
+    @Test func testSystemBlocksPutTranscriptBeforeMutableMetadata() {
         let segments = makeSegments(count: 15)
 
         let blocksInitial = LLMService.buildMeetingChatSystemBlocks(
@@ -143,27 +143,27 @@ final class MeetingChatPromptCacheTests: XCTestCase {
             isLiveRecording: false
         )
 
-        XCTAssertEqual(blocksInitial.count, 2)
-        XCTAssertEqual(blocksAfterSummaryAndRename.count, 2)
+        #expect(blocksInitial.count == 2)
+        #expect(blocksAfterSummaryAndRename.count == 2)
 
         // Block 1 (instructions + full transcript) must be cacheable and 100% byte-identical even after Title/Summary edits
-        XCTAssertTrue(blocksInitial[0].cacheable)
-        XCTAssertTrue(blocksAfterSummaryAndRename[0].cacheable)
-        XCTAssertEqual(blocksInitial[0].text, blocksAfterSummaryAndRename[0].text)
-        XCTAssertTrue(blocksInitial[0].text.contains("Segment 0:"))
-        XCTAssertTrue(blocksInitial[0].text.contains("Segment 14:"))
-        XCTAssertFalse(blocksInitial[0].text.contains("Weekly Sync"))
+        #expect(blocksInitial[0].cacheable)
+        #expect(blocksAfterSummaryAndRename[0].cacheable)
+        #expect(blocksInitial[0].text == blocksAfterSummaryAndRename[0].text)
+        #expect(blocksInitial[0].text.contains("Segment 0:"))
+        #expect(blocksInitial[0].text.contains("Segment 14:"))
+        #expect(!blocksInitial[0].text.contains("Weekly Sync"))
 
         // Block 2 holds mutable metadata & summary and is also cacheable for completed meetings
-        XCTAssertTrue(blocksInitial[1].cacheable)
-        XCTAssertTrue(blocksAfterSummaryAndRename[1].cacheable)
-        XCTAssertTrue(blocksAfterSummaryAndRename[1].text.contains("Q4 Architecture Review (Renamed)"))
-        XCTAssertTrue(blocksAfterSummaryAndRename[1].text.contains("We decided to ship prompt caching"))
+        #expect(blocksInitial[1].cacheable)
+        #expect(blocksAfterSummaryAndRename[1].cacheable)
+        #expect(blocksAfterSummaryAndRename[1].text.contains("Q4 Architecture Review (Renamed)"))
+        #expect(blocksAfterSummaryAndRename[1].text.contains("We decided to ship prompt caching"))
     }
 
     // MARK: - 2. Live Recording Chunking Stability
 
-    func testLiveRecordingChunksTranscriptIntoStablePrefixAndVolatileTail() {
+    @Test func testLiveRecordingChunksTranscriptIntoStablePrefixAndVolatileTail() {
         let segs30 = makeSegments(count: 30)
         let segs42 = makeSegments(count: 42)
         let segs50 = makeSegments(count: 50)
@@ -202,68 +202,68 @@ final class MeetingChatPromptCacheTests: XCTestCase {
         )
 
         // While live segments grow from 30 -> 42, Block 1 stays locked to 0..<25 (100% cache hit!)
-        XCTAssertEqual(live30[0].text, live42[0].text)
-        XCTAssertTrue(live30[0].cacheable)
-        XCTAssertTrue(live30[0].text.contains("Segment 24:"))
-        XCTAssertFalse(live30[0].text.contains("Segment 25:"))
+        #expect(live30[0].text == live42[0].text)
+        #expect(live30[0].cacheable)
+        #expect(live30[0].text.contains("Segment 24:"))
+        #expect(!live30[0].text.contains("Segment 25:"))
 
         // Volatile live tail sits in Block 2 (joined with "\n") and metadata sits in Block 3, both non-cacheable while growing
-        XCTAssertEqual(live30.count, 3)
-        XCTAssertEqual(live42.count, 3)
-        XCTAssertFalse(live30[1].cacheable)
-        XCTAssertFalse(live42[1].cacheable)
-        XCTAssertEqual(live42[1].joinSeparator, "\n")
-        XCTAssertTrue(live42[1].text.contains("Segment 41:"))
-        XCTAssertFalse(live42[2].cacheable)
-        XCTAssertTrue(live42[2].text.contains("MEETING METADATA"))
+        #expect(live30.count == 3)
+        #expect(live42.count == 3)
+        #expect(!live30[1].cacheable)
+        #expect(!live42[1].cacheable)
+        #expect(live42[1].joinSeparator == "\n")
+        #expect(live42[1].text.contains("Segment 41:"))
+        #expect(!live42[2].cacheable)
+        #expect(live42[2].text.contains("MEETING METADATA"))
 
         // Flattened string for flat-prefix providers (OpenAI/Ollama) is 100% continuous across chunk rollovers and completion!
         let flatLive42 = SystemPromptBlock.flatten(live42)
         let flatLive50 = SystemPromptBlock.flatten(live50)
         let flatCompleted50 = SystemPromptBlock.flatten(completed50)
-        XCTAssertEqual(flatLive50, flatCompleted50)
-        XCTAssertTrue(flatLive50.hasPrefix(String(flatLive42.prefix(flatLive42.range(of: "\n\n=== MEETING METADATA ===" )!.lowerBound.utf16Offset(in: flatLive42)))))
+        #expect(flatLive50 == flatCompleted50)
+        #expect(flatLive50.hasPrefix(String(flatLive42.prefix(flatLive42.range(of: "\n\n=== MEETING METADATA ===" )!.lowerBound.utf16Offset(in: flatLive42)))))
 
         // At an exact chunk boundary (50), live and completed Block 1 match identically
-        XCTAssertEqual(live50[0].text, completed50[0].text)
-        XCTAssertTrue(live50[1].cacheable)
+        #expect(live50[0].text == completed50[0].text)
+        #expect(live50[1].cacheable)
     }
 
     // MARK: - 3. Batch History Windowing & Turn Sanitization
 
-    func testPrepareChatTurnsUsesBatchTrimmingInsteadOfSlidingWindow() {
+    @Test func testPrepareChatTurnsUsesBatchTrimmingInsteadOfSlidingWindow() {
         // Turns 1..40: no eviction, prefix stays pinned at Question #0
         let turns39 = LLMService.prepareChatTurns(history: makeAlternatingHistory(count: 39), maxTurns: 40, trimBatch: 16)
         let turns40 = LLMService.prepareChatTurns(history: makeAlternatingHistory(count: 40), maxTurns: 40, trimBatch: 16)
-        XCTAssertEqual(turns39.count, 39)
-        XCTAssertEqual(turns40.count, 40)
-        XCTAssertEqual(turns39.first?.content, "Question #0")
-        XCTAssertEqual(turns40.first?.content, "Question #0")
+        #expect(turns39.count == 39)
+        #expect(turns40.count == 40)
+        #expect(turns39.first?.content == "Question #0")
+        #expect(turns40.first?.content == "Question #0")
 
         // Turns 41..56: batch drops first 16 messages ONCE and locks start at Question #16 for 16 turns!
         let turns41 = LLMService.prepareChatTurns(history: makeAlternatingHistory(count: 41), maxTurns: 40, trimBatch: 16)
         let turns42 = LLMService.prepareChatTurns(history: makeAlternatingHistory(count: 42), maxTurns: 40, trimBatch: 16)
         let turns56 = LLMService.prepareChatTurns(history: makeAlternatingHistory(count: 56), maxTurns: 40, trimBatch: 16)
 
-        XCTAssertEqual(turns41.first?.content, "Question #16")
-        XCTAssertEqual(turns42.first?.content, "Question #16")
-        XCTAssertEqual(turns56.first?.content, "Question #16")
-        XCTAssertEqual(turns41.count, 25)
-        XCTAssertEqual(turns56.count, 40)
+        #expect(turns41.first?.content == "Question #16")
+        #expect(turns42.first?.content == "Question #16")
+        #expect(turns56.first?.content == "Question #16")
+        #expect(turns41.count == 25)
+        #expect(turns56.count == 40)
 
         // Exact prefix match between turns41 and turns56!
-        XCTAssertEqual(
-            turns41.map { "\($0.role):\($0.content)" },
+        #expect(
+            turns41.map { "\($0.role):\($0.content)" } ==
             Array(turns56.prefix(turns41.count)).map { "\($0.role):\($0.content)" }
         )
 
         // Turn 57 rolls forward by another batch of 16 -> Question #32
         let turns57 = LLMService.prepareChatTurns(history: makeAlternatingHistory(count: 57), maxTurns: 40, trimBatch: 16)
-        XCTAssertEqual(turns57.first?.content, "Question #32")
-        XCTAssertEqual(turns57.first?.role, "user")
+        #expect(turns57.first?.content == "Question #32")
+        #expect(turns57.first?.role == "user")
     }
 
-    func testPrepareChatTurnsSanitizesConsecutiveRolesAndLeadingAssistant() {
+    @Test func testPrepareChatTurnsSanitizesConsecutiveRolesAndLeadingAssistant() {
         let messy: [MeetingChatMessage] = [
             MeetingChatMessage(meetingId: 1, threadId: 1, role: .assistant, text: "Orphan assistant"),
             MeetingChatMessage(meetingId: 1, threadId: 1, role: .user, text: "   "),
@@ -274,18 +274,18 @@ final class MeetingChatPromptCacheTests: XCTestCase {
         ]
 
         let turns = LLMService.prepareChatTurns(history: messy)
-        XCTAssertEqual(turns.count, 3)
-        XCTAssertEqual(turns[0].role, "user")
-        XCTAssertEqual(turns[0].content, "First question (timed out)\n\nRetry question")
-        XCTAssertEqual(turns[1].role, "assistant")
-        XCTAssertEqual(turns[1].content, "Got it")
-        XCTAssertEqual(turns[2].role, "user")
-        XCTAssertEqual(turns[2].content, "Follow-up")
+        #expect(turns.count == 3)
+        #expect(turns[0].role == "user")
+        #expect(turns[0].content == "First question (timed out)\n\nRetry question")
+        #expect(turns[1].role == "assistant")
+        #expect(turns[1].content == "Got it")
+        #expect(turns[2].role == "user")
+        #expect(turns[2].content == "Follow-up")
     }
 
     // MARK: - 4. Anthropic Direct End-to-End Caching & Multi-Thread Reuse
 
-    func testAnthropicDirectPayloadBreakpointsMultiThreadReuseAndUsageNormalization() async throws {
+    @Test func testAnthropicDirectPayloadBreakpointsMultiThreadReuseAndUsageNormalization() async throws {
         let service = makeMockedService()
         let segments = makeSegments(count: 20, meetingId: 42)
         let cfg = LLMConfiguration(
@@ -342,10 +342,10 @@ final class MeetingChatPromptCacheTests: XCTestCase {
             config: cfg,
             apiKey: "sk-ant-test"
         )
-        XCTAssertEqual(res1.text, "Action items: ship caching.")
-        XCTAssertEqual(res1.usage?.inputTokens, 12_050)
-        XCTAssertEqual(res1.usage?.cacheWriteTokens, 12_000)
-        XCTAssertEqual(res1.usage?.cachedInputTokens, 0)
+        #expect(res1.text == "Action items: ship caching.")
+        #expect(res1.usage?.inputTokens == 12_050)
+        #expect(res1.usage?.cacheWriteTokens == 12_000)
+        #expect(res1.usage?.cachedInputTokens == 0)
 
         // Thread 1, Turn 2
         let t1a1 = MeetingChatMessage(id: 2, meetingId: 42, threadId: 101, role: .assistant, text: res1.text)
@@ -360,10 +360,10 @@ final class MeetingChatPromptCacheTests: XCTestCase {
             config: cfg,
             apiKey: "sk-ant-test"
         )
-        XCTAssertEqual(res2.usage?.inputTokens, 12_200)
-        XCTAssertEqual(res2.usage?.cachedInputTokens, 12_000)
-        XCTAssertEqual(res2.usage?.cacheWriteTokens, 120)
-        XCTAssertGreaterThan(res2.usage?.cacheHitRatio ?? 0, 0.98)
+        #expect(res2.usage?.inputTokens == 12_200)
+        #expect(res2.usage?.cachedInputTokens == 12_000)
+        #expect(res2.usage?.cacheWriteTokens == 120)
+        #expect((res2.usage?.cacheHitRatio ?? 0) > 0.98)
 
         // Thread 2 (brand new chat on SAME meeting), Turn 1
         let t2m1 = MeetingChatMessage(id: 4, meetingId: 42, threadId: 102, role: .user, text: "Did Alex mention latency?")
@@ -379,38 +379,38 @@ final class MeetingChatPromptCacheTests: XCTestCase {
         )
 
         let recorded = MockLLMURLProtocol.recorded
-        XCTAssertEqual(recorded.count, 3)
+        #expect(recorded.count == 3)
 
         // Verify headers
-        XCTAssertEqual(recorded[0].headers["x-api-key"], "sk-ant-test")
-        XCTAssertEqual(recorded[0].headers["anthropic-version"], "2023-06-01")
+        #expect(recorded[0].headers["x-api-key"] == "sk-ant-test")
+        #expect(recorded[0].headers["anthropic-version"] == "2023-06-01")
 
         // Verify system blocks have explicit cache_control and are 100% identical across Thread 1 and Thread 2
-        let sys1 = try XCTUnwrap(recorded[0].bodyJSON["system"] as? [[String: Any]])
-        let sys2 = try XCTUnwrap(recorded[1].bodyJSON["system"] as? [[String: Any]])
-        let sysThread2 = try XCTUnwrap(recorded[2].bodyJSON["system"] as? [[String: Any]])
+        let sys1 = try #require(recorded[0].bodyJSON["system"] as? [[String: Any]])
+        let sys2 = try #require(recorded[1].bodyJSON["system"] as? [[String: Any]])
+        let sysThread2 = try #require(recorded[2].bodyJSON["system"] as? [[String: Any]])
 
-        XCTAssertEqual(sys1.count, 2)
-        XCTAssertEqual((sys1[0]["cache_control"] as? [String: String])?["type"], "ephemeral")
-        XCTAssertEqual((sys1[1]["cache_control"] as? [String: String])?["type"], "ephemeral")
-        XCTAssertEqual(sys1[0]["text"] as? String, sys2[0]["text"] as? String)
-        XCTAssertEqual(sys1[0]["text"] as? String, sysThread2[0]["text"] as? String)
-        XCTAssertEqual(sys1[1]["text"] as? String, sysThread2[1]["text"] as? String)
+        #expect(sys1.count == 2)
+        #expect((sys1[0]["cache_control"] as? [String: String])?["type"] == "ephemeral")
+        #expect((sys1[1]["cache_control"] as? [String: String])?["type"] == "ephemeral")
+        #expect(sys1[0]["text"] as? String == sys2[0]["text"] as? String)
+        #expect(sys1[0]["text"] as? String == sysThread2[0]["text"] as? String)
+        #expect(sys1[1]["text"] as? String == sysThread2[1]["text"] as? String)
 
         // Verify Turn 2 places cache_control ONLY on the last message (total breakpoints = 3 <= 4)
-        let msgs2 = try XCTUnwrap(recorded[1].bodyJSON["messages"] as? [[String: Any]])
-        XCTAssertEqual(msgs2.count, 3)
-        XCTAssertEqual(msgs2[0]["content"] as? String, "What are the action items?")
-        XCTAssertEqual(msgs2[1]["content"] as? String, "Action items: ship caching.")
-        let lastContent = try XCTUnwrap(msgs2[2]["content"] as? [[String: Any]])
-        XCTAssertEqual(lastContent.count, 1)
-        XCTAssertEqual(lastContent[0]["text"] as? String, "Who owns the first item?")
-        XCTAssertEqual((lastContent[0]["cache_control"] as? [String: String])?["type"], "ephemeral")
+        let msgs2 = try #require(recorded[1].bodyJSON["messages"] as? [[String: Any]])
+        #expect(msgs2.count == 3)
+        #expect(msgs2[0]["content"] as? String == "What are the action items?")
+        #expect(msgs2[1]["content"] as? String == "Action items: ship caching.")
+        let lastContent = try #require(msgs2[2]["content"] as? [[String: Any]])
+        #expect(lastContent.count == 1)
+        #expect(lastContent[0]["text"] as? String == "Who owns the first item?")
+        #expect((lastContent[0]["cache_control"] as? [String: String])?["type"] == "ephemeral")
     }
 
     // MARK: - 5. OpenRouter Multi-Model Routing & Cache Control
 
-    func testOpenRouterExplicitCacheControlAndSessionAffinityAcrossModels() async throws {
+    @Test func testOpenRouterExplicitCacheControlAndSessionAffinityAcrossModels() async throws {
         let service = makeMockedService()
         let segments = makeSegments(count: 10, meetingId: 99)
         let history = [MeetingChatMessage(id: 1, meetingId: 99, threadId: 1, role: .user, text: "Summarize decisions")]
@@ -457,56 +457,56 @@ final class MeetingChatPromptCacheTests: XCTestCase {
                 config: cfg,
                 apiKey: "sk-or-test"
             )
-            XCTAssertEqual(res.text, "Decision 1")
-            XCTAssertEqual(res.usage?.inputTokens, 8_000)
-            XCTAssertEqual(res.usage?.cachedInputTokens, 7_400)
-            XCTAssertEqual(res.usage?.cacheWriteTokens, 200)
+            #expect(res.text == "Decision 1")
+            #expect(res.usage?.inputTokens == 8_000)
+            #expect(res.usage?.cachedInputTokens == 7_400)
+            #expect(res.usage?.cacheWriteTokens == 200)
         }
 
         let recorded = MockLLMURLProtocol.recorded
-        XCTAssertEqual(recorded.count, 4)
+        #expect(recorded.count == 4)
 
         // 0: anthropic/claude-sonnet-4 -> explicit multipart cache_control + session_id, no prompt_cache_key
         let claudeBody = recorded[0].bodyJSON
-        XCTAssertEqual(claudeBody["session_id"] as? String, "memeet-meeting-99")
-        XCTAssertNil(claudeBody["prompt_cache_key"])
-        let claudeMsgs = try XCTUnwrap(claudeBody["messages"] as? [[String: Any]])
-        let claudeSysParts = try XCTUnwrap(claudeMsgs[0]["content"] as? [[String: Any]])
-        XCTAssertEqual(claudeSysParts.count, 2)
-        XCTAssertEqual((claudeSysParts[0]["cache_control"] as? [String: String])?["type"], "ephemeral")
-        XCTAssertEqual((claudeSysParts[1]["cache_control"] as? [String: String])?["type"], "ephemeral")
-        let claudeUserParts = try XCTUnwrap(claudeMsgs[1]["content"] as? [[String: Any]])
-        XCTAssertEqual((claudeUserParts[0]["cache_control"] as? [String: String])?["type"], "ephemeral")
+        #expect(claudeBody["session_id"] as? String == "memeet-meeting-99")
+        #expect(claudeBody["prompt_cache_key"] == nil)
+        let claudeMsgs = try #require(claudeBody["messages"] as? [[String: Any]])
+        let claudeSysParts = try #require(claudeMsgs[0]["content"] as? [[String: Any]])
+        #expect(claudeSysParts.count == 2)
+        #expect((claudeSysParts[0]["cache_control"] as? [String: String])?["type"] == "ephemeral")
+        #expect((claudeSysParts[1]["cache_control"] as? [String: String])?["type"] == "ephemeral")
+        let claudeUserParts = try #require(claudeMsgs[1]["content"] as? [[String: Any]])
+        #expect((claudeUserParts[0]["cache_control"] as? [String: String])?["type"] == "ephemeral")
 
         // 1: google/gemini-2.5-flash -> explicit cache_control ONLY on system (not last user message!) + session_id
         let geminiBody = recorded[1].bodyJSON
-        XCTAssertEqual(geminiBody["session_id"] as? String, "memeet-meeting-99")
-        let geminiMsgs = try XCTUnwrap(geminiBody["messages"] as? [[String: Any]])
-        let geminiSysParts = try XCTUnwrap(geminiMsgs[0]["content"] as? [[String: Any]])
-        XCTAssertEqual((geminiSysParts[0]["cache_control"] as? [String: String])?["type"], "ephemeral")
-        XCTAssertEqual((geminiSysParts[1]["cache_control"] as? [String: String])?["type"], "ephemeral")
+        #expect(geminiBody["session_id"] as? String == "memeet-meeting-99")
+        let geminiMsgs = try #require(geminiBody["messages"] as? [[String: Any]])
+        let geminiSysParts = try #require(geminiMsgs[0]["content"] as? [[String: Any]])
+        #expect((geminiSysParts[0]["cache_control"] as? [String: String])?["type"] == "ephemeral")
+        #expect((geminiSysParts[1]["cache_control"] as? [String: String])?["type"] == "ephemeral")
         // Critical: Gemini on OpenRouter only honors the LAST cache_control breakpoint, so user turn must stay plain string
-        XCTAssertNotNil(geminiMsgs[1]["content"] as? String)
+        #expect(geminiMsgs[1]["content"] as? String != nil)
 
         // 2: openai/gpt-4o-mini -> plain string messages + session_id + prompt_cache_key
         let openaiBody = recorded[2].bodyJSON
-        XCTAssertEqual(openaiBody["session_id"] as? String, "memeet-meeting-99")
-        XCTAssertEqual(openaiBody["prompt_cache_key"] as? String, "memeet-meeting-99")
-        let openaiMsgs = try XCTUnwrap(openaiBody["messages"] as? [[String: Any]])
-        XCTAssertNotNil(openaiMsgs[0]["content"] as? String)
-        XCTAssertNotNil(openaiMsgs[1]["content"] as? String)
+        #expect(openaiBody["session_id"] as? String == "memeet-meeting-99")
+        #expect(openaiBody["prompt_cache_key"] as? String == "memeet-meeting-99")
+        let openaiMsgs = try #require(openaiBody["messages"] as? [[String: Any]])
+        #expect(openaiMsgs[0]["content"] as? String != nil)
+        #expect(openaiMsgs[1]["content"] as? String != nil)
 
         // 3: deepseek/deepseek-chat -> plain string messages + session_id, no prompt_cache_key
         let deepseekBody = recorded[3].bodyJSON
-        XCTAssertEqual(deepseekBody["session_id"] as? String, "memeet-meeting-99")
-        XCTAssertNil(deepseekBody["prompt_cache_key"])
-        let deepseekMsgs = try XCTUnwrap(deepseekBody["messages"] as? [[String: Any]])
-        XCTAssertNotNil(deepseekMsgs[0]["content"] as? String)
+        #expect(deepseekBody["session_id"] as? String == "memeet-meeting-99")
+        #expect(deepseekBody["prompt_cache_key"] == nil)
+        let deepseekMsgs = try #require(deepseekBody["messages"] as? [[String: Any]])
+        #expect(deepseekMsgs[0]["content"] as? String != nil)
     }
 
     // MARK: - 6. OpenAI Direct `prompt_cache_key` & Cross-Thread Reuse
 
-    func testOpenAIDirectPromptCacheKeyAndCrossThreadPrefixStability() async throws {
+    @Test func testOpenAIDirectPromptCacheKeyAndCrossThreadPrefixStability() async throws {
         let service = makeMockedService()
         let segments = makeSegments(count: 15, meetingId: 77)
         let cfg = LLMConfiguration(
@@ -554,23 +554,23 @@ final class MeetingChatPromptCacheTests: XCTestCase {
             apiKey: "sk-openai-test"
         )
 
-        XCTAssertEqual(res1.usage?.cachedInputTokens, 4608)
+        #expect(res1.usage?.cachedInputTokens == 4608)
 
         let recorded = MockLLMURLProtocol.recorded
-        XCTAssertEqual(recorded.count, 2)
-        XCTAssertEqual(recorded[0].bodyJSON["prompt_cache_key"] as? String, "memeet-meeting-77")
-        XCTAssertEqual(recorded[1].bodyJSON["prompt_cache_key"] as? String, "memeet-meeting-77")
-        XCTAssertNil(recorded[0].bodyJSON["session_id"])
+        #expect(recorded.count == 2)
+        #expect(recorded[0].bodyJSON["prompt_cache_key"] as? String == "memeet-meeting-77")
+        #expect(recorded[1].bodyJSON["prompt_cache_key"] as? String == "memeet-meeting-77")
+        #expect(recorded[0].bodyJSON["session_id"] == nil)
 
         let sys1 = ((recorded[0].bodyJSON["messages"] as? [[String: Any]])?.first)?["content"] as? String
         let sys2 = ((recorded[1].bodyJSON["messages"] as? [[String: Any]])?.first)?["content"] as? String
-        XCTAssertNotNil(sys1)
-        XCTAssertEqual(sys1, sys2)
+        #expect(sys1 != nil)
+        #expect(sys1 == sys2)
     }
 
     // MARK: - 7. Offline Local LLM (Ollama / LM Studio / MLX) Compatibility
 
-    func testOfflineLocalServerOmitsCloudCacheFieldsAndKeepsStablePrefix() async throws {
+    @Test func testOfflineLocalServerOmitsCloudCacheFieldsAndKeepsStablePrefix() async throws {
         let service = makeMockedService()
         let segments = makeSegments(count: 10, meetingId: 12)
         let cfg = LLMConfiguration(
@@ -600,22 +600,22 @@ final class MeetingChatPromptCacheTests: XCTestCase {
             config: cfg,
             apiKey: ""
         )
-        XCTAssertEqual(res.text, "Local answer")
-        XCTAssertEqual(res.usage?.inputTokens, 2400)
-        XCTAssertEqual(res.usage?.cachedInputTokens, 0)
+        #expect(res.text == "Local answer")
+        #expect(res.usage?.inputTokens == 2400)
+        #expect(res.usage?.cachedInputTokens == 0)
 
-        let body = try XCTUnwrap(MockLLMURLProtocol.recorded.first?.bodyJSON)
-        XCTAssertNil(body["prompt_cache_key"])
-        XCTAssertNil(body["session_id"])
-        let msgs = try XCTUnwrap(body["messages"] as? [[String: Any]])
+        let body = try #require(MockLLMURLProtocol.recorded.first?.bodyJSON)
+        #expect(body["prompt_cache_key"] == nil)
+        #expect(body["session_id"] == nil)
+        let msgs = try #require(body["messages"] as? [[String: Any]])
         // Must be plain strings so strict local OpenAI-compatible servers never fail
-        XCTAssertNotNil(msgs[0]["content"] as? String)
-        XCTAssertNotNil(msgs[1]["content"] as? String)
+        #expect(msgs[0]["content"] as? String != nil)
+        #expect(msgs[1]["content"] as? String != nil)
     }
 
     // MARK: - 8. Google Gemini Direct Multi-Part System Instruction & Usage Parsing
 
-    func testGeminiDirectMultiPartSystemInstructionAndCachedUsageParsing() async throws {
+    @Test func testGeminiDirectMultiPartSystemInstructionAndCachedUsageParsing() async throws {
         let service = makeMockedService()
         let segments = makeSegments(count: 12, meetingId: 55)
         let cfg = LLMConfiguration(
@@ -657,26 +657,26 @@ final class MeetingChatPromptCacheTests: XCTestCase {
             apiKey: "gm-test-key"
         )
 
-        XCTAssertEqual(res.text, "Gemini reply")
-        XCTAssertEqual(res.usage?.inputTokens, 6000)
-        XCTAssertEqual(res.usage?.cachedInputTokens, 5100)
-        XCTAssertEqual(res.usage?.outputTokens, 80)
+        #expect(res.text == "Gemini reply")
+        #expect(res.usage?.inputTokens == 6000)
+        #expect(res.usage?.cachedInputTokens == 5100)
+        #expect(res.usage?.outputTokens == 80)
 
-        let req = try XCTUnwrap(MockLLMURLProtocol.recorded.first)
-        XCTAssertEqual(req.headers["x-goog-api-key"], "gm-test-key")
-        let sysInst = try XCTUnwrap(req.bodyJSON["system_instruction"] as? [String: Any])
-        let parts = try XCTUnwrap(sysInst["parts"] as? [[String: String]])
-        XCTAssertEqual(parts.count, 2)
-        XCTAssertTrue(parts[0]["text"]?.contains("MEETING TRANSCRIPT") == true)
-        XCTAssertTrue(parts[1]["text"]?.contains("MEETING METADATA") == true)
+        let req = try #require(MockLLMURLProtocol.recorded.first)
+        #expect(req.headers["x-goog-api-key"] == "gm-test-key")
+        let sysInst = try #require(req.bodyJSON["system_instruction"] as? [String: Any])
+        let parts = try #require(sysInst["parts"] as? [[String: String]])
+        #expect(parts.count == 2)
+        #expect(parts[0]["text"]?.contains("MEETING TRANSCRIPT") == true)
+        #expect(parts[1]["text"]?.contains("MEETING METADATA") == true)
 
-        let contents = try XCTUnwrap(req.bodyJSON["contents"] as? [[String: Any]])
-        XCTAssertEqual(contents.map { $0["role"] as? String }, ["user", "model", "user"])
+        let contents = try #require(req.bodyJSON["contents"] as? [[String: Any]])
+        #expect(contents.map { $0["role"] as? String } == ["user", "model", "user"])
     }
 
     // MARK: - 9. DeepSeek `prompt_cache_hit_tokens` Fallback Parsing
 
-    func testDeepSeekTopLevelCacheHitUsageParsing() throws {
+    @Test func testDeepSeekTopLevelCacheHitUsageParsing() throws {
         let json = Data("""
         {
           "choices": [{"finish_reason": "stop", "message": {"content": "OK"}}],
@@ -689,10 +689,10 @@ final class MeetingChatPromptCacheTests: XCTestCase {
         }
         """.utf8)
         let res = try LLMService.parseOpenAICompatibleCompletion(data: json)
-        XCTAssertEqual(res.text, "OK")
-        XCTAssertEqual(res.usage?.inputTokens, 4000)
-        XCTAssertEqual(res.usage?.cachedInputTokens, 3500)
-        XCTAssertEqual(res.usage?.outputTokens, 100)
+        #expect(res.text == "OK")
+        #expect(res.usage?.inputTokens == 4000)
+        #expect(res.usage?.cachedInputTokens == 3500)
+        #expect(res.usage?.outputTokens == 100)
     }
 
     // MARK: - 10. Quantitative Before-vs-After Cache Hit Simulation
@@ -700,7 +700,7 @@ final class MeetingChatPromptCacheTests: XCTestCase {
     /// Models exact provider cache semantics (Anthropic multi-breakpoint, OpenRouter Gemini final-breakpoint,
     /// and OpenAI/local continuous prefix matching) on a realistic ~12k-token meeting transcript across
     /// multi-turn, multi-thread, summary-edit, and live-recording sessions.
-    func testQuantitativeBeforeVsAfterCacheHitSimulation() {
+    @Test func testQuantitativeBeforeVsAfterCacheHitSimulation() {
         func approxTokens(_ text: String) -> Int {
             max(1, text.utf8.count / 4)
         }
@@ -962,19 +962,18 @@ final class MeetingChatPromptCacheTests: XCTestCase {
         ))
 
         // Hard assertions proving massive improvement across every provider
-        XCTAssertEqual(anthropicOld.hitRate, 0.0, accuracy: 0.001)
-        XCTAssertGreaterThan(anthropicNew.hitRate, 0.90, "Anthropic hit rate should exceed 90% in multi-turn + multi-thread session")
-        XCTAssertLessThan(anthropicNew.effectiveCostRatio, 0.25, "Anthropic effective input cost should drop by >75%")
+        #expect(abs(anthropicOld.hitRate - 0.0) <= 0.001)
+        #expect(anthropicNew.hitRate > 0.90, "Anthropic hit rate should exceed 90% in multi-turn + multi-thread session")
+        #expect(anthropicNew.effectiveCostRatio < 0.25, "Anthropic effective input cost should drop by >75%")
 
-        XCTAssertEqual(geminiOld.hitRate, 0.0, accuracy: 0.001)
-        XCTAssertGreaterThan(geminiNew.hitRate, 0.70, "OpenRouter Gemini system-pinned cache should exceed 70% hit rate")
+        #expect(abs(geminiOld.hitRate - 0.0) <= 0.001)
+        #expect(geminiNew.hitRate > 0.70, "OpenRouter Gemini system-pinned cache should exceed 70% hit rate")
 
-        XCTAssertGreaterThan(prefixNew.hitRate, prefixOld.hitRate + 0.08, "OpenAI/Local prefix hit rate must beat legacy sliding-window & summary-first layout")
-        XCTAssertGreaterThan(prefixNew.hitRate, 0.90)
+        #expect(prefixNew.hitRate > prefixOld.hitRate + 0.08, "OpenAI/Local prefix hit rate must beat legacy sliding-window & summary-first layout")
+        #expect(prefixNew.hitRate > 0.90)
 
-        XCTAssertEqual(liveAnthropicOld.hitRate, 0.0, accuracy: 0.001)
-        XCTAssertGreaterThan(liveAnthropicNew.hitRate, 0.60, "Live chunked recording should hit cache on stable chunks even while growing")
-        XCTAssertGreaterThanOrEqual(livePrefixNew.hitRate, livePrefixOld.hitRate - 0.005, "Live continuous flattening must not regress OpenAI/Local prefix hit rate")
+        #expect(abs(liveAnthropicOld.hitRate - 0.0) <= 0.001)
+        #expect(liveAnthropicNew.hitRate > 0.60, "Live chunked recording should hit cache on stable chunks even while growing")
+        #expect(livePrefixNew.hitRate >= livePrefixOld.hitRate - 0.005, "Live continuous flattening must not regress OpenAI/Local prefix hit rate")
     }
 }
-#endif

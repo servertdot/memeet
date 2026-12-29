@@ -416,6 +416,7 @@ public struct MeetingRecord: Identifiable, Equatable, Sendable {
     public var durationMs: Int
     public var segmentCount: Int
     public var previewText: String
+    public var audioPath: String?
 
     public init(
         id: Int64 = 0,
@@ -428,7 +429,8 @@ public struct MeetingRecord: Identifiable, Equatable, Sendable {
         status: MeetingStatus = .recording,
         durationMs: Int = 0,
         segmentCount: Int = 0,
-        previewText: String = ""
+        previewText: String = "",
+        audioPath: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -441,6 +443,7 @@ public struct MeetingRecord: Identifiable, Equatable, Sendable {
         self.durationMs = durationMs
         self.segmentCount = segmentCount
         self.previewText = previewText
+        self.audioPath = audioPath
     }
 }
 
@@ -1239,4 +1242,142 @@ public enum LiveSoundCue: String, Sendable {
     case confirmationPrompt
     case actionSuccess
     case actionErrorOrCancel
+}
+
+// MARK: - v0.4.0 Global Meetings Chat, FTS5 Search & Learning Analytics Models
+
+public struct GlobalChatThread: Identifiable, Equatable, Sendable {
+    public var id: Int64
+    public var title: String
+    public var createdAt: Date
+    public var updatedAt: Date
+
+    public init(
+        id: Int64 = 0,
+        title: String = "New Question",
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.title = title
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct GlobalChatCitation: Codable, Equatable, Hashable, Sendable {
+    public let meetingId: Int64
+    public let title: String
+    public let dateLabel: String
+
+    public init(meetingId: Int64, title: String, dateLabel: String) {
+        self.meetingId = meetingId
+        self.title = title
+        self.dateLabel = dateLabel
+    }
+}
+
+public struct GlobalChatMessage: Identifiable, Equatable, Sendable {
+    public var id: Int64
+    public var threadId: Int64
+    public var role: MeetingChatRole
+    public var text: String
+    public var citations: [GlobalChatCitation]
+    public var createdAt: Date
+
+    public init(
+        id: Int64 = 0,
+        threadId: Int64,
+        role: MeetingChatRole,
+        text: String,
+        citations: [GlobalChatCitation] = [],
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.threadId = threadId
+        self.role = role
+        self.text = text
+        self.citations = citations
+        self.createdAt = createdAt
+    }
+}
+
+public struct FTSSearchHit: Identifiable, Equatable, Sendable {
+    public enum Kind: String, Sendable { case meeting, segment, dictation }
+    public var id: String { "\(kind.rawValue)_\(recordId)" }
+    public let kind: Kind
+    public let recordId: Int64
+    public let parentMeetingId: Int64?
+    public let title: String
+    public let snippet: String
+    public let rank: Double
+
+    public init(
+        kind: Kind,
+        recordId: Int64,
+        parentMeetingId: Int64? = nil,
+        title: String,
+        snippet: String,
+        rank: Double = 0
+    ) {
+        self.kind = kind
+        self.recordId = recordId
+        self.parentMeetingId = parentMeetingId
+        self.title = title
+        self.snippet = snippet
+        self.rank = rank
+    }
+}
+
+public struct LearningAppBreakdown: Identifiable, Equatable, Sendable {
+    public var id: String { appName }
+    public let appName: String
+    public let dictationsCount: Int
+    public let correctionsApplied: Int
+
+    public init(appName: String, dictationsCount: Int, correctionsApplied: Int) {
+        self.appName = appName
+        self.dictationsCount = dictationsCount
+        self.correctionsApplied = correctionsApplied
+    }
+}
+
+public struct LearningAnalyticsSnapshot: Equatable, Sendable {
+    public let totalDictations: Int
+    public let manuallyEditedDictations: Int
+    public let totalAutoCorrectionsApplied: Int
+    public let dictionaryTermsCount: Int
+    public let autoLearnedTermsCount: Int
+    public let correctionRulesCount: Int
+    public let totalRuleConfirmations: Int
+    public let learnedAliasesCount: Int
+    public let speakerProfilesCount: Int
+    public let topReplacements: [CorrectionPair]
+    public let appBreakdown: [LearningAppBreakdown]
+
+    public init(
+        totalDictations: Int = 0,
+        manuallyEditedDictations: Int = 0,
+        totalAutoCorrectionsApplied: Int = 0,
+        dictionaryTermsCount: Int = 0,
+        autoLearnedTermsCount: Int = 0,
+        correctionRulesCount: Int = 0,
+        totalRuleConfirmations: Int = 0,
+        learnedAliasesCount: Int = 0,
+        speakerProfilesCount: Int = 0,
+        topReplacements: [CorrectionPair] = [],
+        appBreakdown: [LearningAppBreakdown] = []
+    ) {
+        self.totalDictations = totalDictations
+        self.manuallyEditedDictations = manuallyEditedDictations
+        self.totalAutoCorrectionsApplied = totalAutoCorrectionsApplied
+        self.dictionaryTermsCount = dictionaryTermsCount
+        self.autoLearnedTermsCount = autoLearnedTermsCount
+        self.correctionRulesCount = correctionRulesCount
+        self.totalRuleConfirmations = totalRuleConfirmations
+        self.learnedAliasesCount = learnedAliasesCount
+        self.speakerProfilesCount = speakerProfilesCount
+        self.topReplacements = topReplacements
+        self.appBreakdown = appBreakdown
+    }
 }

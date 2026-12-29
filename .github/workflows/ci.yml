@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (macOS 15 Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Show toolchain versions
+        run: |
+          swift --version
+          rustc --version
+          cargo --version
+
+      - name: Cache Rust target (vendor/tinyasr/target)
+        uses: actions/cache@v4
+        with:
+          path: |
+            vendor/tinyasr/target
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-${{ runner.arch }}-tinyasr-${{ hashFiles('scripts/build-tinyasr.sh', 'patches/tinyasr-context.patch') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-tinyasr-
+
+      - name: Cache SwiftPM (.build)
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: ${{ runner.os }}-${{ runner.arch }}-swiftpm-${{ hashFiles('Package.swift', 'Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-swiftpm-
+
+      - name: Build libtinyasr.a
+        run: |
+          if [ -d vendor/tinyasr/target ] && [ ! -d vendor/tinyasr/.git ]; then
+            mv vendor/tinyasr/target /tmp/tinyasr-target-cache
+            rmdir vendor/tinyasr || true
+            git clone --depth 1 --filter=blob:none --sparse https://github.com/dkaraush/tinyasr.git vendor/tinyasr
+            (cd vendor/tinyasr && git sparse-checkout set src include)
+            mv /tmp/tinyasr-target-cache vendor/tinyasr/target
+          fi
+          ./scripts/build-tinyasr.sh
+
+      - name: Build Swift package
+        run: swift build
+
+      - name: Run Swift Testing suite
+        run: swift test --disable-xctest --enable-swift-testing

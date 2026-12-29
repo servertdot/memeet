@@ -20,6 +20,7 @@ public enum DatabaseError: LocalizedError {
 public final class MeMeetDatabase: @unchecked Sendable {
     private var db: OpaquePointer?
     private let queue = DispatchQueue(label: "com.memeet.database")
+    private var ftsEnabled = false
 
     public static var defaultPath: String {
         let fm = FileManager.default
@@ -186,12 +187,33 @@ public final class MeMeetDatabase: @unchecked Sendable {
             UNIQUE(query_norm, tool, app_bundle_id)
         );
         CREATE INDEX IF NOT EXISTS idx_action_aliases_lookup ON learned_action_aliases(query_norm, app_bundle_id);
+
+        CREATE TABLE IF NOT EXISTS global_chat_threads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL DEFAULT 'New Question',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_global_chat_threads_updated ON global_chat_threads(updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS global_chat_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            thread_id INTEGER NOT NULL REFERENCES global_chat_threads(id) ON DELETE CASCADE,
+            role TEXT NOT NULL,
+            text TEXT NOT NULL,
+            citations_json TEXT NOT NULL DEFAULT '[]',
+            created_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_global_chat_messages_thread ON global_chat_messages(thread_id, id ASC);
         """)
 
-        // Idempotent column migrations for existing Stage 2 databases
+        // Idempotent column migrations for existing Stage 2 / v0.4.0 databases
         addColumnIfMissing(table: "meeting_segments", column: "speaker_cluster_id", definition: "TEXT NOT NULL DEFAULT 'spk_1'")
         addColumnIfMissing(table: "meeting_segments", column: "speaker_profile_id", definition: "INTEGER")
         addColumnIfMissing(table: "meeting_segments", column: "embedding_blob", definition: "BLOB")
+        addColumnIfMissing(table: "meetings", column: "audio_path", definition: "TEXT")
+
+        setupFTS5()
     }
 
     private func addColumnIfMissing(table: String, column: String, definition: String) {
@@ -600,6 +622,7 @@ public final class MeMeetDatabase: @unchecked Sendable {
             }
             var saved = record
             saved.id = sqlite3_last_insert_rowid(db)
+            syncDictationFTSLocked(db: db, dictationId: saved.id)
             return saved
         }
     }
@@ -615,6 +638,7 @@ public final class MeMeetDatabase: @unchecked Sendable {
             sqlite3_bind_text(stmt, 1, editedText, -1, SQLITE_TRANSIENT)
             sqlite3_bind_int64(stmt, 2, id)
             _ = sqlite3_step(stmt)
+            syncDictationFTSLocked(db: db, dictationId: id)
         }
     }
 
@@ -628,6 +652,7 @@ public final class MeMeetDatabase: @unchecked Sendable {
             defer { sqlite3_finalize(stmt) }
             sqlite3_bind_int64(stmt, 1, id)
             _ = sqlite3_step(stmt)
+            deleteDictationFTSLocked(db: db, dictationId: id)
         }
     }
 
@@ -697,8 +722,8 @@ public final class MeMeetDatabase: @unchecked Sendable {
         try queue.sync {
             guard let db else { throw DatabaseError.execFailed("DB closed") }
             let sql = """
-            INSERT INTO meetings (title, started_at, ended_at, language, context_hint, summary_md, status, duration_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            INSERT INTO meetings (title, started_at, ended_at, language, context_hint, summary_md, status, duration_ms, audio_path)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -717,11 +742,13 @@ public final class MeMeetDatabase: @unchecked Sendable {
             sqlite3_bind_text(stmt, 6, meeting.summaryMarkdown, -1, SQLITE_TRANSIENT)
             sqlite3_bind_text(stmt, 7, meeting.status.rawValue, -1, SQLITE_TRANSIENT)
             sqlite3_bind_int(stmt, 8, Int32(meeting.durationMs))
+            bindOptionalText(stmt, 9, meeting.audioPath)
             guard sqlite3_step(stmt) == SQLITE_DONE else {
                 throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
             }
             var saved = meeting
             saved.id = sqlite3_last_insert_rowid(db)
+            syncMeetingFTSLocked(db: db, meetingId: saved.id)
             return saved
         }
     }
@@ -772,6 +799,22 @@ public final class MeMeetDatabase: @unchecked Sendable {
                     _ = sqlite3_step(stmt)
                 }
             }
+            syncMeetingFTSLocked(db: db, meetingId: id)
+        }
+    }
+
+    public func updateMeetingAudioPath(id: Int64, audioPath: String?) {
+        queue.sync {
+            guard let db else { return }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "UPDATE meetings SET audio_path = ? WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else {
+                return
+            }
+            defer { sqlite3_finalize(stmt) }
+            let cleaned = audioPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+            bindOptionalText(stmt, 1, (cleaned?.isEmpty == false) ? cleaned : nil)
+            sqlite3_bind_int64(stmt, 2, id)
+            _ = sqlite3_step(stmt)
         }
     }
 
@@ -785,6 +828,48 @@ public final class MeMeetDatabase: @unchecked Sendable {
             defer { sqlite3_finalize(stmt) }
             sqlite3_bind_int64(stmt, 1, id)
             _ = sqlite3_step(stmt)
+            deleteMeetingFTSLocked(db: db, meetingId: id)
+        }
+    }
+
+    public func fetchMeeting(id: Int64) -> MeetingRecord? {
+        queue.sync {
+            guard let db else { return nil }
+            let sql = """
+            SELECT m.id, m.title, m.started_at, m.ended_at, m.language, m.context_hint, m.summary_md, m.status, m.duration_ms,
+                   (SELECT COUNT(*) FROM meeting_segments s WHERE s.meeting_id = m.id) AS seg_count,
+                   COALESCE(
+                       (SELECT COALESCE(s.edited_text, s.raw_text) FROM meeting_segments s
+                        WHERE s.meeting_id = m.id ORDER BY s.start_sec ASC, s.id ASC LIMIT 1),
+                       ''
+                   ) AS preview_text,
+                   m.audio_path
+            FROM meetings m
+            WHERE m.id = ?
+            LIMIT 1;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, id)
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+            let endedAt: Date? = sqlite3_column_type(stmt, 3) == SQLITE_NULL
+                ? nil
+                : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
+            return MeetingRecord(
+                id: sqlite3_column_int64(stmt, 0),
+                title: columnString(stmt, 1),
+                startedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 2)),
+                endedAt: endedAt,
+                language: columnString(stmt, 4),
+                contextHint: columnString(stmt, 5),
+                summaryMarkdown: columnString(stmt, 6),
+                status: MeetingStatus(rawValue: columnString(stmt, 7)) ?? .completed,
+                durationMs: Int(sqlite3_column_int(stmt, 8)),
+                segmentCount: Int(sqlite3_column_int(stmt, 9)),
+                previewText: columnString(stmt, 10),
+                audioPath: columnOptionalString(stmt, 11)
+            )
         }
     }
 
@@ -808,7 +893,8 @@ public final class MeMeetDatabase: @unchecked Sendable {
                        (SELECT COALESCE(s.edited_text, s.raw_text) FROM meeting_segments s
                         WHERE s.meeting_id = m.id ORDER BY s.start_sec ASC, s.id ASC LIMIT 1),
                        ''
-                   ) AS preview_text
+                   ) AS preview_text,
+                   m.audio_path
             FROM meetings m
             \(whereClause)
             ORDER BY m.started_at DESC
@@ -844,7 +930,8 @@ public final class MeMeetDatabase: @unchecked Sendable {
                     status: MeetingStatus(rawValue: columnString(stmt, 7)) ?? .completed,
                     durationMs: Int(sqlite3_column_int(stmt, 8)),
                     segmentCount: Int(sqlite3_column_int(stmt, 9)),
-                    previewText: columnString(stmt, 10)
+                    previewText: columnString(stmt, 10),
+                    audioPath: columnOptionalString(stmt, 11)
                 ))
             }
             return out
@@ -886,7 +973,22 @@ public final class MeMeetDatabase: @unchecked Sendable {
             }
             var saved = segment
             saved.id = sqlite3_last_insert_rowid(db)
+            syncSegmentFTSLocked(db: db, segmentId: saved.id)
             return saved
+        }
+    }
+
+    public func deleteMeetingSegments(meetingId: Int64) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "DELETE FROM meeting_segments WHERE meeting_id = ?;", -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, meetingId)
+            _ = sqlite3_step(stmt)
+            deleteMeetingSegmentsFTSLocked(db: db, meetingId: meetingId)
         }
     }
 
@@ -950,6 +1052,7 @@ public final class MeMeetDatabase: @unchecked Sendable {
             }
             sqlite3_bind_int64(stmt, 4, id)
             _ = sqlite3_step(stmt)
+            syncSegmentFTSLocked(db: db, segmentId: id)
         }
     }
 
@@ -971,6 +1074,7 @@ public final class MeMeetDatabase: @unchecked Sendable {
             sqlite3_bind_int64(stmt, 3, meetingId)
             sqlite3_bind_text(stmt, 4, clusterId, -1, SQLITE_TRANSIENT)
             _ = sqlite3_step(stmt)
+            syncMeetingSegmentsFTSForMeetingLocked(db: db, meetingId: meetingId)
         }
     }
 
@@ -993,6 +1097,7 @@ public final class MeMeetDatabase: @unchecked Sendable {
             sqlite3_bind_int64(stmt, 4, meetingId)
             sqlite3_bind_text(stmt, 5, sourceClusterId, -1, SQLITE_TRANSIENT)
             _ = sqlite3_step(stmt)
+            syncMeetingSegmentsFTSForMeetingLocked(db: db, meetingId: meetingId)
         }
     }
 
@@ -1163,6 +1268,7 @@ public final class MeMeetDatabase: @unchecked Sendable {
             sqlite3_bind_text(stmt, 1, editedText, -1, SQLITE_TRANSIENT)
             sqlite3_bind_int64(stmt, 2, id)
             _ = sqlite3_step(stmt)
+            syncSegmentFTSLocked(db: db, segmentId: id)
         }
     }
 
@@ -1182,6 +1288,7 @@ public final class MeMeetDatabase: @unchecked Sendable {
             sqlite3_bind_int64(stmt, 2, meetingId)
             sqlite3_bind_text(stmt, 3, channel.rawValue, -1, SQLITE_TRANSIENT)
             _ = sqlite3_step(stmt)
+            syncMeetingSegmentsFTSForMeetingLocked(db: db, meetingId: meetingId)
         }
     }
 
@@ -1734,6 +1841,1063 @@ public final class MeMeetDatabase: @unchecked Sendable {
             createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 8)),
             updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 9))
         )
+    }
+
+    // MARK: - SQLite FTS5 Instant Search
+
+    private func setupFTS5() {
+        queue.sync {
+            guard let db else { return }
+            let ddl = """
+            CREATE VIRTUAL TABLE IF NOT EXISTS meetings_fts USING fts5(
+                meeting_id UNINDEXED,
+                title,
+                context_hint,
+                summary_md,
+                tokenize='unicode61'
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS meeting_segments_fts USING fts5(
+                segment_id UNINDEXED,
+                meeting_id UNINDEXED,
+                speaker_label,
+                content,
+                tokenize='unicode61'
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS dictations_fts USING fts5(
+                dictation_id UNINDEXED,
+                title,
+                content,
+                app_name,
+                tokenize='unicode61'
+            );
+            """
+            guard sqlite3_exec(db, ddl, nil, nil, nil) == SQLITE_OK else {
+                ftsEnabled = false
+                return
+            }
+            ftsEnabled = true
+
+            // Auto-backfill if an FTS table is empty while its source table has rows.
+            if scalarIntLocked(db: db, sql: "SELECT COUNT(*) FROM meetings_fts;") == 0,
+               scalarIntLocked(db: db, sql: "SELECT COUNT(*) FROM meetings;") > 0 {
+                _ = sqlite3_exec(db, """
+                    INSERT INTO meetings_fts(meeting_id, title, context_hint, summary_md)
+                    SELECT id, title, context_hint, summary_md FROM meetings;
+                    """, nil, nil, nil)
+            }
+            if scalarIntLocked(db: db, sql: "SELECT COUNT(*) FROM meeting_segments_fts;") == 0,
+               scalarIntLocked(db: db, sql: "SELECT COUNT(*) FROM meeting_segments;") > 0 {
+                _ = sqlite3_exec(db, """
+                    INSERT INTO meeting_segments_fts(segment_id, meeting_id, speaker_label, content)
+                    SELECT id, meeting_id, speaker_label, COALESCE(NULLIF(TRIM(edited_text), ''), raw_text)
+                    FROM meeting_segments;
+                    """, nil, nil, nil)
+            }
+            if scalarIntLocked(db: db, sql: "SELECT COUNT(*) FROM dictations_fts;") == 0,
+               scalarIntLocked(db: db, sql: "SELECT COUNT(*) FROM dictations;") > 0 {
+                _ = sqlite3_exec(db, """
+                    INSERT INTO dictations_fts(dictation_id, title, content, app_name)
+                    SELECT id, title, COALESCE(NULLIF(TRIM(edited_text), ''), final_text, raw_text), COALESCE(app_name, '')
+                    FROM dictations;
+                    """, nil, nil, nil)
+            }
+        }
+    }
+
+    public func rebuildFTSIndexes() {
+        queue.sync {
+            guard let db, ftsEnabled else { return }
+            let sql = """
+            BEGIN IMMEDIATE;
+            DELETE FROM meetings_fts;
+            INSERT INTO meetings_fts(meeting_id, title, context_hint, summary_md)
+            SELECT id, title, context_hint, summary_md FROM meetings;
+
+            DELETE FROM meeting_segments_fts;
+            INSERT INTO meeting_segments_fts(segment_id, meeting_id, speaker_label, content)
+            SELECT id, meeting_id, speaker_label, COALESCE(NULLIF(TRIM(edited_text), ''), raw_text)
+            FROM meeting_segments;
+
+            DELETE FROM dictations_fts;
+            INSERT INTO dictations_fts(dictation_id, title, content, app_name)
+            SELECT id, title, COALESCE(NULLIF(TRIM(edited_text), ''), final_text, raw_text), COALESCE(app_name, '')
+            FROM dictations;
+            COMMIT;
+            """
+            if sqlite3_exec(db, sql, nil, nil, nil) != SQLITE_OK {
+                _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            }
+        }
+    }
+
+    private func syncMeetingFTSLocked(db: OpaquePointer, meetingId: Int64) {
+        guard ftsEnabled else { return }
+        var delStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "DELETE FROM meetings_fts WHERE meeting_id = ?;", -1, &delStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(delStmt) }
+            sqlite3_bind_int64(delStmt, 1, meetingId)
+            _ = sqlite3_step(delStmt)
+        }
+        var insStmt: OpaquePointer?
+        let insSQL = """
+        INSERT INTO meetings_fts(meeting_id, title, context_hint, summary_md)
+        SELECT id, title, context_hint, summary_md FROM meetings WHERE id = ?;
+        """
+        if sqlite3_prepare_v2(db, insSQL, -1, &insStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(insStmt) }
+            sqlite3_bind_int64(insStmt, 1, meetingId)
+            _ = sqlite3_step(insStmt)
+        }
+    }
+
+    private func deleteMeetingFTSLocked(db: OpaquePointer, meetingId: Int64) {
+        guard ftsEnabled else { return }
+        var delMeetingStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "DELETE FROM meetings_fts WHERE meeting_id = ?;", -1, &delMeetingStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(delMeetingStmt) }
+            sqlite3_bind_int64(delMeetingStmt, 1, meetingId)
+            _ = sqlite3_step(delMeetingStmt)
+        }
+        deleteMeetingSegmentsFTSLocked(db: db, meetingId: meetingId)
+    }
+
+    private func deleteMeetingSegmentsFTSLocked(db: OpaquePointer, meetingId: Int64) {
+        guard ftsEnabled else { return }
+        var delSegStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "DELETE FROM meeting_segments_fts WHERE meeting_id = ?;", -1, &delSegStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(delSegStmt) }
+            sqlite3_bind_int64(delSegStmt, 1, meetingId)
+            _ = sqlite3_step(delSegStmt)
+        }
+    }
+
+    private func syncSegmentFTSLocked(db: OpaquePointer, segmentId: Int64) {
+        guard ftsEnabled else { return }
+        var delStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "DELETE FROM meeting_segments_fts WHERE segment_id = ?;", -1, &delStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(delStmt) }
+            sqlite3_bind_int64(delStmt, 1, segmentId)
+            _ = sqlite3_step(delStmt)
+        }
+        var insStmt: OpaquePointer?
+        let insSQL = """
+        INSERT INTO meeting_segments_fts(segment_id, meeting_id, speaker_label, content)
+        SELECT id, meeting_id, speaker_label, COALESCE(NULLIF(TRIM(edited_text), ''), raw_text)
+        FROM meeting_segments WHERE id = ?;
+        """
+        if sqlite3_prepare_v2(db, insSQL, -1, &insStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(insStmt) }
+            sqlite3_bind_int64(insStmt, 1, segmentId)
+            _ = sqlite3_step(insStmt)
+        }
+    }
+
+    private func syncMeetingSegmentsFTSForMeetingLocked(db: OpaquePointer, meetingId: Int64) {
+        guard ftsEnabled else { return }
+        deleteMeetingSegmentsFTSLocked(db: db, meetingId: meetingId)
+        var insStmt: OpaquePointer?
+        let insSQL = """
+        INSERT INTO meeting_segments_fts(segment_id, meeting_id, speaker_label, content)
+        SELECT id, meeting_id, speaker_label, COALESCE(NULLIF(TRIM(edited_text), ''), raw_text)
+        FROM meeting_segments WHERE meeting_id = ?;
+        """
+        if sqlite3_prepare_v2(db, insSQL, -1, &insStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(insStmt) }
+            sqlite3_bind_int64(insStmt, 1, meetingId)
+            _ = sqlite3_step(insStmt)
+        }
+    }
+
+    private func syncDictationFTSLocked(db: OpaquePointer, dictationId: Int64) {
+        guard ftsEnabled else { return }
+        var delStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "DELETE FROM dictations_fts WHERE dictation_id = ?;", -1, &delStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(delStmt) }
+            sqlite3_bind_int64(delStmt, 1, dictationId)
+            _ = sqlite3_step(delStmt)
+        }
+        var insStmt: OpaquePointer?
+        let insSQL = """
+        INSERT INTO dictations_fts(dictation_id, title, content, app_name)
+        SELECT id, title, COALESCE(NULLIF(TRIM(edited_text), ''), final_text, raw_text), COALESCE(app_name, '')
+        FROM dictations WHERE id = ?;
+        """
+        if sqlite3_prepare_v2(db, insSQL, -1, &insStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(insStmt) }
+            sqlite3_bind_int64(insStmt, 1, dictationId)
+            _ = sqlite3_step(insStmt)
+        }
+    }
+
+    private func deleteDictationFTSLocked(db: OpaquePointer, dictationId: Int64) {
+        guard ftsEnabled else { return }
+        var delStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "DELETE FROM dictations_fts WHERE dictation_id = ?;", -1, &delStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(delStmt) }
+            sqlite3_bind_int64(delStmt, 1, dictationId)
+            _ = sqlite3_step(delStmt)
+        }
+    }
+
+    public static func buildFTS5Query(_ raw: String) -> String? {
+        var tokens: [String] = []
+        var current = ""
+        for scalar in raw.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                current.unicodeScalars.append(scalar)
+            } else if !current.isEmpty {
+                tokens.append(current)
+                current = ""
+            }
+        }
+        if !current.isEmpty {
+            tokens.append(current)
+        }
+        let cleaned = tokens
+            .map { $0.replacingOccurrences(of: "\"", with: "") }
+            .filter { !$0.isEmpty }
+            .prefix(12)
+        guard !cleaned.isEmpty else { return nil }
+        return cleaned.map { "\"\($0)\"*" }.joined(separator: " ")
+    }
+
+    public func searchFTS(query: String, limit: Int = 40) -> [FTSSearchHit] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, limit > 0 else { return [] }
+
+        return queue.sync {
+            guard let db else { return [] }
+            guard ftsEnabled, let ftsQuery = Self.buildFTS5Query(trimmed) else {
+                return searchFallbackLikeLocked(db: db, query: trimmed, limit: limit)
+            }
+
+            var hits: [FTSSearchHit] = []
+            let perTableLimit = Int32(max(10, limit))
+
+            // 1. Meetings FTS
+            let meetingsSQL = """
+            SELECT meetings_fts.meeting_id,
+                   m.title,
+                   snippet(meetings_fts, -1, '«', '»', '…', 18) AS snip,
+                   bm25(meetings_fts) AS rank,
+                   m.summary_md,
+                   m.context_hint
+            FROM meetings_fts
+            JOIN meetings m ON m.id = meetings_fts.meeting_id
+            WHERE meetings_fts MATCH ?
+            ORDER BY rank ASC
+            LIMIT ?;
+            """
+            var mStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, meetingsSQL, -1, &mStmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(mStmt) }
+                sqlite3_bind_text(mStmt, 1, ftsQuery, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int(mStmt, 2, perTableLimit)
+                while sqlite3_step(mStmt) == SQLITE_ROW {
+                    let meetingId = sqlite3_column_int64(mStmt, 0)
+                    let title = columnString(mStmt, 1)
+                    let rawSnip = columnString(mStmt, 2).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rank = sqlite3_column_double(mStmt, 3)
+                    let fallback = columnString(mStmt, 4).isEmpty ? columnString(mStmt, 5) : columnString(mStmt, 4)
+                    let snippet = rawSnip.isEmpty ? String(fallback.prefix(140)) : rawSnip
+                    hits.append(FTSSearchHit(
+                        kind: .meeting,
+                        recordId: meetingId,
+                        parentMeetingId: meetingId,
+                        title: title,
+                        snippet: snippet,
+                        rank: rank
+                    ))
+                }
+            }
+
+            // 2. Meeting Segments FTS
+            let segmentsSQL = """
+            SELECT meeting_segments_fts.segment_id,
+                   meeting_segments_fts.meeting_id,
+                   m.title,
+                   meeting_segments_fts.speaker_label,
+                   snippet(meeting_segments_fts, -1, '«', '»', '…', 18) AS snip,
+                   bm25(meeting_segments_fts) AS rank
+            FROM meeting_segments_fts
+            JOIN meetings m ON m.id = meeting_segments_fts.meeting_id
+            WHERE meeting_segments_fts MATCH ?
+            ORDER BY rank ASC
+            LIMIT ?;
+            """
+            var sStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, segmentsSQL, -1, &sStmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(sStmt) }
+                sqlite3_bind_text(sStmt, 1, ftsQuery, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int(sStmt, 2, perTableLimit)
+                while sqlite3_step(sStmt) == SQLITE_ROW {
+                    let segId = sqlite3_column_int64(sStmt, 0)
+                    let meetingId = sqlite3_column_int64(sStmt, 1)
+                    let meetingTitle = columnString(sStmt, 2)
+                    let speaker = columnString(sStmt, 3).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rawSnip = columnString(sStmt, 4).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rank = sqlite3_column_double(sStmt, 5)
+                    let formattedSnip: String
+                    if !speaker.isEmpty && !rawSnip.hasPrefix(speaker) && !rawSnip.hasPrefix("«\(speaker)") {
+                        formattedSnip = "\(speaker): \(rawSnip)"
+                    } else {
+                        formattedSnip = rawSnip
+                    }
+                    hits.append(FTSSearchHit(
+                        kind: .segment,
+                        recordId: segId,
+                        parentMeetingId: meetingId,
+                        title: meetingTitle,
+                        snippet: formattedSnip,
+                        rank: rank
+                    ))
+                }
+            }
+
+            // 3. Dictations FTS
+            let dictationsSQL = """
+            SELECT dictations_fts.dictation_id,
+                   d.title,
+                   COALESCE(d.app_name, ''),
+                   snippet(dictations_fts, -1, '«', '»', '…', 18) AS snip,
+                   bm25(dictations_fts) AS rank
+            FROM dictations_fts
+            JOIN dictations d ON d.id = dictations_fts.dictation_id
+            WHERE dictations_fts MATCH ?
+            ORDER BY rank ASC
+            LIMIT ?;
+            """
+            var dStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, dictationsSQL, -1, &dStmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(dStmt) }
+                sqlite3_bind_text(dStmt, 1, ftsQuery, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int(dStmt, 2, perTableLimit)
+                while sqlite3_step(dStmt) == SQLITE_ROW {
+                    let dictId = sqlite3_column_int64(dStmt, 0)
+                    let rawTitle = columnString(dStmt, 1).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let appName = columnString(dStmt, 2).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rawSnip = columnString(dStmt, 3).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rank = sqlite3_column_double(dStmt, 4)
+                    let displayTitle = !rawTitle.isEmpty ? rawTitle : (!appName.isEmpty ? appName : "Dictation")
+                    hits.append(FTSSearchHit(
+                        kind: .dictation,
+                        recordId: dictId,
+                        parentMeetingId: nil,
+                        title: displayTitle,
+                        snippet: rawSnip,
+                        rank: rank
+                    ))
+                }
+            }
+
+            hits.sort { lhs, rhs in
+                if lhs.rank != rhs.rank {
+                    return lhs.rank < rhs.rank
+                }
+                return lhs.recordId > rhs.recordId
+            }
+            return Array(hits.prefix(limit))
+        }
+    }
+
+    private func searchFallbackLikeLocked(db: OpaquePointer, query: String, limit: Int) -> [FTSSearchHit] {
+        let pattern = "%\(query)%"
+        let perTableLimit = Int32(max(10, limit))
+        var hits: [FTSSearchHit] = []
+
+        var mStmt: OpaquePointer?
+        let mSQL = "SELECT id, title, COALESCE(NULLIF(summary_md, ''), context_hint, title) FROM meetings WHERE title LIKE ? OR context_hint LIKE ? OR summary_md LIKE ? ORDER BY started_at DESC LIMIT ?;"
+        if sqlite3_prepare_v2(db, mSQL, -1, &mStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(mStmt) }
+            for i in 1...3 { sqlite3_bind_text(mStmt, Int32(i), pattern, -1, SQLITE_TRANSIENT) }
+            sqlite3_bind_int(mStmt, 4, perTableLimit)
+            while sqlite3_step(mStmt) == SQLITE_ROW {
+                let id = sqlite3_column_int64(mStmt, 0)
+                hits.append(FTSSearchHit(
+                    kind: .meeting,
+                    recordId: id,
+                    parentMeetingId: id,
+                    title: columnString(mStmt, 1),
+                    snippet: String(columnString(mStmt, 2).prefix(140)),
+                    rank: -1.0
+                ))
+            }
+        }
+
+        var sStmt: OpaquePointer?
+        let sSQL = """
+        SELECT s.id, s.meeting_id, m.title, s.speaker_label, COALESCE(NULLIF(TRIM(s.edited_text), ''), s.raw_text)
+        FROM meeting_segments s
+        JOIN meetings m ON m.id = s.meeting_id
+        WHERE s.speaker_label LIKE ? OR s.raw_text LIKE ? OR s.edited_text LIKE ?
+        ORDER BY s.created_at DESC
+        LIMIT ?;
+        """
+        if sqlite3_prepare_v2(db, sSQL, -1, &sStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(sStmt) }
+            for i in 1...3 { sqlite3_bind_text(sStmt, Int32(i), pattern, -1, SQLITE_TRANSIENT) }
+            sqlite3_bind_int(sStmt, 4, perTableLimit)
+            while sqlite3_step(sStmt) == SQLITE_ROW {
+                let speaker = columnString(sStmt, 3)
+                let content = String(columnString(sStmt, 4).prefix(140))
+                hits.append(FTSSearchHit(
+                    kind: .segment,
+                    recordId: sqlite3_column_int64(sStmt, 0),
+                    parentMeetingId: sqlite3_column_int64(sStmt, 1),
+                    title: columnString(sStmt, 2),
+                    snippet: speaker.isEmpty ? content : "\(speaker): \(content)",
+                    rank: -0.5
+                ))
+            }
+        }
+
+        var dStmt: OpaquePointer?
+        let dSQL = """
+        SELECT id, title, COALESCE(NULLIF(TRIM(edited_text), ''), final_text, raw_text)
+        FROM dictations
+        WHERE title LIKE ? OR raw_text LIKE ? OR final_text LIKE ? OR edited_text LIKE ? OR app_name LIKE ?
+        ORDER BY created_at DESC
+        LIMIT ?;
+        """
+        if sqlite3_prepare_v2(db, dSQL, -1, &dStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(dStmt) }
+            for i in 1...5 { sqlite3_bind_text(dStmt, Int32(i), pattern, -1, SQLITE_TRANSIENT) }
+            sqlite3_bind_int(dStmt, 6, perTableLimit)
+            while sqlite3_step(dStmt) == SQLITE_ROW {
+                hits.append(FTSSearchHit(
+                    kind: .dictation,
+                    recordId: sqlite3_column_int64(dStmt, 0),
+                    parentMeetingId: nil,
+                    title: columnString(dStmt, 1),
+                    snippet: String(columnString(dStmt, 2).prefix(140)),
+                    rank: -0.25
+                ))
+            }
+        }
+
+        return Array(hits.prefix(limit))
+    }
+
+    // MARK: - Global Meetings Chat
+
+    @discardableResult
+    public func createGlobalChatThread(title: String = "New Question") -> GlobalChatThread {
+        queue.sync {
+            let now = Date()
+            let ts = now.timeIntervalSince1970
+            let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "New Question" : title
+            guard let db else {
+                return GlobalChatThread(id: 0, title: cleanTitle, createdAt: now, updatedAt: now)
+            }
+            let sql = "INSERT INTO global_chat_threads (title, created_at, updated_at) VALUES (?, ?, ?);"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                return GlobalChatThread(id: 0, title: cleanTitle, createdAt: now, updatedAt: now)
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, cleanTitle, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(stmt, 2, ts)
+            sqlite3_bind_double(stmt, 3, ts)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                return GlobalChatThread(id: 0, title: cleanTitle, createdAt: now, updatedAt: now)
+            }
+            return GlobalChatThread(
+                id: sqlite3_last_insert_rowid(db),
+                title: cleanTitle,
+                createdAt: now,
+                updatedAt: now
+            )
+        }
+    }
+
+    public func fetchGlobalChatThreads(limit: Int = 50) -> [GlobalChatThread] {
+        queue.sync {
+            guard let db else { return [] }
+            let sql = """
+            SELECT id, title, created_at, updated_at
+            FROM global_chat_threads
+            ORDER BY updated_at DESC, id DESC
+            LIMIT ?;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int(stmt, 1, Int32(max(1, limit)))
+            var out: [GlobalChatThread] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                out.append(GlobalChatThread(
+                    id: sqlite3_column_int64(stmt, 0),
+                    title: columnString(stmt, 1),
+                    createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 2)),
+                    updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
+                ))
+            }
+            return out
+        }
+    }
+
+    public func updateGlobalChatThreadTitle(id: Int64, title: String) {
+        queue.sync {
+            guard let db else { return }
+            let sql = "UPDATE global_chat_threads SET title = ?, updated_at = ? WHERE id = ?;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, title, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(stmt, 2, Date().timeIntervalSince1970)
+            sqlite3_bind_int64(stmt, 3, id)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    public func deleteGlobalChatThread(id: Int64) {
+        queue.sync {
+            guard let db else { return }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "DELETE FROM global_chat_threads WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, id)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    @discardableResult
+    public func insertGlobalChatMessage(
+        threadId: Int64,
+        role: MeetingChatRole,
+        text: String,
+        citations: [GlobalChatCitation] = []
+    ) -> GlobalChatMessage {
+        queue.sync {
+            let now = Date()
+            let ts = now.timeIntervalSince1970
+            let citationsJSON: String
+            if citations.isEmpty {
+                citationsJSON = "[]"
+            } else if let data = try? JSONEncoder().encode(citations),
+                      let str = String(data: data, encoding: .utf8) {
+                citationsJSON = str
+            } else {
+                citationsJSON = "[]"
+            }
+
+            guard let db else {
+                return GlobalChatMessage(id: 0, threadId: threadId, role: role, text: text, citations: citations, createdAt: now)
+            }
+            let sql = """
+            INSERT INTO global_chat_messages (thread_id, role, text, citations_json, created_at)
+            VALUES (?, ?, ?, ?, ?);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                return GlobalChatMessage(id: 0, threadId: threadId, role: role, text: text, citations: citations, createdAt: now)
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, threadId)
+            sqlite3_bind_text(stmt, 2, role.rawValue, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 3, text, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 4, citationsJSON, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(stmt, 5, ts)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                return GlobalChatMessage(id: 0, threadId: threadId, role: role, text: text, citations: citations, createdAt: now)
+            }
+            let insertedId = sqlite3_last_insert_rowid(db)
+
+            var touchStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "UPDATE global_chat_threads SET updated_at = ? WHERE id = ?;", -1, &touchStmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(touchStmt) }
+                sqlite3_bind_double(touchStmt, 1, ts)
+                sqlite3_bind_int64(touchStmt, 2, threadId)
+                _ = sqlite3_step(touchStmt)
+            }
+
+            return GlobalChatMessage(
+                id: insertedId,
+                threadId: threadId,
+                role: role,
+                text: text,
+                citations: citations,
+                createdAt: now
+            )
+        }
+    }
+
+    public func fetchGlobalChatMessages(threadId: Int64) -> [GlobalChatMessage] {
+        queue.sync {
+            guard let db else { return [] }
+            let sql = """
+            SELECT id, thread_id, role, text, citations_json, created_at
+            FROM global_chat_messages
+            WHERE thread_id = ?
+            ORDER BY id ASC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, threadId)
+            let decoder = JSONDecoder()
+            var out: [GlobalChatMessage] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let rawCitations = columnString(stmt, 4)
+                let citations: [GlobalChatCitation]
+                if let data = rawCitations.data(using: .utf8),
+                   let decoded = try? decoder.decode([GlobalChatCitation].self, from: data) {
+                    citations = decoded
+                } else {
+                    citations = []
+                }
+                out.append(GlobalChatMessage(
+                    id: sqlite3_column_int64(stmt, 0),
+                    threadId: sqlite3_column_int64(stmt, 1),
+                    role: MeetingChatRole(rawValue: columnString(stmt, 2)) ?? .user,
+                    text: columnString(stmt, 3),
+                    citations: citations,
+                    createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5))
+                ))
+            }
+            return out
+        }
+    }
+
+    // MARK: - Learning Analytics
+
+    public func fetchLearningAnalytics() -> LearningAnalyticsSnapshot {
+        queue.sync {
+            guard let db else { return LearningAnalyticsSnapshot() }
+
+            let totalDictations = scalarIntLocked(db: db, sql: "SELECT COUNT(*) FROM dictations;")
+            let manuallyEditedDictations = scalarIntLocked(
+                db: db,
+                sql: "SELECT COUNT(*) FROM dictations WHERE edited_text IS NOT NULL AND TRIM(edited_text) != '' AND TRIM(edited_text) != TRIM(final_text);"
+            )
+            let totalAutoCorrectionsApplied = scalarIntLocked(
+                db: db,
+                sql: "SELECT COALESCE(SUM(applied_corrections_count), 0) FROM dictations;"
+            )
+            let dictionaryTermsCount = scalarIntLocked(db: db, sql: "SELECT COUNT(*) FROM dictionary_terms;")
+            let autoLearnedTermsCount = scalarIntLocked(
+                db: db,
+                sql: "SELECT COUNT(*) FROM dictionary_terms WHERE source != 'manual';"
+            )
+            let correctionRulesCount = scalarIntLocked(db: db, sql: "SELECT COUNT(*) FROM correction_pairs;")
+            let totalRuleConfirmations = scalarIntLocked(
+                db: db,
+                sql: "SELECT COALESCE(SUM(confirm_count), 0) FROM correction_pairs;"
+            )
+            let learnedAliasesCount = scalarIntLocked(db: db, sql: "SELECT COUNT(*) FROM learned_action_aliases;")
+            let speakerProfilesCount = scalarIntLocked(db: db, sql: "SELECT COUNT(*) FROM speaker_profiles;")
+
+            var topReplacements: [CorrectionPair] = []
+            let topSQL = """
+            SELECT id, wrong_text, right_text, app_bundle_id, confirm_count, auto_apply, created_at, updated_at
+            FROM correction_pairs
+            ORDER BY confirm_count DESC, updated_at DESC
+            LIMIT 10;
+            """
+            var topStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, topSQL, -1, &topStmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(topStmt) }
+                while sqlite3_step(topStmt) == SQLITE_ROW {
+                    topReplacements.append(CorrectionPair(
+                        id: sqlite3_column_int64(topStmt, 0),
+                        wrongText: columnString(topStmt, 1),
+                        rightText: columnString(topStmt, 2),
+                        appBundleId: columnOptionalString(topStmt, 3),
+                        confirmCount: Int(sqlite3_column_int(topStmt, 4)),
+                        autoApply: sqlite3_column_int(topStmt, 5) != 0,
+                        createdAt: Date(timeIntervalSince1970: sqlite3_column_double(topStmt, 6)),
+                        updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(topStmt, 7))
+                    ))
+                }
+            }
+
+            var appBreakdown: [LearningAppBreakdown] = []
+            let appSQL = """
+            SELECT COALESCE(NULLIF(TRIM(app_name), ''), NULLIF(TRIM(app_bundle_id), ''), 'Unknown') AS app_label,
+                   COUNT(*) AS dict_count,
+                   COALESCE(SUM(applied_corrections_count), 0) AS corr_applied
+            FROM dictations
+            GROUP BY app_label
+            ORDER BY dict_count DESC, corr_applied DESC, app_label ASC
+            LIMIT 20;
+            """
+            var appStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, appSQL, -1, &appStmt, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(appStmt) }
+                while sqlite3_step(appStmt) == SQLITE_ROW {
+                    appBreakdown.append(LearningAppBreakdown(
+                        appName: columnString(appStmt, 0),
+                        dictationsCount: Int(sqlite3_column_int(appStmt, 1)),
+                        correctionsApplied: Int(sqlite3_column_int(appStmt, 2))
+                    ))
+                }
+            }
+
+            return LearningAnalyticsSnapshot(
+                totalDictations: totalDictations,
+                manuallyEditedDictations: manuallyEditedDictations,
+                totalAutoCorrectionsApplied: totalAutoCorrectionsApplied,
+                dictionaryTermsCount: dictionaryTermsCount,
+                autoLearnedTermsCount: autoLearnedTermsCount,
+                correctionRulesCount: correctionRulesCount,
+                totalRuleConfirmations: totalRuleConfirmations,
+                learnedAliasesCount: learnedAliasesCount,
+                speakerProfilesCount: speakerProfilesCount,
+                topReplacements: topReplacements,
+                appBreakdown: appBreakdown
+            )
+        }
+    }
+
+    // MARK: - Knowledge Backup & Restore
+
+    public func replaceAllKnowledge(
+        terms: [DictionaryTerm],
+        pairs: [CorrectionPair],
+        aliases: [LearnedActionAlias],
+        profiles: [SpeakerProfile]
+    ) {
+        queue.sync {
+            guard let db else { return }
+            guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else { return }
+            _ = sqlite3_exec(db, """
+                DELETE FROM dictionary_terms;
+                DELETE FROM correction_pairs;
+                DELETE FROM learned_action_aliases;
+                DELETE FROM speaker_profiles;
+                """, nil, nil, nil)
+
+            for term in terms {
+                _ = upsertImportedTermLocked(db: db, term: term)
+            }
+            for pair in pairs {
+                _ = upsertImportedCorrectionLocked(db: db, pair: pair)
+            }
+            for alias in aliases {
+                _ = upsertImportedAliasLocked(db: db, alias: alias)
+            }
+            for profile in profiles {
+                _ = upsertImportedSpeakerProfileLocked(db: db, profile: profile, blendExisting: false)
+            }
+
+            if sqlite3_exec(db, "COMMIT;", nil, nil, nil) != SQLITE_OK {
+                _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            }
+        }
+    }
+
+    @discardableResult
+    public func mergeKnowledge(
+        terms: [DictionaryTerm],
+        pairs: [CorrectionPair],
+        aliases: [LearnedActionAlias],
+        profiles: [SpeakerProfile]
+    ) -> (terms: Int, pairs: Int, aliases: Int, profiles: Int) {
+        queue.sync {
+            guard let db else { return (0, 0, 0, 0) }
+            guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else { return (0, 0, 0, 0) }
+
+            var termsCount = 0
+            for term in terms {
+                if upsertImportedTermLocked(db: db, term: term) { termsCount += 1 }
+            }
+            var pairsCount = 0
+            for pair in pairs {
+                if upsertImportedCorrectionLocked(db: db, pair: pair) { pairsCount += 1 }
+            }
+            var aliasesCount = 0
+            for alias in aliases {
+                if upsertImportedAliasLocked(db: db, alias: alias) { aliasesCount += 1 }
+            }
+            var profilesCount = 0
+            for profile in profiles {
+                if upsertImportedSpeakerProfileLocked(db: db, profile: profile, blendExisting: true) { profilesCount += 1 }
+            }
+
+            if sqlite3_exec(db, "COMMIT;", nil, nil, nil) != SQLITE_OK {
+                _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+                return (0, 0, 0, 0)
+            }
+            return (termsCount, pairsCount, aliasesCount, profilesCount)
+        }
+    }
+
+    private func upsertImportedTermLocked(db: OpaquePointer, term: DictionaryTerm) -> Bool {
+        let trimmed = term.phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let norm = trimmed.lowercased()
+        let cleanedBundle = term.appBundleId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bundle: String? = (cleanedBundle?.isEmpty == false) ? cleanedBundle : nil
+        let usage = max(1, term.usageCount)
+        let createdTs = term.createdAt.timeIntervalSince1970
+        let updatedTs = term.updatedAt.timeIntervalSince1970
+
+        let selectSQL = bundle == nil
+            ? "SELECT id, boost_score, usage_count, updated_at FROM dictionary_terms WHERE phrase_norm = ? AND app_bundle_id IS NULL LIMIT 1;"
+            : "SELECT id, boost_score, usage_count, updated_at FROM dictionary_terms WHERE phrase_norm = ? AND app_bundle_id = ? LIMIT 1;"
+        var selStmt: OpaquePointer?
+        var existing: (id: Int64, boost: Double, usage: Int, updated: Double)?
+        if sqlite3_prepare_v2(db, selectSQL, -1, &selStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(selStmt) }
+            sqlite3_bind_text(selStmt, 1, norm, -1, SQLITE_TRANSIENT)
+            if let bundle { sqlite3_bind_text(selStmt, 2, bundle, -1, SQLITE_TRANSIENT) }
+            if sqlite3_step(selStmt) == SQLITE_ROW {
+                existing = (
+                    sqlite3_column_int64(selStmt, 0),
+                    sqlite3_column_double(selStmt, 1),
+                    Int(sqlite3_column_int(selStmt, 2)),
+                    sqlite3_column_double(selStmt, 3)
+                )
+            }
+        }
+
+        if let existing {
+            let upd = "UPDATE dictionary_terms SET phrase = ?, boost_score = ?, usage_count = ?, source = ?, updated_at = ? WHERE id = ?;"
+            var uStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, upd, -1, &uStmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(uStmt) }
+            sqlite3_bind_text(uStmt, 1, trimmed, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(uStmt, 2, max(existing.boost, term.boostScore))
+            sqlite3_bind_int(uStmt, 3, Int32(max(existing.usage, usage)))
+            sqlite3_bind_text(uStmt, 4, term.source.rawValue, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(uStmt, 5, max(existing.updated, updatedTs))
+            sqlite3_bind_int64(uStmt, 6, existing.id)
+            return sqlite3_step(uStmt) == SQLITE_DONE
+        } else {
+            let ins = """
+            INSERT INTO dictionary_terms (phrase, phrase_norm, app_bundle_id, boost_score, usage_count, source, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """
+            var iStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, ins, -1, &iStmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(iStmt) }
+            sqlite3_bind_text(iStmt, 1, trimmed, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(iStmt, 2, norm, -1, SQLITE_TRANSIENT)
+            bindOptionalText(iStmt, 3, bundle)
+            sqlite3_bind_double(iStmt, 4, term.boostScore)
+            sqlite3_bind_int(iStmt, 5, Int32(usage))
+            sqlite3_bind_text(iStmt, 6, term.source.rawValue, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(iStmt, 7, createdTs)
+            sqlite3_bind_double(iStmt, 8, updatedTs)
+            return sqlite3_step(iStmt) == SQLITE_DONE
+        }
+    }
+
+    private func upsertImportedCorrectionLocked(db: OpaquePointer, pair: CorrectionPair) -> Bool {
+        let wrong = pair.wrongText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let right = pair.rightText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !wrong.isEmpty, !right.isEmpty else { return false }
+        let norm = wrong.lowercased()
+        let cleanedBundle = pair.appBundleId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bundle: String? = (cleanedBundle?.isEmpty == false) ? cleanedBundle : nil
+        let confirms = max(1, pair.confirmCount)
+        let createdTs = pair.createdAt.timeIntervalSince1970
+        let updatedTs = pair.updatedAt.timeIntervalSince1970
+
+        let selectSQL = bundle == nil
+            ? "SELECT id, confirm_count, updated_at FROM correction_pairs WHERE wrong_norm = ? AND app_bundle_id IS NULL LIMIT 1;"
+            : "SELECT id, confirm_count, updated_at FROM correction_pairs WHERE wrong_norm = ? AND app_bundle_id = ? LIMIT 1;"
+        var selStmt: OpaquePointer?
+        var existing: (id: Int64, confirms: Int, updated: Double)?
+        if sqlite3_prepare_v2(db, selectSQL, -1, &selStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(selStmt) }
+            sqlite3_bind_text(selStmt, 1, norm, -1, SQLITE_TRANSIENT)
+            if let bundle { sqlite3_bind_text(selStmt, 2, bundle, -1, SQLITE_TRANSIENT) }
+            if sqlite3_step(selStmt) == SQLITE_ROW {
+                existing = (
+                    sqlite3_column_int64(selStmt, 0),
+                    Int(sqlite3_column_int(selStmt, 1)),
+                    sqlite3_column_double(selStmt, 2)
+                )
+            }
+        }
+
+        if let existing {
+            let upd = "UPDATE correction_pairs SET wrong_text = ?, right_text = ?, confirm_count = ?, auto_apply = ?, updated_at = ? WHERE id = ?;"
+            var uStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, upd, -1, &uStmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(uStmt) }
+            sqlite3_bind_text(uStmt, 1, wrong, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(uStmt, 2, right, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int(uStmt, 3, Int32(max(existing.confirms, confirms)))
+            sqlite3_bind_int(uStmt, 4, pair.autoApply ? 1 : 0)
+            sqlite3_bind_double(uStmt, 5, max(existing.updated, updatedTs))
+            sqlite3_bind_int64(uStmt, 6, existing.id)
+            return sqlite3_step(uStmt) == SQLITE_DONE
+        } else {
+            let ins = """
+            INSERT INTO correction_pairs (wrong_text, wrong_norm, right_text, app_bundle_id, confirm_count, auto_apply, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """
+            var iStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, ins, -1, &iStmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(iStmt) }
+            sqlite3_bind_text(iStmt, 1, wrong, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(iStmt, 2, norm, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(iStmt, 3, right, -1, SQLITE_TRANSIENT)
+            bindOptionalText(iStmt, 4, bundle)
+            sqlite3_bind_int(iStmt, 5, Int32(confirms))
+            sqlite3_bind_int(iStmt, 6, pair.autoApply ? 1 : 0)
+            sqlite3_bind_double(iStmt, 7, createdTs)
+            sqlite3_bind_double(iStmt, 8, updatedTs)
+            return sqlite3_step(iStmt) == SQLITE_DONE
+        }
+    }
+
+    private func upsertImportedAliasLocked(db: OpaquePointer, alias: LearnedActionAlias) -> Bool {
+        let trimmedQuery = alias.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTool = alias.tool.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTitle = alias.targetTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty, !trimmedTool.isEmpty, !trimmedTitle.isEmpty else { return false }
+
+        let fallbackNorm = PartialMatchResolver.normalize(trimmedQuery)
+        let queryNorm = !alias.queryNorm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? alias.queryNorm.trimmingCharacters(in: .whitespacesAndNewlines)
+            : (fallbackNorm.isEmpty ? trimmedQuery.lowercased() : fallbackNorm)
+        let cleanedPath = alias.targetPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path: String? = (cleanedPath?.isEmpty == false) ? cleanedPath : nil
+        let cleanedBundle = alias.appBundleId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bundle: String? = (cleanedBundle?.isEmpty == false) ? cleanedBundle : nil
+        let confirms = max(1, alias.confirmCount)
+        let createdTs = alias.createdAt.timeIntervalSince1970
+        let updatedTs = alias.updatedAt.timeIntervalSince1970
+
+        let selectSQL = """
+        SELECT id, confirm_count, updated_at
+        FROM learned_action_aliases
+        WHERE query_norm = ? AND tool = ? AND ((? IS NULL AND app_bundle_id IS NULL) OR app_bundle_id = ?)
+        LIMIT 1;
+        """
+        var selStmt: OpaquePointer?
+        var existing: (id: Int64, confirms: Int, updated: Double)?
+        if sqlite3_prepare_v2(db, selectSQL, -1, &selStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(selStmt) }
+            sqlite3_bind_text(selStmt, 1, queryNorm, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(selStmt, 2, trimmedTool, -1, SQLITE_TRANSIENT)
+            bindOptionalText(selStmt, 3, bundle)
+            bindOptionalText(selStmt, 4, bundle)
+            if sqlite3_step(selStmt) == SQLITE_ROW {
+                existing = (
+                    sqlite3_column_int64(selStmt, 0),
+                    Int(sqlite3_column_int(selStmt, 1)),
+                    sqlite3_column_double(selStmt, 2)
+                )
+            }
+        }
+
+        if let existing {
+            let upd = "UPDATE learned_action_aliases SET query = ?, target_title = ?, target_path = ?, confirm_count = ?, updated_at = ? WHERE id = ?;"
+            var uStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, upd, -1, &uStmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(uStmt) }
+            sqlite3_bind_text(uStmt, 1, trimmedQuery, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(uStmt, 2, trimmedTitle, -1, SQLITE_TRANSIENT)
+            bindOptionalText(uStmt, 3, path)
+            sqlite3_bind_int(uStmt, 4, Int32(max(existing.confirms, confirms)))
+            sqlite3_bind_double(uStmt, 5, max(existing.updated, updatedTs))
+            sqlite3_bind_int64(uStmt, 6, existing.id)
+            return sqlite3_step(uStmt) == SQLITE_DONE
+        } else {
+            let ins = """
+            INSERT INTO learned_action_aliases (
+                query, query_norm, tool, target_title, target_path, app_bundle_id, confirm_count, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """
+            var iStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, ins, -1, &iStmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(iStmt) }
+            sqlite3_bind_text(iStmt, 1, trimmedQuery, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(iStmt, 2, queryNorm, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(iStmt, 3, trimmedTool, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(iStmt, 4, trimmedTitle, -1, SQLITE_TRANSIENT)
+            bindOptionalText(iStmt, 5, path)
+            bindOptionalText(iStmt, 6, bundle)
+            sqlite3_bind_int(iStmt, 7, Int32(confirms))
+            sqlite3_bind_double(iStmt, 8, createdTs)
+            sqlite3_bind_double(iStmt, 9, updatedTs)
+            return sqlite3_step(iStmt) == SQLITE_DONE
+        }
+    }
+
+    private func upsertImportedSpeakerProfileLocked(db: OpaquePointer, profile: SpeakerProfile, blendExisting: Bool) -> Bool {
+        let trimmed = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !profile.centroid.isEmpty else { return false }
+        let norm = trimmed.lowercased()
+        let samples = max(1, profile.sampleCount)
+        let createdTs = profile.createdAt.timeIntervalSince1970
+        let updatedTs = profile.updatedAt.timeIntervalSince1970
+
+        var existing: (id: Int64, centroid: [Float], count: Int, notes: String, updated: Double)?
+        var selStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT id, centroid_blob, sample_count, notes, updated_at FROM speaker_profiles WHERE name_norm = ? LIMIT 1;", -1, &selStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(selStmt) }
+            sqlite3_bind_text(selStmt, 1, norm, -1, SQLITE_TRANSIENT)
+            if sqlite3_step(selStmt) == SQLITE_ROW {
+                existing = (
+                    sqlite3_column_int64(selStmt, 0),
+                    SpeakerProfile.decodeEmbedding(columnOptionalBlob(selStmt, 1)) ?? [],
+                    Int(sqlite3_column_int(selStmt, 2)),
+                    columnString(selStmt, 3),
+                    sqlite3_column_double(selStmt, 4)
+                )
+            }
+        }
+
+        if let existing {
+            let finalCentroid: [Float]
+            let finalCount: Int
+            if blendExisting, !existing.centroid.isEmpty, existing.centroid.count == profile.centroid.count {
+                // Weighted centroid merge by sample counts
+                let w1 = Float(max(1, existing.count))
+                let w2 = Float(samples)
+                var sum = [Float](repeating: 0, count: existing.centroid.count)
+                for i in 0..<sum.count {
+                    sum[i] = existing.centroid[i] * w1 + profile.centroid[i] * w2
+                }
+                let normVal = sqrt(sum.reduce(0) { $0 + $1 * $1 })
+                finalCentroid = normVal > 1e-6 ? sum.map { $0 / normVal } : profile.centroid
+                finalCount = existing.count + samples
+            } else {
+                finalCentroid = profile.centroid
+                finalCount = max(existing.count, samples)
+            }
+            let mergedNotes = profile.notes.isEmpty ? existing.notes : profile.notes
+            let upd = "UPDATE speaker_profiles SET name = ?, centroid_blob = ?, sample_count = ?, notes = ?, updated_at = ? WHERE id = ?;"
+            var uStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, upd, -1, &uStmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(uStmt) }
+            sqlite3_bind_text(uStmt, 1, trimmed, -1, SQLITE_TRANSIENT)
+            bindOptionalBlob(uStmt, 2, SpeakerProfile.encodeEmbedding(finalCentroid))
+            sqlite3_bind_int(uStmt, 3, Int32(finalCount))
+            sqlite3_bind_text(uStmt, 4, mergedNotes, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(uStmt, 5, max(existing.updated, updatedTs))
+            sqlite3_bind_int64(uStmt, 6, existing.id)
+            return sqlite3_step(uStmt) == SQLITE_DONE
+        } else {
+            let ins = """
+            INSERT INTO speaker_profiles (name, name_norm, centroid_blob, sample_count, notes, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?);
+            """
+            var iStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, ins, -1, &iStmt, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(iStmt) }
+            sqlite3_bind_text(iStmt, 1, trimmed, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(iStmt, 2, norm, -1, SQLITE_TRANSIENT)
+            bindOptionalBlob(iStmt, 3, SpeakerProfile.encodeEmbedding(profile.centroid))
+            sqlite3_bind_int(iStmt, 4, Int32(samples))
+            sqlite3_bind_text(iStmt, 5, profile.notes, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(iStmt, 6, createdTs)
+            sqlite3_bind_double(iStmt, 7, updatedTs)
+            return sqlite3_step(iStmt) == SQLITE_DONE
+        }
+    }
+
+    private func scalarIntLocked(db: OpaquePointer, sql: String) -> Int {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return 0 }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
+        return Int(sqlite3_column_int64(stmt, 0))
     }
 
     // MARK: - Helpers

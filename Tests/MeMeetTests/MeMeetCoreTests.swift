@@ -1,22 +1,35 @@
-#if canImport(XCTest)
-import XCTest
+import Testing
 import Foundation
 @testable import MeMeetCore
 
-final class MeMeetCoreTests: XCTestCase {
-    func testDiffLearningExtractsCyrillicAndEnglishPairs() {
+@Suite("MeMeet Core", .serialized)
+struct MeMeetCoreTests {
+    private static var repoModelsPath: String {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("models")
+            .path
+    }
+
+    private static var repoModelPaths: ModelPaths {
+        ModelPaths(directory: repoModelsPath)
+    }
+
+    @Test func testDiffLearningExtractsCyrillicAndEnglishPairs() {
         let original = "Смотри, я использую приложение Гранула и с пещеркой нишен"
         let edited = "Смотри, я использую приложение Granola и speech recognition"
 
         let learned = DiffLearningEngine.analyzeEdit(original: original, edited: edited)
 
-        XCTAssertTrue(learned.learnedTerms.contains("Granola"))
-        XCTAssertTrue(learned.learnedTerms.contains("speech recognition"))
-        XCTAssertTrue(learned.learnedPairs.contains(where: { $0.wrong == "Гранула" && $0.right == "Granola" }))
-        XCTAssertTrue(learned.learnedPairs.contains(where: { $0.wrong == "с пещеркой нишен" && $0.right == "speech recognition" }))
+        #expect(learned.learnedTerms.contains("Granola"))
+        #expect(learned.learnedTerms.contains("speech recognition"))
+        #expect(learned.learnedPairs.contains(where: { $0.wrong == "Гранула" && $0.right == "Granola" }))
+        #expect(learned.learnedPairs.contains(where: { $0.wrong == "с пещеркой нишен" && $0.right == "speech recognition" }))
     }
 
-    func testDeterministicCorrectionPassRespectsUnicodeBoundaries() {
+    @Test func testDeterministicCorrectionPassRespectsUnicodeBoundaries() {
         let pairs = [
             CorrectionPair(wrongText: "Гранула", rightText: "Granola", confirmCount: 2, autoApply: true),
             CorrectionPair(wrongText: "с пещеркой нишен", rightText: "speech recognition", confirmCount: 1, autoApply: true),
@@ -26,11 +39,11 @@ final class MeMeetCoreTests: XCTestCase {
         let input = "Мне нравится Гранула, потому что с пещеркой нишен работает круто. А краунд учится."
         let out = DiffLearningEngine.applyCorrections(to: input, pairs: pairs)
 
-        XCTAssertEqual(out.appliedCount, 3)
-        XCTAssertEqual(out.text, "Мне нравится Granola, потому что speech recognition работает круто. А Granola учится.")
+        #expect(out.appliedCount == 3)
+        #expect(out.text == "Мне нравится Granola, потому что speech recognition работает круто. А Granola учится.")
     }
 
-    func testSQLitePersistenceAndAppScopedPriority() throws {
+    @Test func testSQLitePersistenceAndAppScopedPriority() throws {
         let tmpPath = NSTemporaryDirectory() + "memeet-test-\(UUID().uuidString).sqlite"
         defer { try? FileManager.default.removeItem(atPath: tmpPath) }
 
@@ -40,9 +53,9 @@ final class MeMeetCoreTests: XCTestCase {
         try db.upsertTerm(phrase: "Granola", appBundleId: "ru.keepcoder.Telegram", source: .autoEdit)
 
         let xcodeTerms = try db.fetchTerms(forAppBundleId: "com.apple.dt.Xcode")
-        XCTAssertEqual(xcodeTerms.first?.phrase, "SwiftUI")
-        XCTAssertTrue(xcodeTerms.contains(where: { $0.phrase == "TinyASR" }))
-        XCTAssertFalse(xcodeTerms.contains(where: { $0.phrase == "Granola" }))
+        #expect(xcodeTerms.first?.phrase == "SwiftUI")
+        #expect(xcodeTerms.contains(where: { $0.phrase == "TinyASR" }))
+        #expect(!xcodeTerms.contains(where: { $0.phrase == "Granola" }))
 
         let learned = try DiffLearningEngine.learnAndPersist(
             database: db,
@@ -51,29 +64,21 @@ final class MeMeetCoreTests: XCTestCase {
             appBundleId: "com.apple.dt.Xcode",
             source: .transcriptEdit
         )
-        XCTAssertFalse(learned.isEmpty)
+        #expect(!learned.isEmpty)
 
         let corrections = try db.fetchCorrections(forAppBundleId: "com.apple.dt.Xcode", onlyAutoApply: true)
-        XCTAssertTrue(corrections.contains(where: { $0.wrongText == "Тини АСР" && $0.rightText == "TinyASR" }))
+        #expect(corrections.contains(where: { $0.wrongText == "Тини АСР" && $0.rightText == "TinyASR" }))
     }
 
+    @Test(.enabled(if: MeMeetCoreTests.repoModelPaths.isReady))
     func testTinyASREngineLoadsAndRunsSessionWithContextBiasing() throws {
-        // Locate models in repo root
-        let repoModels = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("models")
-            .path
+        let paths = Self.repoModelPaths
 
-        let paths = ModelPaths(directory: repoModels)
-        try XCTSkipUnless(paths.isReady, "Models not downloaded at \(repoModels)")
-
-        XCTAssertEqual(TinyASREngine.libraryVersion, 10)
+        #expect(TinyASREngine.libraryVersion == 10)
         let engine = try TinyASREngine(paths: paths)
-        XCTAssertTrue(engine.languages.contains("ru"))
-        XCTAssertTrue(engine.languages.contains("en"))
-        XCTAssertGreaterThan(engine.gcdThreads, 0)
+        #expect(engine.languages.contains("ru"))
+        #expect(engine.languages.contains("en"))
+        #expect(engine.gcdThreads > 0)
 
         let session = try engine.makeSession(language: "ru", beam: 4)
         session.setContextPhrases(["TinyASR", "Granola", "MeMeet", "speech recognition"], score: 1.45)
@@ -82,67 +87,67 @@ final class MeMeetCoreTests: XCTestCase {
         let silence = [Float](repeating: 0, count: 16_000)
         _ = session.push(samples: silence)
         let finalUpdate = session.finish()
-        XCTAssertEqual(finalUpdate.fullText, "")
+        #expect(finalUpdate.fullText == "")
     }
 
-    func testHotkeyBindingFormattingAndRoundTrip() throws {
+    @Test func testHotkeyBindingFormattingAndRoundTrip() throws {
         let ptt = HotkeyBinding.defaultPushToTalk
-        XCTAssertEqual(ptt.displayString, "Right ⌥")
-        XCTAssertTrue(ptt.isModifierOnly)
+        #expect(ptt.displayString == "Right ⌥")
+        #expect(ptt.isModifierOnly)
 
         let tog = HotkeyBinding.defaultToggle
-        XCTAssertEqual(tog.displayString, "⌥ Space")
-        XCTAssertFalse(tog.isModifierOnly)
-        XCTAssertEqual(tog.carbonModifiers, 2048)
+        #expect(tog.displayString == "⌥ Space")
+        #expect(!tog.isModifierOnly)
+        #expect(tog.carbonModifiers == 2048)
 
         let encoded = try JSONEncoder().encode(tog)
         let decoded = try JSONDecoder().decode(HotkeyBinding.self, from: encoded)
-        XCTAssertEqual(decoded, tog)
+        #expect(decoded == tog)
     }
 
-    func testMeetingStorageSegmentsAndSpeakerRename() throws {
+    @Test func testMeetingStorageSegmentsAndSpeakerRename() throws {
         let tmpPath = NSTemporaryDirectory() + "memeet-meetings-\(UUID().uuidString).sqlite"
         defer { try? FileManager.default.removeItem(atPath: tmpPath) }
 
         let db = try MeMeetDatabase(path: tmpPath)
         let meeting = try db.insertMeeting(MeetingRecord(title: "Sync 18:00", language: "ru", contextHint: "Саша, TinyASR"))
-        XCTAssertGreaterThan(meeting.id, 0)
+        #expect(meeting.id > 0)
 
         let s1 = try db.insertMeetingSegment(MeetingSegment(meetingId: meeting.id, channel: .me, startSec: 1.0, endSec: 4.0, rawText: "Привет!"))
         let s2 = try db.insertMeetingSegment(MeetingSegment(meetingId: meeting.id, channel: .remote, startSec: 4.5, endSec: 9.0, rawText: "Привет, тестируем Гранулу"))
-        XCTAssertGreaterThan(s1.id, 0)
-        XCTAssertGreaterThan(s2.id, 0)
+        #expect(s1.id > 0)
+        #expect(s2.id > 0)
 
         try db.updateMeetingSegmentEdit(id: s2.id, editedText: "Привет, тестируем Granola")
         try db.renameMeetingChannelSpeaker(meetingId: meeting.id, channel: .remote, newLabel: "Саша")
         try db.finishMeeting(id: meeting.id, endedAt: Date(), durationMs: 60_000)
 
         let fetched = try db.fetchMeetingSegments(meetingId: meeting.id)
-        XCTAssertEqual(fetched.count, 2)
-        XCTAssertEqual(fetched[1].speakerLabel, "Саша")
-        XCTAssertEqual(fetched[1].displayText, "Привет, тестируем Granola")
+        #expect(fetched.count == 2)
+        #expect(fetched[1].speakerLabel == "Саша")
+        #expect(fetched[1].displayText == "Привет, тестируем Granola")
 
         let meetings = try db.fetchMeetings(search: "Granola")
-        XCTAssertEqual(meetings.count, 1)
-        XCTAssertEqual(meetings[0].segmentCount, 2)
+        #expect(meetings.count == 1)
+        #expect(meetings[0].segmentCount == 2)
 
         try db.deleteMeeting(id: meeting.id)
-        XCTAssertTrue(try db.fetchMeetingSegments(meetingId: meeting.id).isEmpty)
+        #expect(try db.fetchMeetingSegments(meetingId: meeting.id).isEmpty)
     }
 
-    func testEchoDeduplicatorSuppressesSpeakerBleedOnly() {
+    @Test func testEchoDeduplicatorSuppressesSpeakerBleedOnly() {
         let dedup = EchoDeduplicator()
         dedup.recordRemote(text: "Да, отлично слышно, давай обсудим релиз завтра", startSec: 10.0, endSec: 14.0)
 
         // Bleed of remote speech picked up by mic 0.3s later -> suppressed
-        XCTAssertTrue(dedup.isLikelyEchoOfRemote(text: "отлично слышно давай обсудим релиз завтра", startSec: 10.3, endSec: 14.2))
+        #expect(dedup.isLikelyEchoOfRemote(text: "отлично слышно давай обсудим релиз завтра", startSec: 10.3, endSec: 14.2))
         // Different user reply at the same time -> kept
-        XCTAssertFalse(dedup.isLikelyEchoOfRemote(text: "Супер, тогда я закрою задачу сегодня вечером", startSec: 14.5, endSec: 17.0))
+        #expect(!dedup.isLikelyEchoOfRemote(text: "Супер, тогда я закрою задачу сегодня вечером", startSec: 14.5, endSec: 17.0))
         // Same phrase much later (user intentionally quoting) -> kept
-        XCTAssertFalse(dedup.isLikelyEchoOfRemote(text: "отлично слышно давай обсудим релиз завтра", startSec: 30.0, endSec: 34.0))
+        #expect(!dedup.isLikelyEchoOfRemote(text: "отлично слышно давай обсудим релиз завтра", startSec: 30.0, endSec: 34.0))
     }
 
-    func testLLMConfigRoundTripAndTimestampFormatting() throws {
+    @Test func testLLMConfigRoundTripAndTimestampFormatting() throws {
         let cfg = LLMConfiguration(
             dictationMode: .cloudHybrid,
             meetingSummaryMode: .offlineLocal,
@@ -154,14 +159,14 @@ final class MeMeetCoreTests: XCTestCase {
         )
         let data = try JSONEncoder().encode(cfg)
         let decoded = try JSONDecoder().decode(LLMConfiguration.self, from: data)
-        XCTAssertEqual(decoded, cfg)
+        #expect(decoded == cfg)
 
-        XCTAssertEqual(LLMService.formatTimestamp(5), "00:05")
-        XCTAssertEqual(LLMService.formatTimestamp(125), "02:05")
-        XCTAssertEqual(LLMService.formatTimestamp(3665), "1:01:05")
+        #expect(LLMService.formatTimestamp(5) == "00:05")
+        #expect(LLMService.formatTimestamp(125) == "02:05")
+        #expect(LLMService.formatTimestamp(3665) == "1:01:05")
     }
 
-    func testSpeakerDiarizerClusteringAndVoiceProfiles() throws {
+    @Test func testSpeakerDiarizerClusteringAndVoiceProfiles() throws {
         let prevLang = L10n.language
         L10n.language = .english
         defer { L10n.language = prevLang }
@@ -185,29 +190,29 @@ final class MeMeetCoreTests: XCTestCase {
         let a2 = diarizer.assignOnline(embedding: spkA2, durationSec: 2.5, savedProfiles: [])
         let shortInterjection = diarizer.assignOnline(embedding: nil, durationSec: 0.4, savedProfiles: [])
 
-        XCTAssertEqual(a1.clusterId, a2.clusterId)
-        XCTAssertNotEqual(a1.clusterId, b1.clusterId)
-        XCTAssertEqual(shortInterjection.clusterId, a2.clusterId)
+        #expect(a1.clusterId == a2.clusterId)
+        #expect(a1.clusterId != b1.clusterId)
+        #expect(shortInterjection.clusterId == a2.clusterId)
 
         // Save Speaker A as "Саша" in SQLite and verify automatic recognition in post-meeting refinement
         let tmpPath = NSTemporaryDirectory() + "memeet-profiles-\(UUID().uuidString).sqlite"
         defer { try? FileManager.default.removeItem(atPath: tmpPath) }
         let db = try MeMeetDatabase(path: tmpPath)
         let profile = try db.upsertSpeakerProfile(name: "Саша", newEmbeddings: [spkA])
-        XCTAssertEqual(profile.name, "Саша")
+        #expect(profile.name == "Саша")
 
         let segs = [
             MeetingSegment(id: 1, meetingId: 1, channel: .remote, startSec: 1.0, endSec: 4.0, rawText: "Привет", embedding: spkA2),
             MeetingSegment(id: 2, meetingId: 1, channel: .remote, startSec: 5.0, endSec: 8.0, rawText: "Добрый день", embedding: spkB)
         ]
         let refined = diarizer.refinePostMeeting(segments: segs, savedProfiles: [profile])
-        XCTAssertEqual(refined.count, 2)
-        XCTAssertEqual(refined[0].label, "Саша")
-        XCTAssertEqual(refined[0].profileId, profile.id)
-        XCTAssertEqual(refined[1].label, "Speaker 1")
+        #expect(refined.count == 2)
+        #expect(refined[0].label == "Саша")
+        #expect(refined[0].profileId == profile.id)
+        #expect(refined[1].label == "Speaker 1")
     }
 
-    func testSpeakerDiarizerSuppressesShortNoiseClustersAndReconcilesUnnamedFragments() throws {
+    @Test func testSpeakerDiarizerSuppressesShortNoiseClustersAndReconcilesUnnamedFragments() throws {
         let prevLang = L10n.language
         L10n.language = .russian
         defer { L10n.language = prevLang }
@@ -244,12 +249,12 @@ final class MeMeetCoreTests: XCTestCase {
         ]
         let refined = diarizer.refinePostMeeting(segments: postSegs, savedProfiles: [profileA])
         let refinedById = Dictionary(uniqueKeysWithValues: refined.map { ($0.segmentId, $0) })
-        XCTAssertEqual(refinedById[1]?.profileId, 1)
-        XCTAssertEqual(refinedById[3]?.profileId, 1, "Short noisy clip should absorb into Алексей instead of becoming a ghost speaker")
-        XCTAssertEqual(refinedById[4]?.profileId, 1, "Second sub-cluster matching saved profile should also merge into profile_1")
-        XCTAssertEqual(refinedById[5]?.profileId, 1, "Ultra-short crosstalk clip should inherit nearest speaker")
-        XCTAssertEqual(refinedById[6]?.profileId, nil)
-        XCTAssertEqual(refinedById[6]?.label, "Собеседник 1")
+        #expect(refinedById[1]?.profileId == 1)
+        #expect(refinedById[3]?.profileId == 1, "Short noisy clip should absorb into Алексей instead of becoming a ghost speaker")
+        #expect(refinedById[4]?.profileId == 1, "Second sub-cluster matching saved profile should also merge into profile_1")
+        #expect(refinedById[5]?.profileId == 1, "Ultra-short crosstalk clip should inherit nearest speaker")
+        #expect(refinedById[6]?.profileId == nil)
+        #expect(refinedById[6]?.label == "Собеседник 1")
 
         // 2. reconcileUnnamedSegments preserves already-named segments, absorbs unnamed fragments, and renumbers remaining genuine speakers
         let existingMeetingSegs = [
@@ -261,29 +266,18 @@ final class MeMeetCoreTests: XCTestCase {
         let reconciled = diarizer.reconcileUnnamedSegments(segments: existingMeetingSegs, savedProfiles: [profileA])
         let recById = Dictionary(uniqueKeysWithValues: reconciled.map { ($0.segmentId, $0) })
 
-        XCTAssertNil(recById[10], "Already-named segment must not be overwritten")
-        XCTAssertEqual(recById[11]?.clusterId, "profile_1")
-        XCTAssertEqual(recById[11]?.label, "Алексей")
-        XCTAssertEqual(recById[12]?.clusterId, "profile_1", "Ultra-short crosstalk fragment should inherit nearest named speaker")
-        XCTAssertEqual(recById[13]?.clusterId, "spk_1", "Genuine 4.5s distinct unnamed speaker stays distinct and is cleanly renumbered to Собеседник 1")
-        XCTAssertEqual(recById[13]?.label, "Собеседник 1")
+        #expect(recById[10] == nil, "Already-named segment must not be overwritten")
+        #expect(recById[11]?.clusterId == "profile_1")
+        #expect(recById[11]?.label == "Алексей")
+        #expect(recById[12]?.clusterId == "profile_1", "Ultra-short crosstalk fragment should inherit nearest named speaker")
+        #expect(recById[13]?.clusterId == "spk_1", "Genuine 4.5s distinct unnamed speaker stays distinct and is cleanly renumbered to Собеседник 1")
+        #expect(recById[13]?.label == "Собеседник 1")
     }
 
+    @Test(.enabled(if: MeMeetCoreTests.repoModelPaths.hasDiarizationModels))
     func testCoreMLWeSpeakerEmbedderRunsOnTwoDistinctSynthesizedSignals() throws {
-        let repoModels = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("models")
-            .path
-
-        let paths = ModelPaths(directory: repoModels)
-        try XCTSkipUnless(paths.hasDiarizationModels, "CoreML diarization models not downloaded")
-
-        guard let embedder = SpeakerEmbedder(paths: paths) else {
-            XCTFail("Failed to initialize SpeakerEmbedder")
-            return
-        }
+        let paths = Self.repoModelPaths
+        let embedder = try #require(SpeakerEmbedder(paths: paths), "Failed to initialize SpeakerEmbedder")
 
         // Generate two distinct harmonic voice-like waveforms (low fundamental ~115Hz vs high ~245Hz)
         func makeVoiceLikeSignal(f0: Float, phaseOffset: Float, durationSec: Double) -> [Float] {
@@ -304,34 +298,22 @@ final class MeMeetCoreTests: XCTestCase {
         let clipA2 = makeVoiceLikeSignal(f0: 118, phaseOffset: 0.7, durationSec: 2.0)
         let clipB = makeVoiceLikeSignal(f0: 255, phaseOffset: 0.3, durationSec: 2.0)
 
-        guard let embA1 = embedder.extractEmbedding(samples: clipA1),
-              let embA2 = embedder.extractEmbedding(samples: clipA2),
-              let embB = embedder.extractEmbedding(samples: clipB) else {
-            XCTFail("CoreML SpeakerEmbedder returned nil embedding")
-            return
-        }
+        let embA1 = try #require(embedder.extractEmbedding(samples: clipA1), "CoreML SpeakerEmbedder returned nil embedding")
+        let embA2 = try #require(embedder.extractEmbedding(samples: clipA2), "CoreML SpeakerEmbedder returned nil embedding")
+        let embB = try #require(embedder.extractEmbedding(samples: clipB), "CoreML SpeakerEmbedder returned nil embedding")
 
-        XCTAssertEqual(embA1.count, 256)
-        XCTAssertEqual(embB.count, 256)
+        #expect(embA1.count == 256)
+        #expect(embB.count == 256)
 
         let simSame = SpeakerEmbedder.cosineSimilarity(embA1, embA2)
         let simDiff = SpeakerEmbedder.cosineSimilarity(embA1, embB)
-        XCTAssertGreaterThan(simSame, simDiff, "Expected same-pitch voice similarity (\(simSame)) > different-pitch (\(simDiff))")
+        #expect(simSame > simDiff, "Expected same-pitch voice similarity (\(simSame)) > different-pitch (\(simDiff))")
     }
 
+    @Test(.enabled(if: MeMeetCoreTests.repoModelPaths.hasDiarizationModels))
     func testCoreMLWeSpeakerDurationInvarianceOnRealMacOSVoices() throws {
-        let repoModels = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("models")
-            .path
-        let paths = ModelPaths(directory: repoModels)
-        try XCTSkipUnless(paths.hasDiarizationModels, "CoreML diarization models not downloaded")
-        guard let embedder = SpeakerEmbedder(paths: paths) else {
-            XCTFail("Failed to load SpeakerEmbedder")
-            return
-        }
+        let paths = Self.repoModelPaths
+        let embedder = try #require(SpeakerEmbedder(paths: paths), "Failed to load SpeakerEmbedder")
 
         let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("memeet-voice-cal-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -375,13 +357,14 @@ final class MeMeetCoreTests: XCTestCase {
               let bShort = try? synth16k(voice: "Daniel", text: "Good evening, testing another voice.", name: "b_short"),
               let bLong = try? synth16k(voice: "Daniel", text: "Good evening everyone, I am speaking a much longer paragraph right now so we can compare my voiceprint across both short and long turns cleanly.", name: "b_long"),
               !aShort.isEmpty, !bShort.isEmpty else {
-            throw XCTSkip("macOS voices Samantha/Daniel not installed")
+            // macOS voices Samantha/Daniel not installed on this runner
+            return
         }
 
-        let eAS = try XCTUnwrap(embedder.extractEmbedding(samples: aShort))
-        let eAL = try XCTUnwrap(embedder.extractEmbedding(samples: aLong))
-        let eBS = try XCTUnwrap(embedder.extractEmbedding(samples: bShort))
-        let eBL = try XCTUnwrap(embedder.extractEmbedding(samples: bLong))
+        let eAS = try #require(embedder.extractEmbedding(samples: aShort))
+        let eAL = try #require(embedder.extractEmbedding(samples: aLong))
+        let eBS = try #require(embedder.extractEmbedding(samples: bShort))
+        let eBL = try #require(embedder.extractEmbedding(samples: bLong))
 
         let simAA = SpeakerEmbedder.cosineSimilarity(eAS, eAL)
         let simBB = SpeakerEmbedder.cosineSimilarity(eBS, eBL)
@@ -389,39 +372,43 @@ final class MeMeetCoreTests: XCTestCase {
         let simAB2 = SpeakerEmbedder.cosineSimilarity(eAL, eBL)
         print(String(format: "CALIBRATION: AA=%.3f BB=%.3f AB_short=%.3f AB_long=%.3f", simAA, simBB, simAB1, simAB2))
 
-        XCTAssertGreaterThan(simAA, 0.50, "Same speaker short vs long should be high (got \(simAA))")
-        XCTAssertGreaterThan(simBB, 0.50, "Same speaker short vs long should be high (got \(simBB))")
-        XCTAssertLessThan(simAB1, simAA - 0.15, "Different speakers should separate clearly (AB=\(simAB1) vs AA=\(simAA))")
-        XCTAssertLessThan(simAB2, simBB - 0.15, "Different speakers should separate clearly (AB=\(simAB2) vs BB=\(simBB))")
+        #expect(simAA > 0.50, "Same speaker short vs long should be high (got \(simAA))")
+        #expect(simBB > 0.50, "Same speaker short vs long should be high (got \(simBB))")
+        #expect(simAB1 < simAA - 0.15, "Different speakers should separate clearly (AB=\(simAB1) vs AA=\(simAA))")
+        #expect(simAB2 < simBB - 0.15, "Different speakers should separate clearly (AB=\(simAB2) vs BB=\(simBB))")
     }
 
-    func testOpenRouterReasoningAndErrorResponseParsing() throws {
+    @Test func testOpenRouterReasoningAndErrorResponseParsing() throws {
         // 1. Reasoning model with <think> block inside content
         let thinkJSON = Data("""
         {"choices":[{"finish_reason":"stop","message":{"content":"<think>Let me reply OK.</think>\\nOK"}}]}
         """.utf8)
-        XCTAssertEqual(try LLMService.parseOpenAICompatibleResponse(data: thinkJSON), "OK")
+        #expect(try LLMService.parseOpenAICompatibleResponse(data: thinkJSON) == "OK")
 
         // 2. OpenRouter reasoning-only truncation during connection ping -> succeeds with fallback
         let reasoningPingJSON = Data("""
         {"choices":[{"finish_reason":"length","message":{"content":"","reasoning":"User said Ping, I should say OK..."}}]}
         """.utf8)
-        XCTAssertEqual(
-            try LLMService.parseOpenAICompatibleResponse(data: reasoningPingJSON, allowReasoningFallback: true),
-            "OK (reasoning)"
+        #expect(
+            try LLMService.parseOpenAICompatibleResponse(data: reasoningPingJSON, allowReasoningFallback: true) == "OK (reasoning)"
         )
-        XCTAssertThrowsError(try LLMService.parseOpenAICompatibleResponse(data: reasoningPingJSON, allowReasoningFallback: false))
+        #expect(throws: (any Error).self) {
+            _ = try LLMService.parseOpenAICompatibleResponse(data: reasoningPingJSON, allowReasoningFallback: false)
+        }
 
         // 3. OpenRouter HTTP 200 embedded error object
         let embeddedErrJSON = Data("""
         {"error":{"message":"Provider returned error: insufficient credits","code":402}}
         """.utf8)
-        XCTAssertThrowsError(try LLMService.parseOpenAICompatibleResponse(data: embeddedErrJSON)) { err in
-            XCTAssertTrue(err.localizedDescription.contains("insufficient credits"))
+        do {
+            _ = try LLMService.parseOpenAICompatibleResponse(data: embeddedErrJSON)
+            Issue.record("Expected error for OpenRouter embedded error object")
+        } catch {
+            #expect(error.localizedDescription.contains("insufficient credits"))
         }
     }
 
-    func testMeetingChatPersistenceInSQLite() throws {
+    @Test func testMeetingChatPersistenceInSQLite() throws {
         let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("memeet-chat-\(UUID().uuidString).sqlite")
         defer { try? FileManager.default.removeItem(at: tmp) }
@@ -435,35 +422,35 @@ final class MeMeetCoreTests: XCTestCase {
         _ = try db.insertChatMessage(MeetingChatMessage(meetingId: meeting.id, threadId: thread.id, role: .assistant, text: "- Проверить AirPods"))
 
         let threads = try db.fetchChatThreads(meetingId: meeting.id)
-        XCTAssertEqual(threads.count, 1)
-        XCTAssertEqual(threads[0].title, "Какие задачи?")
+        #expect(threads.count == 1)
+        #expect(threads[0].title == "Какие задачи?")
 
         let msgs = try db.fetchChatMessages(threadId: thread.id)
-        XCTAssertEqual(msgs.count, 2)
-        XCTAssertEqual(msgs[0].role, .user)
-        XCTAssertEqual(msgs[1].role, .assistant)
+        #expect(msgs.count == 2)
+        #expect(msgs[0].role == .user)
+        #expect(msgs[1].role == .assistant)
     }
 
-    func testRightCommandSpaceMatchesOnlyRightCommandNotLeftCommand() throws {
+    @Test func testRightCommandSpaceMatchesOnlyRightCommandNotLeftCommand() throws {
         let rightCmdSpace = HotkeyBinding(
             keyCode: 49,
             modifierFlagsRaw: 1 << 20,
             isModifierOnly: false,
             requiredDeviceModifierMask: HotkeyBinding.rightCommandMask
         )
-        XCTAssertEqual(rightCmdSpace.displayString, "Right ⌘ Space")
+        #expect(rightCmdSpace.displayString == "Right ⌘ Space")
 
-        XCTAssertTrue(rightCmdSpace.matchesCombo(
+        #expect(rightCmdSpace.matchesCombo(
             keyCode: 49,
             modifierFlagsRaw: 1 << 20,
             deviceFlagsRaw: HotkeyBinding.rightCommandMask
         ))
-        XCTAssertFalse(rightCmdSpace.matchesCombo(
+        #expect(!rightCmdSpace.matchesCombo(
             keyCode: 49,
             modifierFlagsRaw: 1 << 20,
             deviceFlagsRaw: HotkeyBinding.leftCommandMask
         ))
-        XCTAssertFalse(rightCmdSpace.matchesCombo(
+        #expect(!rightCmdSpace.matchesCombo(
             keyCode: 49,
             modifierFlagsRaw: 0,
             deviceFlagsRaw: 0
@@ -471,10 +458,10 @@ final class MeMeetCoreTests: XCTestCase {
 
         let encoded = try JSONEncoder().encode(rightCmdSpace)
         let decoded = try JSONDecoder().decode(HotkeyBinding.self, from: encoded)
-        XCTAssertEqual(decoded, rightCmdSpace)
+        #expect(decoded == rightCmdSpace)
     }
 
-    func testLocalizationDefaultAndLanguageSwitching() {
+    @Test func testLocalizationDefaultAndLanguageSwitching() {
         let prevLang = L10n.language
         let hadStored = UserDefaults.standard.object(forKey: L10n.userDefaultsKey)
         defer {
@@ -484,43 +471,43 @@ final class MeMeetCoreTests: XCTestCase {
             }
         }
 
-        XCTAssertEqual(AppLanguage.allCases, [.english, .russian])
-        XCTAssertEqual(AppLanguage.english.displayName, "English")
-        XCTAssertEqual(AppLanguage.russian.displayName, "Русский")
-        XCTAssertEqual(AppLanguage.english.locale.identifier, "en_US")
-        XCTAssertEqual(AppLanguage.russian.locale.identifier, "ru_RU")
+        #expect(AppLanguage.allCases == [.english, .russian])
+        #expect(AppLanguage.english.displayName == "English")
+        #expect(AppLanguage.russian.displayName == "Русский")
+        #expect(AppLanguage.english.locale.identifier == "en_US")
+        #expect(AppLanguage.russian.locale.identifier == "ru_RU")
 
         L10n.language = .english
-        XCTAssertEqual(L10n.tr("Hello", ru: "Привет"), "Hello")
-        XCTAssertEqual(MeetingChannel.me.defaultSpeakerLabel, "Me")
-        XCTAssertEqual(MeetingChannel.remote.defaultSpeakerLabel, "Speaker")
-        XCTAssertEqual(LanguageMode.auto.displayName, "Auto (RU/EN)")
-        XCTAssertEqual(TermSource.manual.badgeLabel, "Manual")
-        XCTAssertEqual(LLMProcessingMode.off.displayName, "Off (tinyasr only)")
-        XCTAssertEqual(UserDefaults.standard.string(forKey: L10n.userDefaultsKey), "en")
+        #expect(L10n.tr("Hello", ru: "Привет") == "Hello")
+        #expect(MeetingChannel.me.defaultSpeakerLabel == "Me")
+        #expect(MeetingChannel.remote.defaultSpeakerLabel == "Speaker")
+        #expect(LanguageMode.auto.displayName == "Auto (RU/EN)")
+        #expect(TermSource.manual.badgeLabel == "Manual")
+        #expect(LLMProcessingMode.off.displayName == "Off (tinyasr only)")
+        #expect(UserDefaults.standard.string(forKey: L10n.userDefaultsKey) == "en")
 
         let diarizerEN = SpeakerDiarizer()
         let firstEN = diarizerEN.assignOnline(embedding: nil, durationSec: 2.0, savedProfiles: [])
-        XCTAssertEqual(firstEN.label, "Speaker 1")
+        #expect(firstEN.label == "Speaker 1")
 
         L10n.language = .russian
-        XCTAssertEqual(L10n.tr("Hello", ru: "Привет"), "Привет")
-        XCTAssertEqual(MeetingChannel.me.defaultSpeakerLabel, "Я")
-        XCTAssertEqual(MeetingChannel.remote.defaultSpeakerLabel, "Собеседник")
-        XCTAssertEqual(LanguageMode.auto.displayName, "Авто (RU/EN)")
-        XCTAssertEqual(TermSource.manual.badgeLabel, "Вручную")
-        XCTAssertEqual(LLMProcessingMode.off.displayName, "Выключено (только tinyasr)")
-        XCTAssertEqual(UserDefaults.standard.string(forKey: L10n.userDefaultsKey), "ru")
+        #expect(L10n.tr("Hello", ru: "Привет") == "Привет")
+        #expect(MeetingChannel.me.defaultSpeakerLabel == "Я")
+        #expect(MeetingChannel.remote.defaultSpeakerLabel == "Собеседник")
+        #expect(LanguageMode.auto.displayName == "Авто (RU/EN)")
+        #expect(TermSource.manual.badgeLabel == "Вручную")
+        #expect(LLMProcessingMode.off.displayName == "Выключено (только tinyasr)")
+        #expect(UserDefaults.standard.string(forKey: L10n.userDefaultsKey) == "ru")
 
         let diarizerRU = SpeakerDiarizer()
         let firstRU = diarizerRU.assignOnline(embedding: nil, durationSec: 2.0, savedProfiles: [])
-        XCTAssertEqual(firstRU.label, "Собеседник 1")
+        #expect(firstRU.label == "Собеседник 1")
     }
 
-    func testVoiceCommandHotkeyAndLegacyLLMConfigDecoding() throws {
+    @Test func testVoiceCommandHotkeyAndLegacyLLMConfigDecoding() throws {
         let cmd = HotkeyBinding.defaultVoiceCommand
-        XCTAssertEqual(cmd.displayString, "⌥ ⇧ Space")
-        XCTAssertFalse(cmd.isModifierOnly)
+        #expect(cmd.displayString == "⌥ ⇧ Space")
+        #expect(!cmd.isModifierOnly)
 
         // Legacy JSON stored before voiceCommandMode existed should decode cleanly and inherit meetingSummaryMode
         let legacyJSON = Data("""
@@ -535,11 +522,11 @@ final class MeMeetCoreTests: XCTestCase {
         }
         """.utf8)
         let decoded = try JSONDecoder().decode(LLMConfiguration.self, from: legacyJSON)
-        XCTAssertEqual(decoded.voiceCommandMode, .cloudHybrid)
-        XCTAssertTrue(decoded.voiceCommandUseMeetings)
+        #expect(decoded.voiceCommandMode == .cloudHybrid)
+        #expect(decoded.voiceCommandUseMeetings)
     }
 
-    func testMeetingContextRetrieverIntentTemporalSpeakerAndDirective() throws {
+    @Test func testMeetingContextRetrieverIntentTemporalSpeakerAndDirective() throws {
         let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("memeet-retriever-\(UUID().uuidString).sqlite")
         defer { try? FileManager.default.removeItem(at: tmp) }
@@ -595,17 +582,17 @@ final class MeMeetCoreTests: XCTestCase {
         ))
 
         // 1. Intent detection: pure rewrite should NOT preload meetings; speaker / call cues SHOULD
-        XCTAssertFalse(MeetingContextRetriever.shouldPreloadMeetings(
+        #expect(!MeetingContextRetriever.shouldPreloadMeetings(
             command: "Перепиши вежливо на английском",
             knownSpeakers: ["Саша", "Катя", "Alex"],
             recentMeetingTitles: ["Design Sync", "Backend API Sync"]
         ))
-        XCTAssertTrue(MeetingContextRetriever.shouldPreloadMeetings(
+        #expect(MeetingContextRetriever.shouldPreloadMeetings(
             command: "Ответь по вчерашнему созвону с Сашей",
             knownSpeakers: ["Саша", "Катя"],
             recentMeetingTitles: ["Design Sync", "Backend API Sync"]
         ))
-        XCTAssertTrue(MeetingContextRetriever.shouldPreloadMeetings(
+        #expect(MeetingContextRetriever.shouldPreloadMeetings(
             command: "Напиши Саше про API",
             knownSpeakers: ["Саша", "Катя"],
             recentMeetingTitles: ["Design Sync"]
@@ -617,22 +604,22 @@ final class MeMeetCoreTests: XCTestCase {
             database: db,
             referenceDate: now
         )
-        XCTAssertEqual(results.first?.meetingId, mYesterday.id)
-        XCTAssertTrue(results.first?.excerpts.contains(where: { $0.contains("четверг") }) == true)
+        #expect(results.first?.meetingId == mYesterday.id)
+        #expect(results.first?.excerpts.contains(where: { $0.contains("четверг") }) == true)
 
         // 3. Catalog + prompt formatting + on-demand FETCH_MEETING directive parsing
         let catalog = MeetingContextRetriever.recentCatalog(database: db, limit: 8, referenceDate: now)
-        XCTAssertEqual(catalog.count, 3)
+        #expect(catalog.count == 3)
 
         let promptBlock = MeetingContextRetriever.formatForPrompt(contexts: Array(results.prefix(1)), catalog: catalog, referenceDate: now)
-        XCTAssertTrue(promptBlock.contains("Backend API Sync"))
-        XCTAssertTrue(promptBlock.contains("Hiring Kickoff"))
+        #expect(promptBlock.contains("Backend API Sync"))
+        #expect(promptBlock.contains("Hiring Kickoff"))
 
-        XCTAssertEqual(MeetingContextRetriever.parseFetchMeetingDirective(from: "[[FETCH_MEETING: 42]]"), 42)
-        XCTAssertNil(MeetingContextRetriever.parseFetchMeetingDirective(from: "Обычный текст ответа"))
+        #expect(MeetingContextRetriever.parseFetchMeetingDirective(from: "[[FETCH_MEETING: 42]]") == 42)
+        #expect(MeetingContextRetriever.parseFetchMeetingDirective(from: "Обычный текст ответа") == nil)
 
         // 4. Reply command inspecting selected message for meeting/speaker cues
-        XCTAssertTrue(MeetingContextRetriever.shouldPreloadMeetings(
+        #expect(MeetingContextRetriever.shouldPreloadMeetings(
             command: "Ответь ему коротко",
             selectedText: "Привет! Что вы вчера решили по API?",
             knownSpeakers: ["Саша", "Катя"],
@@ -640,7 +627,7 @@ final class MeMeetCoreTests: XCTestCase {
         ))
     }
 
-    func testDisableThinkingPayloadsForFastVoiceCommands() {
+    @Test func testDisableThinkingPayloadsForFastVoiceCommands() {
         let sys = [SystemPromptBlock(text: "System")]
         let turns = [(role: "user", content: "Rewrite this")]
 
@@ -657,7 +644,7 @@ final class MeMeetCoreTests: XCTestCase {
             thinkingStrategy: .disable
         )
         let orReasoning = orDisable["reasoning"] as? [String: Any]
-        XCTAssertEqual(orReasoning?["enabled"] as? Bool, false)
+        #expect(orReasoning?["enabled"] as? Bool == false)
 
         // OpenRouter fallback -> reasoning.effort = "minimal"
         let orMinimal = LLMService.buildOpenAICompatiblePayload(
@@ -672,7 +659,7 @@ final class MeMeetCoreTests: XCTestCase {
             thinkingStrategy: .minimal
         )
         let orMinReasoning = orMinimal["reasoning"] as? [String: Any]
-        XCTAssertEqual(orMinReasoning?["effort"] as? String, "minimal")
+        #expect(orMinReasoning?["effort"] as? String == "minimal")
 
         // Local Ollama -> think = false
         let ollamaPayload = LLMService.buildOpenAICompatiblePayload(
@@ -685,7 +672,7 @@ final class MeMeetCoreTests: XCTestCase {
             maxTokens: 1024,
             disableThinking: true
         )
-        XCTAssertEqual(ollamaPayload["think"] as? Bool, false)
+        #expect(ollamaPayload["think"] as? Bool == false)
 
         // Gemini -> generationConfig.thinkingConfig.thinkingBudget = 0
         let geminiPayload = LLMService.buildGeminiPayload(
@@ -697,21 +684,21 @@ final class MeMeetCoreTests: XCTestCase {
         )
         let genCfg = geminiPayload["generationConfig"] as? [String: Any]
         let thinkingCfg = genCfg?["thinkingConfig"] as? [String: Any]
-        XCTAssertEqual(thinkingCfg?["thinkingBudget"] as? Int, 0)
+        #expect(thinkingCfg?["thinkingBudget"] as? Int == 0)
     }
 
-    func testVoiceActionDirectiveParsingAndURLValidation() throws {
+    @Test func testVoiceActionDirectiveParsingAndURLValidation() throws {
         // 1. Medium-risk built-in action (create_reminder)
         let remResp = """
         [[ACTION]]
         {"tool": "create_reminder", "args": {"title": "Проверить деплой", "due_iso": "2026-12-29T11:00"}, "summary": "Создать напоминание на завтра 11:00"}
         [[/ACTION]]
         """
-        let remPlan = try XCTUnwrap(VoiceActionEngine.parseActionDirective(from: remResp, commandText: "поставь напоминание"))
-        XCTAssertEqual(remPlan.tool, "create_reminder")
-        XCTAssertEqual(remPlan.risk, .medium)
-        XCTAssertEqual(remPlan.summary, "Создать напоминание на завтра 11:00")
-        XCTAssertTrue(remPlan.argumentPreviews.contains(where: { $0.key == "title" && $0.value == "Проверить деплой" }))
+        let remPlan = try #require(VoiceActionEngine.parseActionDirective(from: remResp, commandText: "поставь напоминание"))
+        #expect(remPlan.tool == "create_reminder")
+        #expect(remPlan.risk == .medium)
+        #expect(remPlan.summary == "Создать напоминание на завтра 11:00")
+        #expect(remPlan.argumentPreviews.contains(where: { $0.key == "title" && $0.value == "Проверить деплой" }))
 
         // 2. Low-risk built-in action (open_app)
         let openResp = """
@@ -719,8 +706,8 @@ final class MeMeetCoreTests: XCTestCase {
         {"tool": "open_app", "args": {"name": "Safari"}, "summary": "Открыть Safari"}
         [[/ACTION]]
         """
-        let openPlan = try XCTUnwrap(VoiceActionEngine.parseActionDirective(from: openResp, commandText: "открой сафари"))
-        XCTAssertEqual(openPlan.risk, .low)
+        let openPlan = try #require(VoiceActionEngine.parseActionDirective(from: openResp, commandText: "открой сафари"))
+        #expect(openPlan.risk == .low)
 
         // 3. MCP tool with markdown fence tolerance
         let mcpResp = """
@@ -730,35 +717,35 @@ final class MeMeetCoreTests: XCTestCase {
         ```
         [[/ACTION]]
         """
-        let mcpPlan = try XCTUnwrap(VoiceActionEngine.parseActionDirective(from: mcpResp, commandText: "создай карточку"))
-        XCTAssertEqual(mcpPlan.tool, "mcp::kaiten::create_card")
-        XCTAssertEqual(mcpPlan.risk, .medium)
-        XCTAssertTrue(mcpPlan.displayBadge.contains("kaiten"))
+        let mcpPlan = try #require(VoiceActionEngine.parseActionDirective(from: mcpResp, commandText: "создай карточку"))
+        #expect(mcpPlan.tool == "mcp::kaiten::create_card")
+        #expect(mcpPlan.risk == .medium)
+        #expect(mcpPlan.displayBadge.contains("kaiten"))
 
         // 4. Plain text or unknown tool returns nil
-        XCTAssertNil(VoiceActionEngine.parseActionDirective(from: "Just a rewritten sentence.", commandText: "rewrite"))
-        XCTAssertNil(VoiceActionEngine.parseActionDirective(
+        #expect(VoiceActionEngine.parseActionDirective(from: "Just a rewritten sentence.", commandText: "rewrite") == nil)
+        #expect(VoiceActionEngine.parseActionDirective(
             from: "[[ACTION]]{\"tool\":\"rm_rf\",\"args\":{}}[[/ACTION]]",
             commandText: "hack"
-        ))
+        ) == nil)
 
         // 5. URL safety validation
-        XCTAssertEqual(VoiceActionEngine.validatedWebURL(from: "https://github.com")?.absoluteString, "https://github.com")
-        XCTAssertEqual(VoiceActionEngine.validatedWebURL(from: "github.com")?.absoluteString, "https://github.com")
-        XCTAssertNotNil(VoiceActionEngine.validatedWebURL(from: "mailto:test@example.com"))
-        XCTAssertNil(VoiceActionEngine.validatedWebURL(from: "file:///etc/passwd"))
-        XCTAssertNil(VoiceActionEngine.validatedWebURL(from: "javascript:alert(1)"))
+        #expect(VoiceActionEngine.validatedWebURL(from: "https://github.com")?.absoluteString == "https://github.com")
+        #expect(VoiceActionEngine.validatedWebURL(from: "github.com")?.absoluteString == "https://github.com")
+        #expect(VoiceActionEngine.validatedWebURL(from: "mailto:test@example.com") != nil)
+        #expect(VoiceActionEngine.validatedWebURL(from: "file:///etc/passwd") == nil)
+        #expect(VoiceActionEngine.validatedWebURL(from: "javascript:alert(1)") == nil)
 
         // 6. ISO date parsing
-        let dt = try XCTUnwrap(VoiceActionEngine.parseISOComponents("2026-12-29T11:30"))
-        XCTAssertEqual(dt.year, 2026)
-        XCTAssertEqual(dt.month, 12)
-        XCTAssertEqual(dt.day, 29)
-        XCTAssertEqual(dt.hour, 11)
-        XCTAssertEqual(dt.minute, 30)
+        let dt = try #require(VoiceActionEngine.parseISOComponents("2026-12-29T11:30"))
+        #expect(dt.year == 2026)
+        #expect(dt.month == 12)
+        #expect(dt.day == 29)
+        #expect(dt.hour == 11)
+        #expect(dt.minute == 30)
     }
 
-    func testMCPClientEndToEndStdioDiscoveryAndToolCall() async throws {
+    @Test func testMCPClientEndToEndStdioDiscoveryAndToolCall() async throws {
         let pyScript = """
         import sys, json
         for line in sys.stdin:
@@ -789,9 +776,9 @@ final class MeMeetCoreTests: XCTestCase {
         )
 
         let tools = try await MCPClient.discoverTools(server: server, timeoutSeconds: 8)
-        XCTAssertEqual(tools.count, 1)
-        XCTAssertEqual(tools[0].qualifiedName, "mcp::mock::echo_task")
-        XCTAssertTrue(tools[0].inputSchemaSummary.contains("title*:string"))
+        #expect(tools.count == 1)
+        #expect(tools[0].qualifiedName == "mcp::mock::echo_task")
+        #expect(tools[0].inputSchemaSummary.contains("title*:string"))
 
         let output = try await MCPClient.callTool(
             server: server,
@@ -799,50 +786,43 @@ final class MeMeetCoreTests: XCTestCase {
             argumentsData: Data(#"{"title":"Ship Step 3"}"#.utf8),
             timeoutSeconds: 8
         )
-        XCTAssertEqual(output, "Created: Ship Step 3")
+        #expect(output == "Created: Ship Step 3")
     }
 
+    @Test(.enabled(if: MeMeetCoreTests.repoModelPaths.hasSemanticModels))
     func testCoreMLSemanticEmbedderRouterAndHybridMeetingSearch() throws {
-        let repoModels = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("models")
-            .path
+        let paths = Self.repoModelPaths
 
-        let paths = ModelPaths(directory: repoModels)
-        try XCTSkipUnless(paths.hasSemanticModels, "CoreML semantic models not present at \(repoModels)")
-
-        let modelPath = try XCTUnwrap(paths.semanticModelPath)
-        let tokenizerPath = try XCTUnwrap(paths.semanticTokenizerPath)
+        let modelPath = try #require(paths.semanticModelPath)
+        let tokenizerPath = try #require(paths.semanticTokenizerPath)
         let embedder = try SemanticEmbedder(modelPath: modelPath, tokenizerPath: tokenizerPath)
 
         // 1. Cross-lingual RU <-> EN semantic similarity on Apple Neural Engine
-        let qFocus = try XCTUnwrap(embedder.embedQuery("включи фокус"))
-        let pFocus = try XCTUnwrap(embedder.embedPassage("Focus"))
-        let pWeather = try XCTUnwrap(embedder.embedPassage("погода в Москве"))
-        XCTAssertEqual(qFocus.count, 384)
+        let qFocus = try #require(embedder.embedQuery("включи фокус"))
+        let pFocus = try #require(embedder.embedPassage("Focus"))
+        let pWeather = try #require(embedder.embedPassage("погода в Москве"))
+        #expect(qFocus.count == 384)
         let simFocus = SemanticEmbedder.cosineSimilarity(qFocus, pFocus)
         let simWeather = SemanticEmbedder.cosineSimilarity(qFocus, pWeather)
-        XCTAssertGreaterThan(simFocus, simWeather + 0.04, "Expected Focus (\(simFocus)) > Weather (\(simWeather))")
+        #expect(simFocus > simWeather + 0.04, "Expected Focus (\(simFocus)) > Weather (\(simWeather))")
 
         // 2. Fast offline action router (Shortcuts + Open App + Mute, blocking complex LLM tasks)
         let router = LocalIntentRouter(embedder: embedder)
         router.warmUp()
 
         let shortcutMatch = router.matchFastLocalAction(command: "включи фокус", shortcuts: ["Focus", "Перерыв", "Open clock"])
-        XCTAssertEqual(shortcutMatch?.plan.tool, "run_shortcut")
-        XCTAssertTrue(shortcutMatch?.plan.argumentPreviews.contains(where: { $0.key == "name" && $0.value == "Focus" }) == true)
+        #expect(shortcutMatch?.plan.tool == "run_shortcut")
+        #expect(shortcutMatch?.plan.argumentPreviews.contains(where: { $0.key == "name" && $0.value == "Focus" }) == true)
 
         let appMatch = router.matchFastLocalAction(command: "открой телеграм", shortcuts: ["Focus"])
-        XCTAssertEqual(appMatch?.plan.tool, "open_app")
-        XCTAssertTrue(appMatch?.plan.argumentPreviews.contains(where: { $0.key == "name" && $0.value == "Telegram" }) == true)
+        #expect(appMatch?.plan.tool == "open_app")
+        #expect(appMatch?.plan.argumentPreviews.contains(where: { $0.key == "name" && $0.value == "Telegram" }) == true)
 
         let muteMatch = router.matchFastLocalAction(command: "выключи звук", shortcuts: ["Focus"])
-        XCTAssertEqual(muteMatch?.plan.tool, "toggle_mute")
+        #expect(muteMatch?.plan.tool == "toggle_mute")
 
         // Complex reminder must NOT be hijacked by fast local action router
-        XCTAssertNil(router.matchFastLocalAction(command: "поставь напоминание завтра в 11 проверить релиз", shortcuts: ["Focus"]))
+        #expect(router.matchFastLocalAction(command: "поставь напоминание завтра в 11 проверить релиз", shortcuts: ["Focus"]) == nil)
 
         // 3. Smart Single-Hotkey classification across all 3 screen contexts + negative feedback override
         let editableNoSelection = SmartContextSnapshot(appName: "Slack", appBundleId: "com.tinyspeck.slackmacgap", hasEditableInput: true)
@@ -852,27 +832,27 @@ final class MeMeetCoreTests: XCTestCase {
         if case .dictate = router.classifySingleHotkey(text: "Привет, давай созвонимся в пятницу после обеда", context: editableNoSelection, shortcuts: ["Focus"]) {
             // expected
         } else {
-            XCTFail("Expected normal message in editable field to classify as .dictate")
+            Issue.record("Expected normal message in editable field to classify as .dictate")
         }
 
         if case .voiceCommand = router.classifySingleHotkey(text: "перепиши вежливее на английском", context: editableWithSelection, shortcuts: ["Focus"]) {
             // expected
         } else {
-            XCTFail("Expected rewrite instruction with selection to classify as .voiceCommand")
+            Issue.record("Expected rewrite instruction with selection to classify as .voiceCommand")
         }
 
         if case .fastLocalAction(let plan, _) = router.classifySingleHotkey(text: "включи фокус", context: noEditable, shortcuts: ["Focus", "Перерыв"]) {
-            XCTAssertEqual(plan.tool, "run_shortcut")
+            #expect(plan.tool == "run_shortcut")
         } else {
-            XCTFail("Expected shortcut command outside text field to classify as .fastLocalAction")
+            Issue.record("Expected shortcut command outside text field to classify as .fastLocalAction")
         }
 
         // Negative feedback override: user clicked "Paste as text" on a phrase previously
-        let negVec = try XCTUnwrap(embedder.embedQuery("открой телеграм"))
+        let negVec = try #require(embedder.embedQuery("открой телеграм"))
         if case .dictate = router.classifySingleHotkey(text: "открой телеграм", context: editableNoSelection, shortcuts: ["Focus"], negativeExamples: [negVec]) {
             // expected
         } else {
-            XCTFail("Expected negative example override to force .dictate")
+            Issue.record("Expected negative example override to force .dictate")
         }
 
         // 4. SQLite vector embeddings + semantic meeting search (zero keyword overlap: "деньги" -> "бюджет и смета")
@@ -897,25 +877,25 @@ final class MeMeetCoreTests: XCTestCase {
             database: db,
             embedder: embedder
         )
-        XCTAssertEqual(retrieved.first?.meetingId, mFinance.id)
+        #expect(retrieved.first?.meetingId == mFinance.id)
 
         // Verify embeddings persisted in SQLite cache
         let cached = try db.fetchMeetingEmbeddings()
-        XCTAssertEqual(cached.count, 2)
-        XCTAssertEqual(cached[mFinance.id]?.embedding.count, 384)
+        #expect(cached.count == 2)
+        #expect(cached[mFinance.id]?.embedding.count == 384)
     }
 
-    func testUIInspectorPromptSensitivityActionParsingAndFastCoreMLMatching() throws {
+    @Test func testUIInspectorPromptSensitivityActionParsingAndFastCoreMLMatching() throws {
         // 1. Sensitivity classifier & UI command cue detection
-        XCTAssertTrue(UIInspectorEngine.isSensitiveLabel("Delete repository"))
-        XCTAssertTrue(UIInspectorEngine.isSensitiveLabel("Отправить сообщение"))
-        XCTAssertTrue(UIInspectorEngine.isSensitiveLabel("Merge pull request"))
-        XCTAssertFalse(UIInspectorEngine.isSensitiveLabel("GitHub — Pull Requests"))
-        XCTAssertFalse(UIInspectorEngine.isSensitiveLabel("Reload This Page"))
+        #expect(UIInspectorEngine.isSensitiveLabel("Delete repository"))
+        #expect(UIInspectorEngine.isSensitiveLabel("Отправить сообщение"))
+        #expect(UIInspectorEngine.isSensitiveLabel("Merge pull request"))
+        #expect(!UIInspectorEngine.isSensitiveLabel("GitHub — Pull Requests"))
+        #expect(!UIInspectorEngine.isSensitiveLabel("Reload This Page"))
 
-        XCTAssertTrue(UIInspectorEngine.looksLikeUICommand("нажми кнопку отправить"))
-        XCTAssertTrue(UIInspectorEngine.looksLikeUICommand("переключись на вкладку GitHub"))
-        XCTAssertFalse(UIInspectorEngine.looksLikeUICommand("перепиши вежливо на английском"))
+        #expect(UIInspectorEngine.looksLikeUICommand("нажми кнопку отправить"))
+        #expect(UIInspectorEngine.looksLikeUICommand("переключись на вкладку GitHub"))
+        #expect(!UIInspectorEngine.looksLikeUICommand("перепиши вежливо на английском"))
 
         // 2. Snapshot prompt formatting + LLM action directive parsing & risk assignment
         let snap = UIInspectionSnapshot(
@@ -932,62 +912,56 @@ final class MeMeetCoreTests: XCTestCase {
         )
 
         let promptBlock = UIInspectorEngine.formatForPrompt(snap)
-        XCTAssertTrue(promptBlock.contains("#1 [tab] GitHub — Pull Requests"))
-        XCTAssertTrue(promptBlock.contains("#5 [menu] File → Export as PDF…"))
+        #expect(promptBlock.contains("#1 [tab] GitHub — Pull Requests"))
+        #expect(promptBlock.contains("#5 [menu] File → Export as PDF…"))
 
         let safeClickResp = """
         [[ACTION]]
         {"tool": "click_ui_element", "args": {"id": 3, "label": "New pull request"}, "summary": "Нажать New pull request"}
         [[/ACTION]]
         """
-        let safePlan = try XCTUnwrap(VoiceActionEngine.parseActionDirective(from: safeClickResp, commandText: "нажми новый пулл реквест", uiSnapshot: snap))
-        XCTAssertEqual(safePlan.tool, "click_ui_element")
-        XCTAssertEqual(safePlan.risk, .low)
+        let safePlan = try #require(VoiceActionEngine.parseActionDirective(from: safeClickResp, commandText: "нажми новый пулл реквест", uiSnapshot: snap))
+        #expect(safePlan.tool == "click_ui_element")
+        #expect(safePlan.risk == .low)
 
         let dangerClickResp = """
         [[ACTION]]
         {"tool": "click_ui_element", "args": {"id": 4, "label": "Delete branch"}, "summary": "Удалить ветку"}
         [[/ACTION]]
         """
-        let dangerPlan = try XCTUnwrap(VoiceActionEngine.parseActionDirective(from: dangerClickResp, commandText: "удали ветку", uiSnapshot: snap))
-        XCTAssertEqual(dangerPlan.tool, "click_ui_element")
-        XCTAssertEqual(dangerPlan.risk, .medium)
+        let dangerPlan = try #require(VoiceActionEngine.parseActionDirective(from: dangerClickResp, commandText: "удали ветку", uiSnapshot: snap))
+        #expect(dangerPlan.tool == "click_ui_element")
+        #expect(dangerPlan.risk == .medium)
 
         // 3. Fast offline CoreML E5 matching against Chrome tabs, buttons, and menu items
-        let repoModels = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("models")
-            .path
-        let paths = ModelPaths(directory: repoModels)
-        try XCTSkipUnless(paths.hasSemanticModels, "CoreML semantic models not present")
+        let paths = Self.repoModelPaths
+        guard paths.hasSemanticModels else { return }
 
-        let embedder = try SemanticEmbedder(modelPath: try XCTUnwrap(paths.semanticModelPath), tokenizerPath: try XCTUnwrap(paths.semanticTokenizerPath))
+        let embedder = try SemanticEmbedder(modelPath: try #require(paths.semanticModelPath), tokenizerPath: try #require(paths.semanticTokenizerPath))
         let router = LocalIntentRouter(embedder: embedder)
 
         let tabMatch = router.matchFastUIElement(command: "переключись на вкладку GitHub", uiSnapshot: snap)
-        XCTAssertEqual(tabMatch?.plan.tool, "click_ui_element")
-        XCTAssertEqual(tabMatch?.plan.risk, .low)
-        XCTAssertTrue(tabMatch?.plan.argumentPreviews.first?.value.contains("GitHub") == true)
+        #expect(tabMatch?.plan.tool == "click_ui_element")
+        #expect(tabMatch?.plan.risk == .low)
+        #expect(tabMatch?.plan.argumentPreviews.first?.value.contains("GitHub") == true)
 
         let pdfMenuMatch = router.matchFastUIElement(command: "экспортируй в PDF", uiSnapshot: snap)
-        XCTAssertEqual(pdfMenuMatch?.plan.tool, "trigger_menu_item")
-        XCTAssertTrue(pdfMenuMatch?.plan.argumentPreviews.first?.value.contains("PDF") == true)
+        #expect(pdfMenuMatch?.plan.tool == "trigger_menu_item")
+        #expect(pdfMenuMatch?.plan.argumentPreviews.first?.value.contains("PDF") == true)
 
         let deleteMatch = router.matchFastUIElement(command: "нажми Delete branch", uiSnapshot: snap)
-        XCTAssertEqual(deleteMatch?.plan.tool, "click_ui_element")
-        XCTAssertEqual(deleteMatch?.plan.risk, .medium)
+        #expect(deleteMatch?.plan.tool == "click_ui_element")
+        #expect(deleteMatch?.plan.risk == .medium)
     }
 
-    func testMultiStepUIPrimitivesDirectivesAndHotkeys() throws {
+    @Test func testMultiStepUIPrimitivesDirectivesAndHotkeys() throws {
         // 1. Multi-step command detection (positive vs negative)
-        XCTAssertTrue(UIInspectorEngine.looksLikeMultiStepCommand("открой телеграм и напиши Саше привет"))
-        XCTAssertTrue(UIInspectorEngine.looksLikeMultiStepCommand("напиши в телеграм Саше что релиз в четверг"))
-        XCTAssertTrue(UIInspectorEngine.looksLikeMultiStepCommand("open chrome and search for swift concurrency"))
-        XCTAssertFalse(UIInspectorEngine.looksLikeMultiStepCommand("перепиши вежливо на английском"))
-        XCTAssertFalse(UIInspectorEngine.looksLikeMultiStepCommand("открой телеграм"))
-        XCTAssertFalse(UIInspectorEngine.looksLikeMultiStepCommand("нажми Отправить"))
+        #expect(UIInspectorEngine.looksLikeMultiStepCommand("открой телеграм и напиши Саше привет"))
+        #expect(UIInspectorEngine.looksLikeMultiStepCommand("напиши в телеграм Саше что релиз в четверг"))
+        #expect(UIInspectorEngine.looksLikeMultiStepCommand("open chrome and search for swift concurrency"))
+        #expect(!UIInspectorEngine.looksLikeMultiStepCommand("перепиши вежливо на английском"))
+        #expect(!UIInspectorEngine.looksLikeMultiStepCommand("открой телеграм"))
+        #expect(!UIInspectorEngine.looksLikeMultiStepCommand("нажми Отправить"))
 
         // 2. Snapshot fingerprint stability & change detection + focused input formatting
         let snap1 = UIInspectionSnapshot(
@@ -1007,25 +981,25 @@ final class MeMeetCoreTests: XCTestCase {
                 InspectableUIElement(id: 1, kind: .textField, label: "Message", isFocused: true)
             ]
         )
-        XCTAssertEqual(UIInspectorEngine.snapshotFingerprint(snap1), UIInspectorEngine.snapshotFingerprint(snap1))
-        XCTAssertNotEqual(UIInspectorEngine.snapshotFingerprint(snap1), UIInspectorEngine.snapshotFingerprint(snap2))
-        XCTAssertTrue(UIInspectorEngine.formatForPrompt(snap1).contains("#1 [input, focused] Search"))
-        XCTAssertTrue(UIInspectorEngine.formatForPrompt(snap1).contains("#2 [row] Саша Иванов"))
+        #expect(UIInspectorEngine.snapshotFingerprint(snap1) == UIInspectorEngine.snapshotFingerprint(snap1))
+        #expect(UIInspectorEngine.snapshotFingerprint(snap1) != UIInspectorEngine.snapshotFingerprint(snap2))
+        #expect(UIInspectorEngine.formatForPrompt(snap1).contains("#1 [input, focused] Search"))
+        #expect(UIInspectorEngine.formatForPrompt(snap1).contains("#2 [row] Саша Иванов"))
 
         // 3. InputPrimitivesEngine hotkey parsing & sensitivity classification
-        XCTAssertNotNil(InputPrimitivesEngine.parseHotkeySpec("cmd+k"))
-        XCTAssertNotNil(InputPrimitivesEngine.parseHotkeySpec("cmd+shift+t"))
-        XCTAssertNotNil(InputPrimitivesEngine.parseHotkeySpec("return"))
-        XCTAssertNotNil(InputPrimitivesEngine.parseHotkeySpec("down"))
-        XCTAssertNotNil(InputPrimitivesEngine.parseHotkeySpec("escape"))
-        XCTAssertNil(InputPrimitivesEngine.parseHotkeySpec("not_a_real_key_xyz"))
+        #expect(InputPrimitivesEngine.parseHotkeySpec("cmd+k") != nil)
+        #expect(InputPrimitivesEngine.parseHotkeySpec("cmd+shift+t") != nil)
+        #expect(InputPrimitivesEngine.parseHotkeySpec("return") != nil)
+        #expect(InputPrimitivesEngine.parseHotkeySpec("down") != nil)
+        #expect(InputPrimitivesEngine.parseHotkeySpec("escape") != nil)
+        #expect(InputPrimitivesEngine.parseHotkeySpec("not_a_real_key_xyz") == nil)
 
-        XCTAssertFalse(InputPrimitivesEngine.isSensitiveHotkey("cmd+k"))
-        XCTAssertFalse(InputPrimitivesEngine.isSensitiveHotkey("cmd+l"))
-        XCTAssertFalse(InputPrimitivesEngine.isSensitiveHotkey("shift+return"))
-        XCTAssertTrue(InputPrimitivesEngine.isSensitiveHotkey("return"))
-        XCTAssertTrue(InputPrimitivesEngine.isSensitiveHotkey("cmd+return"))
-        XCTAssertTrue(InputPrimitivesEngine.isSensitiveHotkey("cmd+q"))
+        #expect(!InputPrimitivesEngine.isSensitiveHotkey("cmd+k"))
+        #expect(!InputPrimitivesEngine.isSensitiveHotkey("cmd+l"))
+        #expect(!InputPrimitivesEngine.isSensitiveHotkey("shift+return"))
+        #expect(InputPrimitivesEngine.isSensitiveHotkey("return"))
+        #expect(InputPrimitivesEngine.isSensitiveHotkey("cmd+return"))
+        #expect(InputPrimitivesEngine.isSensitiveHotkey("cmd+q"))
 
         // 4. Multi-step [[ACTIONS]], [[DONE]], [[FETCH_MEETING]] parsing & risk assignment
         let batchResponse = """
@@ -1038,12 +1012,12 @@ final class MeMeetCoreTests: XCTestCase {
         [[/ACTIONS]]
         """
         guard case .actions(let batch) = VoiceActionEngine.parseAgentDirective(from: batchResponse, commandText: "открой телеграм и найди Сашу", uiSnapshot: snap1) else {
-            XCTFail("Expected .actions batch")
+            Issue.record("Expected .actions batch")
             return
         }
-        XCTAssertEqual(batch.count, 3)
-        XCTAssertEqual(batch.map(\.tool), ["open_app", "press_hotkey", "type_text"])
-        XCTAssertTrue(batch.allSatisfy { $0.risk == .low })
+        #expect(batch.count == 3)
+        #expect(batch.map(\.tool) == ["open_app", "press_hotkey", "type_text"])
+        #expect(batch.allSatisfy { $0.risk == .low })
 
         let submitResponse = """
         [[ACTIONS]]
@@ -1051,25 +1025,25 @@ final class MeMeetCoreTests: XCTestCase {
         [[/ACTIONS]]
         """
         guard case .actions(let submitBatch) = VoiceActionEngine.parseAgentDirective(from: submitResponse, commandText: "отправь привет", uiSnapshot: snap2) else {
-            XCTFail("Expected .actions for submit")
+            Issue.record("Expected .actions for submit")
             return
         }
-        XCTAssertEqual(submitBatch.first?.risk, .medium)
+        #expect(submitBatch.first?.risk == .medium)
 
         guard case .done(let doneMsg) = VoiceActionEngine.parseAgentDirective(from: "[[DONE]] Сообщение отправлено Саше [[/DONE]]", commandText: "test") else {
-            XCTFail("Expected .done")
+            Issue.record("Expected .done")
             return
         }
-        XCTAssertEqual(doneMsg, "Сообщение отправлено Саше")
+        #expect(doneMsg == "Сообщение отправлено Саше")
 
         guard case .needMeeting(let mId) = VoiceActionEngine.parseAgentDirective(from: "[[FETCH_MEETING: 19]]", commandText: "test") else {
-            XCTFail("Expected .needMeeting")
+            Issue.record("Expected .needMeeting")
             return
         }
-        XCTAssertEqual(mId, 19)
+        #expect(mId == 19)
     }
 
-    func testMultiStepAgentRunnerBatchCheckpointApproveAndCancel() async throws {
+    @Test func testMultiStepAgentRunnerBatchCheckpointApproveAndCancel() async throws {
         final class TestBox: @unchecked Sendable {
             let lock = NSLock()
             var executedTools: [String] = []
@@ -1126,9 +1100,9 @@ final class MeMeetCoreTests: XCTestCase {
             }
         }
 
-        XCTAssertTrue(boxA.sawCheckpoint)
-        XCTAssertEqual(boxA.executedTools, ["open_app", "press_hotkey", "type_text"])
-        XCTAssertEqual(boxA.finishedMessage, "Отправлено")
+        #expect(boxA.sawCheckpoint)
+        #expect(boxA.executedTools == ["open_app", "press_hotkey", "type_text"])
+        #expect(boxA.finishedMessage == "Отправлено")
 
         // Test B: Cancelling at checkpoint must prevent the medium-risk action from executing
         let boxB = TestBox()
@@ -1158,11 +1132,11 @@ final class MeMeetCoreTests: XCTestCase {
             }
         }
 
-        XCTAssertTrue(boxB.didCancel)
-        XCTAssertTrue(boxB.executedTools.isEmpty)
+        #expect(boxB.didCancel)
+        #expect(boxB.executedTools.isEmpty)
     }
 
-    func testMeetingRecorderPerChannelMuteGatesAndClearsCallbacks() {
+    @Test func testMeetingRecorderPerChannelMuteGatesAndClearsCallbacks() {
         let recorder = MeetingRecorder()
         let lock = NSLock()
         var clearedPartials: [MeetingChannel] = []
@@ -1181,47 +1155,46 @@ final class MeMeetCoreTests: XCTestCase {
             lock.unlock()
         }
 
-        XCTAssertFalse(recorder.isMicMuted)
-        XCTAssertFalse(recorder.isSystemAudioMuted)
-        XCTAssertTrue(recorder.shouldCapture(channel: .me))
-        XCTAssertTrue(recorder.shouldCapture(channel: .remote))
+        #expect(!recorder.isMicMuted)
+        #expect(!recorder.isSystemAudioMuted)
+        #expect(recorder.shouldCapture(channel: .me))
+        #expect(recorder.shouldCapture(channel: .remote))
 
         // Mute mic only
         recorder.setMicMuted(true)
-        XCTAssertTrue(recorder.isMicMuted)
-        XCTAssertFalse(recorder.isSystemAudioMuted)
-        XCTAssertFalse(recorder.shouldCapture(channel: .me))
-        XCTAssertTrue(recorder.shouldCapture(channel: .remote))
+        #expect(recorder.isMicMuted)
+        #expect(!recorder.isSystemAudioMuted)
+        #expect(!recorder.shouldCapture(channel: .me))
+        #expect(recorder.shouldCapture(channel: .remote))
 
         // Mute system audio too
         recorder.setSystemAudioMuted(true)
-        XCTAssertTrue(recorder.isMicMuted)
-        XCTAssertTrue(recorder.isSystemAudioMuted)
-        XCTAssertFalse(recorder.shouldCapture(channel: .me))
-        XCTAssertFalse(recorder.shouldCapture(channel: .remote))
+        #expect(recorder.isMicMuted)
+        #expect(recorder.isSystemAudioMuted)
+        #expect(!recorder.shouldCapture(channel: .me))
+        #expect(!recorder.shouldCapture(channel: .remote))
 
         // Unmute mic independently
         recorder.setMicMuted(false)
-        XCTAssertFalse(recorder.isMicMuted)
-        XCTAssertTrue(recorder.isSystemAudioMuted)
-        XCTAssertTrue(recorder.shouldCapture(channel: .me))
-        XCTAssertFalse(recorder.shouldCapture(channel: .remote))
+        #expect(!recorder.isMicMuted)
+        #expect(recorder.isSystemAudioMuted)
+        #expect(recorder.shouldCapture(channel: .me))
+        #expect(!recorder.shouldCapture(channel: .remote))
 
         lock.lock()
         let partialsSnapshot = clearedPartials
         let levelsSnapshot = zeroedLevels
         lock.unlock()
-        XCTAssertTrue(partialsSnapshot.contains(.me))
-        XCTAssertTrue(partialsSnapshot.contains(.remote))
-        XCTAssertTrue(levelsSnapshot.contains(.me))
-        XCTAssertTrue(levelsSnapshot.contains(.remote))
+        #expect(partialsSnapshot.contains(.me))
+        #expect(partialsSnapshot.contains(.remote))
+        #expect(levelsSnapshot.contains(.me))
+        #expect(levelsSnapshot.contains(.remote))
 
         // Stop resets mute state cleanly
         recorder.stop(discardPending: true)
-        XCTAssertFalse(recorder.isMicMuted)
-        XCTAssertFalse(recorder.isSystemAudioMuted)
-        XCTAssertTrue(recorder.shouldCapture(channel: .me))
-        XCTAssertTrue(recorder.shouldCapture(channel: .remote))
+        #expect(!recorder.isMicMuted)
+        #expect(!recorder.isSystemAudioMuted)
+        #expect(recorder.shouldCapture(channel: .me))
+        #expect(recorder.shouldCapture(channel: .remote))
     }
 }
-#endif

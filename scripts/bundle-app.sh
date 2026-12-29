@@ -46,7 +46,7 @@ if [ -d "$ROOT_DIR/models/semantic" ]; then
   cp -R "$ROOT_DIR/models/semantic" "$RESOURCES_DIR/models/"
 fi
 
-APP_VERSION="${MEMEET_VERSION:-0.1.0}"
+APP_VERSION="${MEMEET_VERSION:-0.4.0}"
 APP_BUILD="${MEMEET_BUILD_NUMBER:-1}"
 
 cat > "$CONTENTS/Info.plist" << EOF
@@ -82,6 +82,8 @@ cat > "$CONTENTS/Info.plist" << EOF
     <string>MeMeet uses the microphone for local voice dictation and meeting transcription with tinyasr.</string>
     <key>NSAudioCaptureUsageDescription</key>
     <string>MeMeet uses system audio to transcribe remote speakers during meetings.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Strictly optional: only used if you enable Vision Fallback in Settings so the voice agent can inspect complex custom UIs when macOS Accessibility cannot.</string>
 </dict>
 </plist>
 EOF

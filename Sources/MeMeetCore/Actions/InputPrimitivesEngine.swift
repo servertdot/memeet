@@ -169,6 +169,92 @@ public enum InputPrimitivesEngine {
         event.post(tap: .cghidEventTap)
     }
 
+    /// Clicks at absolute Quartz screen coordinates `point` using synthetic mouse `CGEvent`s.
+    /// Supports left-click, right-click, and double-click (`clickState = 2`), stamping every
+    /// synthetic event with `syntheticEventUserDataMarker` and restoring the user's cursor afterward.
+    @discardableResult
+    public static func clickAtScreenPoint(
+        _ point: CGPoint,
+        doubleClick: Bool = false,
+        rightClick: Bool = false
+    ) -> Bool {
+        guard point.x.isFinite, point.y.isFinite else { return false }
+        guard SmartContextReader.isAccessibilityTrusted(prompt: false) else { return false }
+
+        let originalPos = CGEvent(source: nil)?.location
+        let source = CGEventSource(stateID: .hidSystemState)
+        let downType: CGEventType = rightClick ? .rightMouseDown : .leftMouseDown
+        let upType: CGEventType = rightClick ? .rightMouseUp : .leftMouseUp
+        let button: CGMouseButton = rightClick ? .right : .left
+
+        guard let down1 = CGEvent(
+            mouseEventSource: source,
+            mouseType: downType,
+            mouseCursorPosition: point,
+            mouseButton: button
+        ),
+        let up1 = CGEvent(
+            mouseEventSource: source,
+            mouseType: upType,
+            mouseCursorPosition: point,
+            mouseButton: button
+        ) else {
+            return false
+        }
+
+        down1.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserDataMarker)
+        up1.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserDataMarker)
+        down1.setIntegerValueField(.mouseEventClickState, value: 1)
+        up1.setIntegerValueField(.mouseEventClickState, value: 1)
+
+        CGWarpMouseCursorPosition(point)
+        CGAssociateMouseAndMouseCursorPosition(1)
+        usleep(15_000)
+        down1.post(tap: .cghidEventTap)
+        usleep(22_000)
+        up1.post(tap: .cghidEventTap)
+
+        if doubleClick {
+            usleep(35_000)
+            if let down2 = CGEvent(
+                mouseEventSource: source,
+                mouseType: downType,
+                mouseCursorPosition: point,
+                mouseButton: button
+            ),
+            let up2 = CGEvent(
+                mouseEventSource: source,
+                mouseType: upType,
+                mouseCursorPosition: point,
+                mouseButton: button
+            ) {
+                down2.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserDataMarker)
+                up2.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserDataMarker)
+                down2.setIntegerValueField(.mouseEventClickState, value: 2)
+                up2.setIntegerValueField(.mouseEventClickState, value: 2)
+                down2.post(tap: .cghidEventTap)
+                usleep(22_000)
+                up2.post(tap: .cghidEventTap)
+            }
+        }
+
+        if let originalPos {
+            usleep(15_000)
+            CGWarpMouseCursorPosition(originalPos)
+            CGAssociateMouseAndMouseCursorPosition(1)
+            if let moveBack = CGEvent(
+                mouseEventSource: source,
+                mouseType: .mouseMoved,
+                mouseCursorPosition: originalPos,
+                mouseButton: .left
+            ) {
+                moveBack.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventUserDataMarker)
+                moveBack.post(tap: .cghidEventTap)
+            }
+        }
+        return true
+    }
+
     // MARK: - Hotkey Normalization & Key Map
 
     private struct HotkeyParts {

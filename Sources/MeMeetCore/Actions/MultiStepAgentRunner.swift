@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 /// Lifecycle and progress events emitted by `MultiStepAgentRunner` during an Observe → Act → Verify run.
 public enum AgentStepEvent: Equatable, Sendable {
@@ -16,6 +17,7 @@ public enum AgentStepEvent: Equatable, Sendable {
 /// Uses dependency-injected closures so both live macOS execution and deterministic unit tests share the exact same loop.
 public final class MultiStepAgentRunner: @unchecked Sendable {
     public typealias ObserveUIHandler = @Sendable () async -> UIInspectionSnapshot
+    public typealias ObserveVisionHandler = @Sendable () async -> VisionWindowSnapshot?
     public typealias PlanTurnHandler = @Sendable (
         _ goal: String,
         _ stepIndex: Int,
@@ -24,9 +26,23 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
         _ uiSnapshot: UIInspectionSnapshot,
         _ meetings: [RetrievedMeetingContext]
     ) async throws -> AgentTurnDirective
+    public typealias PlanTurnWithVisionHandler = @Sendable (
+        _ goal: String,
+        _ stepIndex: Int,
+        _ maxSteps: Int,
+        _ history: [AgentStepRecord],
+        _ uiSnapshot: UIInspectionSnapshot,
+        _ meetings: [RetrievedMeetingContext],
+        _ visionSnapshot: VisionWindowSnapshot?
+    ) async throws -> AgentTurnDirective
     public typealias ExecuteActionHandler = @Sendable (
         _ plan: VoiceActionPlan,
         _ uiSnapshot: UIInspectionSnapshot
+    ) async throws -> VoiceActionExecutionOutcome
+    public typealias ExecuteActionWithVisionHandler = @Sendable (
+        _ plan: VoiceActionPlan,
+        _ uiSnapshot: UIInspectionSnapshot,
+        _ visionWindowFrame: CGRect?
     ) async throws -> VoiceActionExecutionOutcome
     public typealias FetchMeetingHandler = @Sendable (_ id: Int64) -> RetrievedMeetingContext?
     public typealias SleepHandler = @Sendable (_ ms: UInt64) async -> Void
@@ -44,9 +60,16 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
         }.value
     }
 
+    public static let defaultObserveVision: ObserveVisionHandler = {
+        await Task.detached(priority: .userInitiated) {
+            VisionScreenCapture.captureFrontmostWindow()
+        }.value
+    }
+
     private let observeUI: ObserveUIHandler
-    private let planTurn: PlanTurnHandler
-    private let executeAction: ExecuteActionHandler
+    private let observeVision: ObserveVisionHandler
+    private let planTurnWithVision: PlanTurnWithVisionHandler
+    private let executeActionWithVision: ExecuteActionWithVisionHandler
     private let fetchMeetingById: FetchMeetingHandler?
     private let sleepMs: SleepHandler
 
@@ -59,18 +82,44 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
     private var _isCancelled = false
     private var pendingCheckpointContinuation: CheckedContinuation<CheckpointDecision, Never>?
 
+    /// Designated Vision-aware initializer that forwards captured `VisionWindowSnapshot?`
+    /// to planning and `windowFrame: CGRect?` to action execution.
     public init(
+        observeUI: @escaping ObserveUIHandler = MultiStepAgentRunner.defaultObserveUI,
+        observeVision: @escaping ObserveVisionHandler = MultiStepAgentRunner.defaultObserveVision,
+        planTurnWithVision: @escaping PlanTurnWithVisionHandler,
+        executeActionWithVision: @escaping ExecuteActionWithVisionHandler,
+        fetchMeetingById: FetchMeetingHandler? = nil,
+        sleepMs: @escaping SleepHandler = MultiStepAgentRunner.defaultSleep
+    ) {
+        self.observeUI = observeUI
+        self.observeVision = observeVision
+        self.planTurnWithVision = planTurnWithVision
+        self.executeActionWithVision = executeActionWithVision
+        self.fetchMeetingById = fetchMeetingById
+        self.sleepMs = sleepMs
+    }
+
+    /// Source-compatible initializer for Accessibility-only callers and existing tests.
+    public convenience init(
         observeUI: @escaping ObserveUIHandler = MultiStepAgentRunner.defaultObserveUI,
         planTurn: @escaping PlanTurnHandler,
         executeAction: @escaping ExecuteActionHandler,
         fetchMeetingById: FetchMeetingHandler? = nil,
         sleepMs: @escaping SleepHandler = MultiStepAgentRunner.defaultSleep
     ) {
-        self.observeUI = observeUI
-        self.planTurn = planTurn
-        self.executeAction = executeAction
-        self.fetchMeetingById = fetchMeetingById
-        self.sleepMs = sleepMs
+        self.init(
+            observeUI: observeUI,
+            observeVision: Self.defaultObserveVision,
+            planTurnWithVision: { goal, stepIndex, maxSteps, history, uiSnapshot, meetings, _ in
+                try await planTurn(goal, stepIndex, maxSteps, history, uiSnapshot, meetings)
+            },
+            executeActionWithVision: { plan, uiSnapshot, _ in
+                try await executeAction(plan, uiSnapshot)
+            },
+            fetchMeetingById: fetchMeetingById,
+            sleepMs: sleepMs
+        )
     }
 
     private var isCancelled: Bool {
@@ -111,6 +160,7 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
         maxSteps: Int = 6,
         confirmActions: Bool = true,
         initialMeetings: [RetrievedMeetingContext] = [],
+        visionFallbackEnabled: Bool = false,
         onEvent: @escaping @Sendable (AgentStepEvent) -> Void
     ) async {
         let effectiveMaxSteps = max(1, maxSteps)
@@ -122,6 +172,8 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
         var consecutiveStalls = 0
         var totalActionsExecuted = 0
         var lastCardOutput: String? = nil
+        var latestVisionSnapshot: VisionWindowSnapshot? = nil
+        var forceVisionNextTurn = false
 
         for step in 1...effectiveMaxSteps {
             if isCancelled {
@@ -135,9 +187,30 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
                 return
             }
 
+            if visionFallbackEnabled {
+                let shouldCaptureVision = forceVisionNextTurn
+                    || VisionScreenCapture.shouldTriggerVisionFallback(snapshot: uiSnap, command: goal)
+                forceVisionNextTurn = false
+                if shouldCaptureVision {
+                    latestVisionSnapshot = await observeVision()
+                    if isCancelled {
+                        onEvent(.cancelled(steps: history))
+                        return
+                    }
+                } else {
+                    latestVisionSnapshot = nil
+                }
+            } else {
+                latestVisionSnapshot = nil
+                forceVisionNextTurn = false
+            }
+
             onEvent(.observing(step: step, maxSteps: effectiveMaxSteps, appName: uiSnap.appName))
 
-            let fingerprint = UIInspectorEngine.snapshotFingerprint(uiSnap)
+            var fingerprint = UIInspectorEngine.snapshotFingerprint(uiSnap)
+            if let visionSnap = latestVisionSnapshot {
+                fingerprint += "|vision:\(visionSnap.imageWidth)x\(visionSnap.imageHeight):\(visionSnap.byteCount)"
+            }
             if step > 1 && fingerprint == lastFingerprint {
                 consecutiveStalls += 1
                 if consecutiveStalls >= 2 {
@@ -158,13 +231,14 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
 
             let directive: AgentTurnDirective
             do {
-                directive = try await planTurn(
+                directive = try await planTurnWithVision(
                     goal,
                     step,
                     effectiveMaxSteps,
                     history,
                     uiSnap,
-                    loadedMeetings
+                    loadedMeetings,
+                    latestVisionSnapshot
                 )
             } catch {
                 if isCancelled || error is CancellationError {
@@ -259,7 +333,11 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
                     do {
                         let outcome: VoiceActionExecutionOutcome
                         do {
-                            outcome = try await executeAction(effectivePlan, uiSnap)
+                            outcome = try await executeActionWithVision(
+                                effectivePlan,
+                                uiSnap,
+                                latestVisionSnapshot?.windowFrame
+                            )
                         } catch VoiceActionError.partialMatchConfirmationRequired(let suggestedPlan) {
                             let decision = await waitForCheckpoint {
                                 onEvent(.checkpointRequired(step: step, maxSteps: effectiveMaxSteps, plan: suggestedPlan))
@@ -270,7 +348,11 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
                             }
                             effectivePlan = (decision.overridePlan ?? suggestedPlan).confirmedPlan()
                             onEvent(.executing(step: step, maxSteps: effectiveMaxSteps, plan: effectivePlan))
-                            outcome = try await executeAction(effectivePlan, uiSnap)
+                            outcome = try await executeActionWithVision(
+                                effectivePlan,
+                                uiSnap,
+                                latestVisionSnapshot?.windowFrame
+                            )
                         }
 
                         totalActionsExecuted += 1
@@ -286,6 +368,11 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
                         )
                         history.append(record)
                         onEvent(.stepCompleted(record))
+
+                        if effectivePlan.tool == "inspect_screen_vision" && visionFallbackEnabled {
+                            forceVisionNextTurn = true
+                            break
+                        }
                     } catch {
                         if isCancelled || error is CancellationError {
                             onEvent(.cancelled(steps: history))

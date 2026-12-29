@@ -1,6 +1,7 @@
 import Foundation
 import CoreAudio
 import AudioToolbox
+import AppKit
 @preconcurrency import AVFoundation
 import Accelerate
 
@@ -56,6 +57,26 @@ public final class SystemAudioTap: @unchecked Sendable {
     public var onAudioChunk: (([Float]) -> Void)?
     public var onLevel: ((Float) -> Void)?
 
+    private let targetAppsLock = NSLock()
+    private var _targetAppBundleIds: Set<String> = []
+
+    /// Optional set of target application bundle IDs to capture exclusively.
+    /// When empty, captures global system audio (excluding MeMeet itself).
+    /// When non-empty, resolves matching running processes and uses a per-process mixdown tap,
+    /// cleanly falling back to the global tap if none of the target apps are currently running.
+    public var targetAppBundleIds: Set<String> {
+        get {
+            targetAppsLock.lock()
+            defer { targetAppsLock.unlock() }
+            return _targetAppBundleIds
+        }
+        set {
+            targetAppsLock.lock()
+            _targetAppBundleIds = newValue
+            targetAppsLock.unlock()
+        }
+    }
+
     private let lock = NSLock()
     private let ioQueue = DispatchQueue(label: "com.memeet.systemtap", qos: .userInteractive)
     private let controlQueue = DispatchQueue(label: "com.memeet.systemtap.control", qos: .userInitiated)
@@ -101,21 +122,39 @@ public final class SystemAudioTap: @unchecked Sendable {
 
     @available(macOS 14.2, *)
     private func startTapLocked() throws {
-        // 1. Exclude our own process from the global system audio tap
+        // 1. Build tap description: per-app mixdown when targetAppBundleIds match running processes,
+        //    otherwise fall back cleanly to global tap excluding our own process.
         var excludedProcesses: [AudioObjectID] = []
         if let ownObj = Self.translatePIDToAudioObject(pid: getpid()) {
             excludedProcesses.append(ownObj)
         }
 
-        let tapDesc = CATapDescription(stereoGlobalTapButExcludeProcesses: excludedProcesses)
-        tapDesc.name = "MeMeet System Audio Tap"
-        tapDesc.isPrivate = true
-        tapDesc.muteBehavior = .unmuted
-        let tapUUID = UUID()
-        tapDesc.uuid = tapUUID
+        let selectedBundleIds = targetAppBundleIds
+        let includedProcessObjects = Self.resolveAudioObjects(forBundleIds: selectedBundleIds)
 
+        let tapUUID = UUID()
         var createdTapID: AudioObjectID = kAudioObjectUnknown
-        let tapStatus = AudioHardwareCreateProcessTap(tapDesc, &createdTapID)
+        var tapStatus: OSStatus = noErr
+
+        if !includedProcessObjects.isEmpty {
+            let filteredDesc = CATapDescription(stereoMixdownOfProcesses: includedProcessObjects)
+            filteredDesc.name = "MeMeet System Audio Tap"
+            filteredDesc.isPrivate = true
+            filteredDesc.muteBehavior = .unmuted
+            filteredDesc.uuid = tapUUID
+            tapStatus = AudioHardwareCreateProcessTap(filteredDesc, &createdTapID)
+        }
+
+        if includedProcessObjects.isEmpty || tapStatus != noErr || createdTapID == kAudioObjectUnknown {
+            let globalDesc = CATapDescription(stereoGlobalTapButExcludeProcesses: excludedProcesses)
+            globalDesc.name = "MeMeet System Audio Tap"
+            globalDesc.isPrivate = true
+            globalDesc.muteBehavior = .unmuted
+            globalDesc.uuid = tapUUID
+            createdTapID = kAudioObjectUnknown
+            tapStatus = AudioHardwareCreateProcessTap(globalDesc, &createdTapID)
+        }
+
         guard tapStatus == noErr, createdTapID != kAudioObjectUnknown else {
             throw SystemAudioTapError.tapCreationFailed(tapStatus)
         }
@@ -410,6 +449,31 @@ public final class SystemAudioTap: @unchecked Sendable {
             return nil
         }
         return Array(UnsafeBufferPointer(start: ch, count: Int(outBuf.frameLength)))
+    }
+
+    private static func resolveAudioObjects(forBundleIds bundleIds: Set<String>) -> [AudioObjectID] {
+        guard !bundleIds.isEmpty else { return [] }
+        let ownPID = getpid()
+        var seen = Set<AudioObjectID>()
+        var result: [AudioObjectID] = []
+
+        for app in NSWorkspace.shared.runningApplications {
+            guard !app.isTerminated,
+                  app.processIdentifier != ownPID,
+                  let bid = app.bundleIdentifier,
+                  !bid.isEmpty else {
+                continue
+            }
+            let matches = bundleIds.contains(bid) || bundleIds.contains { target in
+                bid.hasPrefix("\(target).helper") || bid.hasPrefix("\(target).Helper")
+            }
+            guard matches else { continue }
+            if let objID = translatePIDToAudioObject(pid: app.processIdentifier),
+               seen.insert(objID).inserted {
+                result.append(objID)
+            }
+        }
+        return result
     }
 
     private static func translatePIDToAudioObject(pid: pid_t) -> AudioObjectID? {

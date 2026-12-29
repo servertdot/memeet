@@ -1,6 +1,7 @@
 import Foundation
 @preconcurrency import AVFoundation
 import CoreAudio
+import AudioToolbox
 import Accelerate
 
 public enum MicCaptureError: LocalizedError {
@@ -48,6 +49,25 @@ public final class MicCapture: @unchecked Sendable {
 
     private let preprocessorLock = NSLock()
     private var _audioPreprocessor: (([Float]) -> [Float])?
+
+    private let deviceLock = NSLock()
+    private var _preferredDeviceUID: String?
+
+    /// Optional preferred CoreAudio input device UID (nil = system default).
+    /// Applied before reading input format / starting the engine, falling back
+    /// gracefully to the default input device if unavailable or unplugged.
+    public var preferredDeviceUID: String? {
+        get {
+            deviceLock.lock()
+            defer { deviceLock.unlock() }
+            return _preferredDeviceUID
+        }
+        set {
+            deviceLock.lock()
+            _preferredDeviceUID = newValue
+            deviceLock.unlock()
+        }
+    }
 
     /// Optional real-time 16 kHz audio preprocessor (e.g., Live Mode Acoustic Echo Canceller)
     /// applied before both waveform visualization and ASR streaming.
@@ -151,8 +171,45 @@ public final class MicCapture: @unchecked Sendable {
             throw MicCaptureError.formatCreationFailed
         }
 
-        let inputNode = engine.inputNode
-        let inputFormat = inputNode.outputFormat(forBus: 0)
+        var activeInputNode = engine.inputNode
+        var boundPreferredDevice = false
+        if let uid = preferredDeviceUID,
+           !uid.isEmpty,
+           var devID = AudioDeviceManager.deviceID(forUID: uid),
+           let audioUnit = activeInputNode.audioUnit {
+            let status = AudioUnitSetProperty(
+                audioUnit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &devID,
+                UInt32(MemoryLayout<AudioDeviceID>.size)
+            )
+            boundPreferredDevice = (status == noErr)
+        }
+
+        var candidateFormat = activeInputNode.outputFormat(forBus: 0)
+        if boundPreferredDevice && (candidateFormat.sampleRate <= 0 || candidateFormat.channelCount == 0) {
+            // Preferred device became unavailable mid-bind; gracefully fall back to system default input
+            teardownEngineLocked()
+            engine = AVAudioEngine()
+            if let old = configObserver {
+                NotificationCenter.default.removeObserver(old)
+                configObserver = nil
+            }
+            configObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: engine,
+                queue: nil
+            ) { [weak self] _ in
+                self?.scheduleRestart(delay: 0.30, attempt: 1)
+            }
+            activeInputNode = engine.inputNode
+            candidateFormat = activeInputNode.outputFormat(forBus: 0)
+        }
+
+        let inputNode = activeInputNode
+        let inputFormat = candidateFormat
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw MicCaptureError.formatCreationFailed
         }

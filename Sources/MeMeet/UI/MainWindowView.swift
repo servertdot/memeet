@@ -5,6 +5,8 @@ struct MainWindowView: View {
     @ObservedObject var appState: AppState
     @Environment(\.openWindow) private var openWindow
     @State private var contentAreaWidth: CGFloat = 888
+    @State private var dismissedSearchQuery: String?
+    @State private var isFTSSearchExpanded: Bool = true
 
     private var hasListColumn: Bool {
         appState.selectedSection == .dictations || appState.selectedSection == .meetings
@@ -24,19 +26,25 @@ struct MainWindowView: View {
                 .navigationSplitViewColumnWidth(min: 214, ideal: 232, max: 260)
                 .background(MeMeetTheme.sidebarBg.ignoresSafeArea())
         } detail: {
-            contentArea
-                .background(
-                    GeometryReader { proxy in
-                        Color.clear
-                            .onAppear { contentAreaWidth = proxy.size.width }
-                            .onChange(of: proxy.size.width) { _, newWidth in
-                                if abs(contentAreaWidth - newWidth) >= 1 {
-                                    contentAreaWidth = newWidth
-                                }
+            VStack(spacing: 0) {
+                if shouldShowFTSSearchBar {
+                    ftsSearchResultsBar
+                }
+
+                contentArea
+            }
+            .background(
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { contentAreaWidth = proxy.size.width }
+                        .onChange(of: proxy.size.width) { _, newWidth in
+                            if abs(contentAreaWidth - newWidth) >= 1 {
+                                contentAreaWidth = newWidth
                             }
-                    }
-                )
-                .background(MeMeetTheme.detailBg.ignoresSafeArea())
+                        }
+                }
+            )
+            .background(MeMeetTheme.detailBg.ignoresSafeArea())
         }
         .navigationSplitViewStyle(.balanced)
         .toolbar {
@@ -57,6 +65,23 @@ struct MainWindowView: View {
         .toolbarBackground(.hidden, for: .windowToolbar)
         .background(MeMeetTheme.detailBg)
         .background(WindowTitlebarConfigurator())
+        .onChange(of: appState.searchQuery) { _, newValue in
+            if dismissedSearchQuery != newValue {
+                dismissedSearchQuery = nil
+            }
+        }
+        .sheet(isPresented: $appState.showOnboardingWindow) {
+            OnboardingView(appState: appState, onFinish: {
+                appState.showOnboardingWindow = false
+            })
+        }
+        .sheet(isPresented: Bindable(appState.modelAndUpdateStore).showUpdateSheet) {
+            if let release = appState.modelAndUpdateStore.availableRelease {
+                UpdateAvailableSheet(appState: appState, release: release) {
+                    appState.modelAndUpdateStore.showUpdateSheet = false
+                }
+            }
+        }
     }
 
     // MARK: - Left Sidebar
@@ -137,6 +162,37 @@ struct MainWindowView: View {
             .padding(.top, 4)
 
             Spacer()
+
+            if let release = appState.modelAndUpdateStore.availableRelease {
+                Button {
+                    appState.modelAndUpdateStore.showUpdateSheet = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(appState.tr(
+                            "Update \(release.tagName) available",
+                            ru: "Обновление \(release.tagName)"
+                        ))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    }
+                    .foregroundStyle(MeMeetTheme.recordGreen)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6.5)
+                    .background(
+                        Capsule()
+                            .fill(MeMeetTheme.recordGreen.opacity(0.13))
+                            .overlay(
+                                Capsule().stroke(MeMeetTheme.recordGreen.opacity(0.32), lineWidth: 1)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .help(appState.tr("View release notes & download", ru: "Посмотреть изменения и скачать"))
+            }
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 12)
@@ -209,6 +265,207 @@ struct MainWindowView: View {
         case .people: return appState.speakerProfiles.count
         case .dictionary: return appState.unifiedDictionaryEntries.count
         }
+    }
+
+    // MARK: - FTS5 Instant Search Results Bar
+
+    private var shouldShowFTSSearchBar: Bool {
+        let trimmed = appState.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !appState.ftsSearchHits.isEmpty else { return false }
+        return dismissedSearchQuery != appState.searchQuery
+    }
+
+    private var ftsSearchResultsBar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkle.magnifyingglass")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(MeMeetTheme.accentBlue)
+
+                Text(appState.tr(
+                    "Instant Search · \(appState.ftsSearchHits.count) matches",
+                    ru: "Мгновенный поиск · \(appState.ftsSearchHits.count) совп."
+                ))
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.9))
+
+                Spacer()
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        isFTSSearchExpanded.toggle()
+                    }
+                } label: {
+                    Image(systemName: isFTSSearchExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.textSecondary)
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(Color.white.opacity(0.05)))
+                }
+                .buttonStyle(.plain)
+                .help(isFTSSearchExpanded
+                    ? appState.tr("Collapse results", ru: "Свернуть результаты")
+                    : appState.tr("Expand results", ru: "Развернуть результаты")
+                )
+
+                Button {
+                    appState.searchQuery = ""
+                    dismissedSearchQuery = nil
+                } label: {
+                    Text(appState.tr("Clear", ru: "Очистить"))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(MeMeetTheme.textSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule().fill(Color.white.opacity(0.06))
+                        )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    dismissedSearchQuery = appState.searchQuery
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(Color.white.opacity(0.05)))
+                }
+                .buttonStyle(.plain)
+                .help(appState.tr("Hide quick results", ru: "Скрыть панель результатов"))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+
+            if isFTSSearchExpanded {
+                Divider().overlay(MeMeetTheme.border)
+
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(appState.ftsSearchHits.prefix(12)) { hit in
+                            Button {
+                                appState.openSearchHit(hit)
+                                dismissedSearchQuery = appState.searchQuery
+                            } label: {
+                                HStack(alignment: .center, spacing: 9) {
+                                    ftsKindBadge(hit.kind)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(hit.title)
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(MeMeetTheme.textPrimary)
+                                            .lineLimit(1)
+
+                                        highlightedSnippetText(hit.snippet, query: appState.searchQuery)
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(MeMeetTheme.textSecondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                    }
+
+                                    Spacer(minLength: 6)
+
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(MeMeetTheme.textMuted)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(Color.white.opacity(0.03))
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                }
+                .frame(maxHeight: 168)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(MeMeetTheme.cardBg)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(MeMeetTheme.strongBorder, lineWidth: 1)
+                )
+        )
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
+    }
+
+    private func ftsKindBadge(_ kind: FTSSearchHit.Kind) -> some View {
+        let (label, color): (String, Color) = {
+            switch kind {
+            case .meeting:
+                return (appState.tr("Meeting", ru: "Созвон"), MeMeetTheme.accentBlue)
+            case .segment:
+                return (appState.tr("Transcript", ru: "Транскрипт"), MeMeetTheme.recordGreen)
+            case .dictation:
+                return (appState.tr("Dictation", ru: "Диктовка"), MeMeetTheme.warningAmber)
+            }
+        }()
+        return Text(label)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(
+                Capsule().fill(color.opacity(0.15))
+            )
+            .fixedSize()
+    }
+
+    private func highlightedSnippetText(_ snippet: String, query: String) -> Text {
+        // SQLite FTS5 wraps matched tokens in «...»
+        if snippet.contains("«") && snippet.contains("»") {
+            var attr = AttributedString()
+            var remaining = snippet[...]
+            while let openIdx = remaining.firstIndex(of: "«"),
+                  let closeIdx = remaining[remaining.index(after: openIdx)...].firstIndex(of: "»") {
+                let prefix = String(remaining[..<openIdx])
+                if !prefix.isEmpty {
+                    attr.append(AttributedString(prefix))
+                }
+                let matchStart = remaining.index(after: openIdx)
+                let matchText = String(remaining[matchStart..<closeIdx])
+                if !matchText.isEmpty {
+                    var highlighted = AttributedString(matchText)
+                    highlighted.foregroundColor = .white
+                    highlighted.inlinePresentationIntent = .stronglyEmphasized
+                    highlighted.backgroundColor = MeMeetTheme.accentBlue.opacity(0.28)
+                    attr.append(highlighted)
+                }
+                remaining = remaining[remaining.index(after: closeIdx)...]
+            }
+            if !remaining.isEmpty {
+                attr.append(AttributedString(String(remaining)))
+            }
+            return Text(attr)
+        }
+
+        // Fallback highlight for preview-mode or LIKE search snippets
+        var attr = AttributedString(snippet)
+        let tokens = query
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+            .filter { $0.count >= 2 }
+        for token in tokens {
+            var searchRange = attr.startIndex..<attr.endIndex
+            while let found = attr[searchRange].range(of: token, options: .caseInsensitive) {
+                attr[found].foregroundColor = .white
+                attr[found].inlinePresentationIntent = .stronglyEmphasized
+                attr[found].backgroundColor = MeMeetTheme.accentBlue.opacity(0.28)
+                searchRange = found.upperBound..<attr.endIndex
+            }
+        }
+        return Text(attr)
     }
 
     // MARK: - Main Content Area

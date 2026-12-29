@@ -59,12 +59,13 @@ public enum VoiceActionEngine {
         "press_hotkey",
         "scroll",
         "wait",
-        "release_ui_element",
         "media_control",
         "adjust_volume",
         "focus_window",
         "switch_browser_tab",
-        "in_app_search"
+        "in_app_search",
+        "click_screen_point",
+        "inspect_screen_vision"
     ]
 
     public static let lowRiskTools: Set<String> = [
@@ -79,7 +80,8 @@ public enum VoiceActionEngine {
         "adjust_volume",
         "focus_window",
         "switch_browser_tab",
-        "in_app_search"
+        "in_app_search",
+        "inspect_screen_vision"
     ]
 
     // MARK: - Prompt Section & Directive Parsing
@@ -88,7 +90,8 @@ public enum VoiceActionEngine {
     public static func buildStaticToolsPromptSection(
         shortcuts: [String],
         mcpTools: [MCPToolDescriptor],
-        includeUITools: Bool = true
+        includeUITools: Bool = true,
+        visionFallbackEnabled: Bool = false
     ) -> String {
         var lines: [String] = [
             "=== MACOS ACTIONS & TOOLS (use ONLY if the user explicitly asks to perform an action, NOT for text rewriting/translation/Q&A) ===",
@@ -114,6 +117,11 @@ public enum VoiceActionEngine {
             lines.append("- click_ui_element: {\"id\": <number>, \"label\": \"<element label>\"} — click a visible button, link, tab, or checkbox from ACTIVE WINDOW UI ELEMENTS below.")
             lines.append("- hold_ui_element: {\"id\": <number>, \"label\": \"<element label>\"} — press and hold a visible button/control from ACTIVE WINDOW UI ELEMENTS below (in Live Mode stays held until released).")
             lines.append("- trigger_menu_item: {\"id\": <number>, \"path\": \"<Menu → Item>\"} — execute an app menu command from ACTIVE WINDOW UI ELEMENTS below.")
+        }
+
+        if visionFallbackEnabled {
+            lines.append("- click_screen_point: {\"x\": 0.0..1.0, \"y\": 0.0..1.0, \"label\": \"<visual element label>\", \"double_click\": false, \"right_click\": false} — click a visual target inside the attached active window screenshot using normalized coordinates (x=0 left..1 right, y=0 top..1 bottom). Use ONLY when the target is missing from ACTIVE WINDOW UI ELEMENTS.")
+            lines.append("- inspect_screen_vision: {\"reason\": \"<what to inspect visually>\"} — request a fresh screenshot of the frontmost window for the next turn when Accessibility elements are insufficient.")
         }
 
         if !shortcuts.isEmpty {
@@ -158,12 +166,14 @@ public enum VoiceActionEngine {
         shortcuts: [String],
         mcpTools: [MCPToolDescriptor],
         uiSnapshot: UIInspectionSnapshot? = nil,
-        referenceDate: Date = Date()
+        referenceDate: Date = Date(),
+        visionFallbackEnabled: Bool = false
     ) -> String {
         let staticPart = buildStaticToolsPromptSection(
             shortcuts: shortcuts,
             mcpTools: mcpTools,
-            includeUITools: uiSnapshot != nil && !(uiSnapshot?.isEmpty ?? true)
+            includeUITools: uiSnapshot != nil && !(uiSnapshot?.isEmpty ?? true),
+            visionFallbackEnabled: visionFallbackEnabled
         )
         let dynamicPart = buildDynamicToolsContextSection(
             uiSnapshot: uiSnapshot,
@@ -209,6 +219,13 @@ public enum VoiceActionEngine {
             let keys = (argsDict["keys"] as? String) ?? ""
             let sensitive = InputPrimitivesEngine.isSensitiveHotkey(keys, appBundleId: uiSnapshot?.appBundleId ?? "")
             risk = sensitive ? .medium : .low
+        case "click_screen_point":
+            let labelStr = (argsDict["label"] as? String) ?? ""
+            let sensitive = UIInspectorEngine.isSensitiveLabel(labelStr)
+                || UIInspectorEngine.isSensitiveLabel(summary)
+            risk = sensitive ? .medium : .low
+        case "inspect_screen_vision":
+            risk = .low
         case "scroll", "wait":
             risk = .low
         default:
@@ -350,11 +367,13 @@ public enum VoiceActionEngine {
         case "open_app": return 450
         case "open_url": return 500
         case "click_ui_element": return 260
+        case "click_screen_point": return 260
         case "trigger_menu_item": return 260
         case "press_hotkey": return 220
         case "type_text": return 200
         case "scroll": return 200
         case "wait": return 0
+        case "inspect_screen_vision": return 0
         default: return 150
         }
     }
@@ -405,7 +424,8 @@ public enum VoiceActionEngine {
         uiSnapshot: UIInspectionSnapshot? = nil,
         installedApps: [InstalledAppInfo]? = nil,
         availableShortcuts: [String]? = nil,
-        isLiveActionMode: Bool = false
+        isLiveActionMode: Bool = false,
+        visionWindowFrame: CGRect? = nil
     ) async throws -> VoiceActionExecutionOutcome {
         let args = (try? JSONSerialization.jsonObject(with: plan.rawArgumentsData) as? [String: Any]) ?? [:]
 
@@ -1024,6 +1044,73 @@ public enum VoiceActionEngine {
             )
             return VoiceActionExecutionOutcome(toastMessage: msg)
 
+        case "click_screen_point":
+            guard let normX = parseDoubleArg(args["x"]),
+                  let normY = parseDoubleArg(args["y"]) else {
+                throw VoiceActionError.invalidArguments("x/y")
+            }
+            let doubleClick = parseBoolArg(args["double_click"]) ?? false
+            let rightClick = parseBoolArg(args["right_click"]) ?? false
+            let label = ((args["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines))
+                .flatMap { $0.isEmpty ? nil : $0 }
+
+            let resolvedFrame = visionWindowFrame ?? VisionScreenCapture.frontmostWindowFrame()
+            guard let frame = resolvedFrame, frame.width > 0, frame.height > 0 else {
+                throw VoiceActionError.executionFailed(L10n.tr(
+                    "Active window bounds unavailable for screen click",
+                    ru: "Не удалось определить границы активного окна для клика"
+                ))
+            }
+
+            let screenPoint = VisionScreenCapture.resolveScreenPoint(
+                normX: normX,
+                normY: normY,
+                windowFrame: frame
+            )
+            let clicked = await MainActor.run {
+                InputPrimitivesEngine.clickAtScreenPoint(
+                    screenPoint,
+                    doubleClick: doubleClick,
+                    rightClick: rightClick
+                )
+            }
+            guard clicked else {
+                throw VoiceActionError.executionFailed(L10n.tr(
+                    "Accessibility permission required to click screen point",
+                    ru: "Требуется разрешение Универсального доступа для клика по экрану"
+                ))
+            }
+
+            let pctX = Int((min(1.0, max(0.0, normX)) * 100.0).rounded())
+            let pctY = Int((min(1.0, max(0.0, normY)) * 100.0).rounded())
+            let targetDesc = label ?? "(\(pctX)%, \(pctY)%)"
+            let toast: String
+            if doubleClick {
+                toast = L10n.tr("Double-clicked: \(targetDesc)", ru: "Двойной клик: \(targetDesc)")
+            } else if rightClick {
+                toast = L10n.tr("Right-clicked: \(targetDesc)", ru: "Правый клик: \(targetDesc)")
+            } else {
+                toast = L10n.tr("Clicked: \(targetDesc)", ru: "Нажато: \(targetDesc)")
+            }
+            return VoiceActionExecutionOutcome(toastMessage: toast)
+
+        case "inspect_screen_vision":
+            guard visionWindowFrame != nil || VisionScreenCapture.isScreenRecordingAuthorized() else {
+                throw VoiceActionError.executionFailed(L10n.tr(
+                    "Screen Recording permission required for Vision Fallback",
+                    ru: "Требуется разрешение «Запись экрана» для визуального режима"
+                ))
+            }
+            let reason = ((args["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines))
+                .flatMap { $0.isEmpty ? nil : $0 }
+            let toast: String
+            if let reason {
+                toast = L10n.tr("Inspecting screen: \(reason)", ru: "Анализ экрана: \(reason)")
+            } else {
+                toast = L10n.tr("Captured window for visual inspection", ru: "Сделан снимок окна для визуального анализа")
+            }
+            return VoiceActionExecutionOutcome(toastMessage: toast)
+
         default:
             if plan.tool.hasPrefix("mcp::") {
                 let pieces = plan.tool.components(separatedBy: "::")
@@ -1050,6 +1137,43 @@ public enum VoiceActionEngine {
     }
 
     // MARK: - Helpers
+
+    private static func parseDoubleArg(_ value: Any?) -> Double? {
+        if let d = value as? Double {
+            return d.isFinite ? d : nil
+        }
+        if let i = value as? Int {
+            return Double(i)
+        }
+        if let n = value as? NSNumber {
+            // Avoid accidentally converting JSON booleans into 0.0 / 1.0
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+            let d = n.doubleValue
+            return d.isFinite ? d : nil
+        }
+        if let s = value as? String,
+           let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return d.isFinite ? d : nil
+        }
+        return nil
+    }
+
+    private static func parseBoolArg(_ value: Any?) -> Bool? {
+        if let b = value as? Bool { return b }
+        if let n = value as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                return n.boolValue
+            }
+        }
+        if let s = value as? String {
+            switch s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "true", "1", "yes": return true
+            case "false", "0", "no": return false
+            default: return nil
+            }
+        }
+        return nil
+    }
 
     private static func buildArgPreviews(_ dict: [String: Any]) -> [VoiceActionArgPreview] {
         dict.keys.sorted().prefix(5).compactMap { key in

@@ -92,11 +92,18 @@ public struct TranscriptUpdate: Sendable {
     }
 }
 
-public final class TinyASREngine: @unchecked Sendable {
+public final class TinyASREngine: ASREngineProtocol, @unchecked Sendable {
     public let modelPaths: ModelPaths
     public let languages: [String]
     public let chunkMs: UInt32
     public let gcdThreads: UInt32
+
+    public var backendKind: ASRBackendKind { .tinyASR }
+
+    public var displayName: String {
+        let filename = URL(fileURLWithPath: modelPaths.asrPath).lastPathComponent
+        return "TinyASR (\(filename))"
+    }
 
     private var models: OpaquePointer?
     private var lidModel: OpaquePointer?
@@ -182,6 +189,56 @@ public final class TinyASREngine: @unchecked Sendable {
         return detected.isEmpty ? nil : (detected, prob)
     }
 
+    /// Detects the spoken language among this model's supported languages (`ASREngineProtocol`).
+    public func detectLanguage(samples: [Float]) -> String? {
+        let result: (language: String, probability: Float)? = detectLanguage(samples: samples, candidates: nil)
+        return result?.language
+    }
+
+    /// Creates a new live streaming session (`ASREngineProtocol`).
+    public func makeASRSession(
+        language: String,
+        beam: UInt32 = 4,
+        lowCPU: Bool = false
+    ) throws -> any ASRSessionProtocol {
+        try makeSession(language: language, beam: beam, lowCPU: lowCPU)
+    }
+
+    /// Transcribes a complete mono 16 kHz Float32 buffer asynchronously (`ASREngineProtocol`).
+    public func transcribeBatch(
+        samples: [Float],
+        language: String,
+        contextPhrases: [String]
+    ) async throws -> String {
+        guard !samples.isEmpty else { return "" }
+        let resolvedLanguage: String
+        let cleaned = language.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned.lowercased() == "auto" {
+            let detected: String? = detectLanguage(samples: samples)
+            resolvedLanguage = detected ?? languages.first ?? "en"
+        } else if languages.isEmpty || languages.contains(cleaned) {
+            resolvedLanguage = cleaned
+        } else {
+            resolvedLanguage = languages.first ?? cleaned
+        }
+
+        let cleanedPhrases = contextPhrases
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let contextCaption: String? = cleanedPhrases.isEmpty ? nil : cleanedPhrases.joined(separator: ", ")
+
+        let words = try transcribeBuffer(
+            samples: samples,
+            language: resolvedLanguage,
+            beam: 4,
+            contextTitle: nil,
+            contextDescription: nil,
+            contextCaption: contextCaption,
+            contextScore: 1.4
+        )
+        return ASRWord.joinWords(words)
+    }
+
     /// Creates a new live streaming session.
     public func makeSession(
         language: String,
@@ -254,7 +311,7 @@ public final class TinyASREngine: @unchecked Sendable {
     }
 }
 
-public final class TinyASRSession: @unchecked Sendable {
+public final class TinyASRSession: ASRSessionProtocol, @unchecked Sendable {
     // Keep engine alive while session exists (C API requires models to outlive sessions).
     private let engine: TinyASREngine
     private var raw: OpaquePointer?

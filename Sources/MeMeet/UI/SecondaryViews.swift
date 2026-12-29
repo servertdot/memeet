@@ -52,6 +52,13 @@ struct DictionaryView: View {
                 .foregroundStyle(MeMeetTheme.textSecondary)
             }
 
+            LearningAnalyticsBackupCard(
+                store: appState.learningBackupStore,
+                appVersion: appState.modelAndUpdateStore.currentVersion,
+                isRussian: appState.appLanguage == .russian,
+                onReloadData: { appState.reloadData() }
+            )
+
             // Unified Add Bar: Word + optional "Replace from" misheard alias
             HStack(spacing: 8) {
                 TextField(
@@ -552,7 +559,7 @@ struct SettingsView: View {
                         Text("MeMeet")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.88))
-                        Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0")")
+                        Text("v\(appState.modelAndUpdateStore.currentVersion)")
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(MeMeetTheme.textMuted)
                     }
@@ -682,6 +689,209 @@ struct SettingsView: View {
             }
         }
 
+        settingsSection(appState.tr("Audio Devices & Meetings", ru: "Аудиоустройства и созвоны"), icon: "mic.badge.plus") {
+            settingsRow(
+                appState.tr("Microphone input", ru: "Микрофон"),
+                subtitle: appState.tr(
+                    "Input device used for dictation, Live Mode, and the \"Me\" channel in meetings",
+                    ru: "Устройство ввода для диктовки, Live-режима и канала «Я» на созвонах"
+                )
+            ) {
+                HStack(spacing: 6) {
+                    Picker("", selection: $appState.selectedMicUID) {
+                        Text(appState.tr("System Default", ru: "Системный по умолчанию")).tag("")
+                        ForEach(appState.availableInputDevices) { device in
+                            Text(
+                                device.isDefault
+                                    ? "\(device.name) (\(appState.tr("Default", ru: "По умолч.")))"
+                                    : device.name
+                            )
+                            .tag(device.uid)
+                        }
+                        if !appState.selectedMicUID.isEmpty &&
+                            !appState.availableInputDevices.contains(where: { $0.uid == appState.selectedMicUID }) {
+                            Text(appState.tr("Saved device (disconnected)", ru: "Сохранённое устройство (отключено)"))
+                                .tag(appState.selectedMicUID)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 215)
+
+                    Button {
+                        appState.refreshAudioDevicesAndApps()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(MeMeetTheme.textSecondary)
+                            .frame(width: 24, height: 24)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(Color.white.opacity(0.05))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(MeMeetTheme.border))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(appState.tr("Refresh audio devices", ru: "Обновить список микрофонов"))
+                }
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                appState.tr("Save meeting audio (.m4a)", ru: "Сохранять аудио созвона (.m4a)"),
+                subtitle: appState.tr(
+                    "Records compact mixed AAC audio alongside the transcript for click-to-play seeking and offline re-transcription",
+                    ru: "Записывает компактный AAC-файл вместе с транскриптом для воспроизведения по клику и перетранскрибации"
+                )
+            ) {
+                Toggle("", isOn: $appState.saveMeetingAudioEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .fixedSize()
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                appState.tr("Filter system audio by app", ru: "Фильтр системного звука по приложениям"),
+                subtitle: appState.tr(
+                    "Capture only selected call apps; automatically falls back to all system audio if none are running",
+                    ru: "Захватывать звук только выбранных приложений; если они не запущены, автоматически записывается весь системный звук"
+                )
+            ) {
+                Toggle("", isOn: $appState.systemAudioFilterEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .fixedSize()
+            }
+
+            if appState.systemAudioFilterEnabled {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text(appState.tr("Select running apps to capture:", ru: "Выберите запущенные приложения:"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(MeMeetTheme.textSecondary)
+                        Spacer()
+                        Button {
+                            appState.refreshAudioDevicesAndApps()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(appState.tr("Refresh", ru: "Обновить"))
+                                    .font(.system(size: 10.5, weight: .medium))
+                            }
+                            .foregroundStyle(MeMeetTheme.textSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                Capsule()
+                                    .fill(Color.white.opacity(0.05))
+                                    .overlay(Capsule().stroke(MeMeetTheme.border))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if appState.runningAppsForAudioFilter.isEmpty {
+                        Text(appState.tr(
+                            "No running call or media apps detected — will fall back to all system audio.",
+                            ru: "Активные приложения для созвонов не найдены — будет записан весь системный звук."
+                        ))
+                        .font(.system(size: 11))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                    } else {
+                        FlowChipsLayout(spacing: 6, lineSpacing: 6) {
+                            ForEach(appState.runningAppsForAudioFilter) { app in
+                                let selected = appState.systemAudioTargetBundleIds.contains(app.bundleId)
+                                Button {
+                                    appState.toggleSystemAudioTargetApp(app.bundleId)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: selected ? "checkmark.circle.fill" : (app.isLikelyMeetingApp ? "video" : "app"))
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(selected ? MeMeetTheme.accentBlue : MeMeetTheme.textMuted)
+                                        Text(app.name)
+                                            .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                                            .foregroundStyle(selected ? MeMeetTheme.textPrimary : MeMeetTheme.textSecondary)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4.5)
+                                    .background(
+                                        Capsule()
+                                            .fill(selected ? MeMeetTheme.accentBlue.opacity(0.18) : Color.white.opacity(0.04))
+                                            .overlay(
+                                                Capsule().stroke(
+                                                    selected ? MeMeetTheme.accentBlue.opacity(0.65) : MeMeetTheme.border
+                                                )
+                                            )
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    if appState.systemAudioTargetBundleIds.isEmpty {
+                        Text(appState.tr(
+                            "No apps selected yet — falls back to capturing all system audio.",
+                            ru: "Приложения не выбраны — по умолчанию захватывается весь системный звук."
+                        ))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                    }
+                }
+                .padding(.top, 2)
+                .padding(.bottom, 10)
+            }
+        }
+
+        settingsSection(appState.tr("Tactile Sound Feedback (Earcons)", ru: "Тактильные звуки (Earcons)"), icon: "speaker.wave.2") {
+            settingsRow(
+                appState.tr("Subtle sound clicks", ru: "Лёгкие звуковые клики"),
+                subtitle: appState.tr(
+                    "Light tactile clicks on dictation start, text insert, and Live Mode actions (no speech)",
+                    ru: "Тихие тактильные клики при старте диктовки, вставке текста и действиях Live-режима (без речи)"
+                )
+            ) {
+                Toggle("", isOn: $appState.earconsEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .fixedSize()
+            }
+
+            if appState.earconsEnabled {
+                Divider().overlay(MeMeetTheme.border)
+
+                settingsRow(appState.tr("Earcon volume", ru: "Громкость кликов")) {
+                    HStack(spacing: 10) {
+                        Slider(value: earconVolumeBinding, in: 0...100)
+                            .frame(width: 132)
+                            .controlSize(.small)
+                        Text(earconVolumeLabel)
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(MeMeetTheme.textPrimary)
+                            .frame(width: 38, alignment: .trailing)
+                    }
+                    .fixedSize()
+                }
+
+                Divider().overlay(MeMeetTheme.border)
+
+                settingsRow(
+                    appState.tr("Preview sounds", ru: "Прослушать клики"),
+                    subtitle: appState.tr("Click to hear each tactile cue", ru: "Нажмите, чтобы проверить громкость")
+                ) {
+                    HStack(spacing: 6) {
+                        earconPreviewButton(appState.tr("Start", ru: "Старт"), cue: .dictationStart)
+                        earconPreviewButton(appState.tr("Insert", ru: "Вставка"), cue: .dictationInsert)
+                        earconPreviewButton(appState.tr("Live", ru: "Live"), cue: .liveActionSuccess)
+                    }
+                }
+            }
+        }
+
         settingsSection(appState.tr("Auto-Learning & Insertion", ru: "Самообучение и вставка"), icon: "sparkles") {
             settingsRow(appState.tr("Smart Context (read active window for tinyasr)", ru: "Smart Context (чтение активного окна для tinyasr)")) {
                 Toggle("", isOn: $appState.smartContextEnabled)
@@ -708,6 +918,12 @@ struct SettingsView: View {
                     .fixedSize()
             }
         }
+
+        SystemAndUpdatesSettingsSection(
+            store: appState.modelAndUpdateStore,
+            isRussian: appState.appLanguage == .russian,
+            onOpenOnboarding: { appState.reopenOnboarding() }
+        )
     }
 
     // MARK: - Hotkeys Tab
@@ -982,6 +1198,18 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var aiTab: some View {
+        ASRBackendSettingsSection(
+            store: appState.modelAndUpdateStore,
+            isRussian: appState.appLanguage == .russian
+        )
+
+        LocalModelManagerSettingsSection(
+            store: appState.modelAndUpdateStore,
+            engineBadge: engineModelBadge,
+            isEngineReady: appState.isEngineReady,
+            isRussian: appState.appLanguage == .russian
+        )
+
         settingsSection(appState.tr("Post-Processing (Offline & Hybrid)", ru: "Постобработка (Offline & Hybrid)"), icon: "brain") {
             settingsRow(
                 appState.tr("Dictation polishing", ru: "Полировка диктовки"),
@@ -1081,6 +1309,64 @@ struct SettingsView: View {
                             .toggleStyle(.switch)
                             .fixedSize()
                     }
+
+                    Divider().overlay(MeMeetTheme.border)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .center, spacing: 16) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "eye")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(MeMeetTheme.accentBlue)
+                                    Text(appState.tr("Vision Fallback (Complex UIs)", ru: "Vision Fallback (сложные интерфейсы)"))
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(MeMeetTheme.textPrimary)
+                                }
+                                Text(appState.tr(
+                                    "Optional — captures active window screenshot for canvas/non-AX apps; requires Screen Recording permission",
+                                    ru: "Опционально — делает скриншот активного окна для canvas/non-AX приложений; требуется доступ «Запись экрана»"
+                                ))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(MeMeetTheme.textMuted)
+                            }
+                            Spacer(minLength: 16)
+                            Toggle("", isOn: $appState.visionFallbackEnabled)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .fixedSize()
+                        }
+
+                        if appState.visionFallbackEnabled && !appState.screenRecordingGranted {
+                            HStack(spacing: 10) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(MeMeetTheme.warningAmber)
+                                Text(appState.tr(
+                                    "Screen Recording permission is required to capture window screenshots for Vision Fallback.",
+                                    ru: "Для работы Vision Fallback требуется разрешение «Запись экрана» в macOS."
+                                ))
+                                .font(.system(size: 11))
+                                .foregroundStyle(MeMeetTheme.warningAmber)
+                                .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 8)
+                                Button(appState.tr("Grant Screen Recording", ru: "Выдать доступ")) {
+                                    appState.requestScreenRecordingPermission()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(MeMeetTheme.warningAmber)
+                                .controlSize(.mini)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(MeMeetTheme.warningBg)
+                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(MeMeetTheme.warningAmber.opacity(0.35)))
+                            )
+                        }
+                    }
+                    .padding(.vertical, 10)
                 }
             }
 
@@ -1352,36 +1638,6 @@ struct SettingsView: View {
                 }
             }
         }
-
-        settingsSection(appState.tr("On-Device Local Models", ru: "Локальные модели на устройстве"), icon: "cpu") {
-            settingsRow(appState.tr("Speech recognition (tinyasr INT4)", ru: "Распознавание речи (tinyasr INT4)")) {
-                statusPill(
-                    granted: appState.isEngineReady,
-                    okText: engineModelBadge,
-                    missingText: appState.tr("Not loaded", ru: "Не загружена")
-                )
-            }
-
-            Divider().overlay(MeMeetTheme.border)
-
-            settingsRow(appState.tr("Speaker diarization (CoreML WeSpeaker ANE)", ru: "Диаризация спикеров (CoreML WeSpeaker ANE)")) {
-                statusPill(
-                    granted: appState.isDiarizationReady,
-                    okText: appState.tr("Active", ru: "Активна"),
-                    missingText: appState.tr("Not found", ru: "Не найдена")
-                )
-            }
-
-            Divider().overlay(MeMeetTheme.border)
-
-            settingsRow(appState.tr("Semantic router & search (CoreML E5 ANE)", ru: "Семантический роутер и поиск (CoreML E5 ANE)")) {
-                statusPill(
-                    granted: appState.isSemanticRouterReady,
-                    okText: appState.tr("Active · 384d", ru: "Активен · 384d"),
-                    missingText: appState.tr("Not found", ru: "Не найден")
-                )
-            }
-        }
     }
 
     // MARK: - Permissions Tab
@@ -1439,6 +1695,36 @@ struct SettingsView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                appState.tr("Screen Recording (Optional — Vision Fallback only)", ru: "Запись экрана (Опционально — только Vision Fallback)"),
+                subtitle: appState.tr(
+                    "Only used when Vision Fallback is enabled to inspect canvas or non-Accessibility windows",
+                    ru: "Используется только при включённом Vision Fallback для сложных/canvas окон без Accessibility"
+                )
+            ) {
+                HStack(spacing: 8) {
+                    statusPill(
+                        granted: appState.screenRecordingGranted,
+                        okText: appState.tr("Granted", ru: "Разрешено"),
+                        missingText: appState.tr("Optional", ru: "Опционально")
+                    )
+                    if !appState.screenRecordingGranted {
+                        Button(appState.tr("Grant", ru: "Выдать")) {
+                            appState.requestScreenRecordingPermission()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    Button(appState.tr("Open Settings", ru: "Открыть настройки")) {
+                        appState.openSystemSettings(pane: "Privacy_ScreenCapture")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
         }
     }
@@ -1522,6 +1808,39 @@ struct SettingsView: View {
 
     private var liveDuckVolumeLabel: String {
         "\(Int(appState.liveActionDuckVolumePercent.rounded()))%"
+    }
+
+    private var earconVolumeBinding: Binding<Double> {
+        Binding(
+            get: { Double(appState.earconVolume) * 100.0 },
+            set: { appState.earconVolume = Float(max(0.0, min(1.0, round($0) / 100.0))) }
+        )
+    }
+
+    private var earconVolumeLabel: String {
+        "\(Int((Double(appState.earconVolume) * 100.0).rounded()))%"
+    }
+
+    private func earconPreviewButton(_ title: String, cue: EarconCue) -> some View {
+        Button {
+            appState.previewEarcon(cue)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 8.5, weight: .bold))
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .foregroundStyle(MeMeetTheme.textPrimary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4.5)
+            .background(
+                Capsule()
+                    .fill(Color.white.opacity(0.07))
+                    .overlay(Capsule().stroke(MeMeetTheme.border))
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private func presetChip(_ title: String, action: @escaping () -> Void) -> some View {
@@ -1627,5 +1946,975 @@ struct SettingsView: View {
             .background(
                 Capsule().fill((granted ? MeMeetTheme.recordGreen : MeMeetTheme.warningAmber).opacity(0.14))
             )
+    }
+}
+
+// MARK: - Wrapping Flow Layout for Chips & Pills
+
+private struct FlowChipsLayout: Layout {
+    var spacing: CGFloat = 6
+    var lineSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentX = 0
+                currentY += lineHeight + lineSpacing
+                lineHeight = 0
+            }
+            usedWidth = max(usedWidth, currentX + size.width)
+            currentX += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+
+        return CGSize(
+            width: maxWidth.isFinite ? maxWidth : usedWidth,
+            height: currentY + lineHeight
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += lineHeight + lineSpacing
+                lineHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: currentX, y: currentY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(size)
+            )
+            currentX += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+    }
+}
+
+// MARK: - Dictionary: Learning Analytics & Knowledge Backup Card
+
+private struct LearningAnalyticsBackupCard: View {
+    @Bindable var store: LearningBackupStore
+    let appVersion: String
+    let isRussian: Bool
+    let onReloadData: () -> Void
+
+    @State private var isExpanded: Bool = true
+
+    private func tr(_ en: String, ru: String) -> String {
+        isRussian ? ru : en
+    }
+
+    private var formattedClipsSize: String {
+        ByteCountFormatter.string(fromByteCount: store.learningClipsBytes, countStyle: .file)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            // Header with collapse toggle
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "chart.bar.xaxis")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.accentBlue)
+                    Text(tr("Learning Analytics & Knowledge Backup", ru: "Аналитика обучения и резервная копия"))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.textPrimary)
+
+                    if !isExpanded {
+                        Text(tr(
+                            "\(store.analytics.totalDictations) dictations · \(store.analytics.totalAutoCorrectionsApplied) auto-fixes",
+                            ru: "\(store.analytics.totalDictations) диктовок · \(store.analytics.totalAutoCorrectionsApplied) авто-правок"
+                        ))
+                        .font(.system(size: 11))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                    }
+
+                    Spacer()
+
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                // 4 KPI Stat Tiles
+                HStack(spacing: 8) {
+                    kpiTile(
+                        title: tr("Dictations", ru: "Диктовки"),
+                        value: "\(store.analytics.totalDictations)",
+                        detail: tr("\(store.analytics.manuallyEditedDictations) edited", ru: "\(store.analytics.manuallyEditedDictations) правок"),
+                        accent: MeMeetTheme.accentBlue
+                    )
+                    kpiTile(
+                        title: tr("Auto-Fixes Applied", ru: "Авто-исправлений"),
+                        value: "\(store.analytics.totalAutoCorrectionsApplied)",
+                        detail: tr("\(store.analytics.totalRuleConfirmations) confirmed", ru: "\(store.analytics.totalRuleConfirmations) подтвержд."),
+                        accent: MeMeetTheme.waveformGreen
+                    )
+                    kpiTile(
+                        title: tr("Active Rules / Terms", ru: "Правила / термины"),
+                        value: "\(store.analytics.correctionRulesCount) / \(store.analytics.dictionaryTermsCount)",
+                        detail: tr("\(store.analytics.autoLearnedTermsCount) auto-learned", ru: "\(store.analytics.autoLearnedTermsCount) авто-терм."),
+                        accent: Color(hex: 0xA855F7)
+                    )
+                    kpiTile(
+                        title: tr("Voice Profiles & Aliases", ru: "Голоса и алиасы"),
+                        value: "\(store.analytics.speakerProfilesCount) / \(store.analytics.learnedAliasesCount)",
+                        detail: tr("People · Actions", ru: "Люди · Действия"),
+                        accent: Color(hex: 0x14B8A6)
+                    )
+                }
+
+                // Top auto-replacements + top apps strip
+                let topReps = Array(store.analytics.topReplacements.prefix(4))
+                let topApps = Array(store.analytics.appBreakdown.prefix(3))
+                if !topReps.isEmpty || !topApps.isEmpty {
+                    VStack(alignment: .leading, spacing: 7) {
+                        if !topReps.isEmpty {
+                            FlowChipsLayout(spacing: 6, lineSpacing: 5) {
+                                Text(tr("Top fixes:", ru: "Частые замены:"))
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(MeMeetTheme.textMuted)
+                                    .padding(.vertical, 3)
+
+                                ForEach(topReps) { pair in
+                                    HStack(spacing: 4) {
+                                        Text(pair.wrongText)
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(MeMeetTheme.textSecondary)
+                                            .strikethrough(true, color: MeMeetTheme.recordRed.opacity(0.45))
+                                        Image(systemName: "arrow.right")
+                                            .font(.system(size: 8, weight: .bold))
+                                            .foregroundStyle(MeMeetTheme.textMuted)
+                                        Text(pair.rightText)
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(MeMeetTheme.waveformGreen)
+                                        Text("×\(pair.confirmCount)")
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundStyle(MeMeetTheme.textMuted)
+                                    }
+                                    .padding(.horizontal, 7.5)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        Capsule()
+                                            .fill(Color.white.opacity(0.045))
+                                            .overlay(Capsule().stroke(MeMeetTheme.border))
+                                    )
+                                }
+                            }
+                        }
+
+                        if !topApps.isEmpty {
+                            HStack(spacing: 6) {
+                                Text(tr("Top apps:", ru: "Топ приложений:"))
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(MeMeetTheme.textMuted)
+
+                                ForEach(topApps) { app in
+                                    HStack(spacing: 4) {
+                                        Text(app.appName)
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.88))
+                                        Text("\(app.dictationsCount)")
+                                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(MeMeetTheme.accentBlue)
+                                    }
+                                    .padding(.horizontal, 7.5)
+                                    .padding(.vertical, 2.5)
+                                    .background(
+                                        Capsule()
+                                            .fill(MeMeetTheme.accentBlue.opacity(0.10))
+                                            .overlay(Capsule().stroke(MeMeetTheme.accentBlue.opacity(0.22)))
+                                    )
+                                }
+                                Spacer(minLength: 0)
+                            }
+                        }
+                    }
+                }
+
+                Divider().overlay(MeMeetTheme.border)
+
+                // Knowledge Backup & Restore + Corrected Audio Clips Archive
+                HStack(alignment: .center, spacing: 8) {
+                    Button {
+                        store.exportBackupInteractive(appVersion: appVersion)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(tr("Export Backup (.json)", ru: "Экспорт (.json)"))
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(MeMeetTheme.textPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(Color.white.opacity(0.07))
+                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border))
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    Menu {
+                        Button {
+                            store.importBackupInteractive(mode: .merge, onImported: onReloadData)
+                        } label: {
+                            Label(
+                                tr("Import (Merge)", ru: "Импорт (Объединить)"),
+                                systemImage: "arrow.triangle.merge"
+                            )
+                        }
+                        Button(role: .destructive) {
+                            store.importBackupInteractive(mode: .replace, onImported: onReloadData)
+                        } label: {
+                            Label(
+                                tr("Import (Replace)", ru: "Импорт (Заменить всё)"),
+                                systemImage: "arrow.triangle.2.circlepath"
+                            )
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "square.and.arrow.down")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(tr("Import…", ru: "Импорт…"))
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(MeMeetTheme.textPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(Color.white.opacity(0.07))
+                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border))
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 7) {
+                        Toggle(isOn: $store.saveLearningClipsEnabled) {
+                            Text(tr("Save Corrected Audio Clips", ru: "Сохранять аудио правок"))
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(MeMeetTheme.textSecondary)
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .help(tr(
+                            "Opt-in: saves local 16kHz WAV clips of manually edited dictations for future fine-tuning",
+                            ru: "Опционально: сохраняет локальные WAV-фрагменты отредактированных диктовок"
+                        ))
+
+                        if store.learningClipsCount > 0 {
+                            Text(tr(
+                                "\(store.learningClipsCount) clips · \(formattedClipsSize)",
+                                ru: "\(store.learningClipsCount) клип. · \(formattedClipsSize)"
+                            ))
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(MeMeetTheme.textMuted)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(Color.white.opacity(0.05)))
+
+                            Button(tr("Clear", ru: "Очистить")) {
+                                store.clearLearningClips()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(MeMeetTheme.recordRed.opacity(0.9))
+                        }
+                    }
+                }
+
+                if let message = store.lastBackupMessage, !message.isEmpty {
+                    HStack(spacing: 7) {
+                        Image(systemName: store.lastBackupIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(store.lastBackupIsError ? MeMeetTheme.warningAmber : MeMeetTheme.recordGreen)
+                        Text(message)
+                            .font(.system(size: 11))
+                            .foregroundStyle(store.lastBackupIsError ? MeMeetTheme.warningAmber : MeMeetTheme.textPrimary.opacity(0.88))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill((store.lastBackupIsError ? MeMeetTheme.warningAmber : MeMeetTheme.recordGreen).opacity(0.10))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7).stroke(
+                                    (store.lastBackupIsError ? MeMeetTheme.warningAmber : MeMeetTheme.recordGreen).opacity(0.28)
+                                )
+                            )
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(MeMeetTheme.cardBg)
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(MeMeetTheme.border))
+        )
+    }
+
+    private func kpiTile(title: String, value: String, detail: String, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(MeMeetTheme.textSecondary)
+                .lineLimit(1)
+            Text(value)
+                .font(.system(size: 16, weight: .bold, design: .rounded))
+                .foregroundStyle(MeMeetTheme.textPrimary)
+                .monospacedDigit()
+                .lineLimit(1)
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 5, height: 5)
+                Text(detail)
+                    .font(.system(size: 10))
+                    .foregroundStyle(MeMeetTheme.textMuted)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.white.opacity(0.035))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(MeMeetTheme.border))
+        )
+    }
+}
+
+// MARK: - Settings General: System & Updates Section
+
+private struct SystemAndUpdatesSettingsSection: View {
+    @Bindable var store: ModelAndUpdateStore
+    let isRussian: Bool
+    let onOpenOnboarding: () -> Void
+
+    private func tr(_ en: String, ru: String) -> String {
+        isRussian ? ru : en
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: "macwindow")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(MeMeetTheme.textSecondary)
+                Text(tr("System & Updates", ru: "Система и обновления"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.9))
+            }
+
+            VStack(spacing: 0) {
+                // Launch at Login
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(tr("Launch at Login", ru: "Запускать при входе в macOS"))
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(MeMeetTheme.textPrimary)
+                            Text(store.launchAtLoginStatusText.isEmpty
+                                ? tr("Starts MeMeet quietly in the menu bar", ru: "Запускает MeMeet автоматически в строке меню")
+                                : store.launchAtLoginStatusText)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(MeMeetTheme.textMuted)
+                        }
+                        Spacer(minLength: 16)
+                        Toggle("", isOn: Binding(
+                            get: { store.launchAtLoginEnabled },
+                            set: { store.setLaunchAtLogin($0) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .disabled(!store.launchAtLoginSupported)
+                        .fixedSize()
+                    }
+
+                    if let error = store.launchAtLoginError, !error.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(MeMeetTheme.warningAmber)
+                            Text(error)
+                                .font(.system(size: 11))
+                                .foregroundStyle(MeMeetTheme.warningAmber)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(.vertical, 10)
+
+                Divider().overlay(MeMeetTheme.border)
+
+                // Updates row
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 7) {
+                                Text(tr("Updates", ru: "Обновления"))
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(MeMeetTheme.textPrimary)
+                                Text("v\(store.currentVersion)")
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(MeMeetTheme.textSecondary)
+                                    .padding(.horizontal, 6.5)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.white.opacity(0.06)))
+                            }
+                            Text(store.updateStatusText ?? tr(
+                                "Checks GitHub Releases for newer MeMeet builds",
+                                ru: "Проверяет новые сборки MeMeet в GitHub Releases"
+                            ))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(store.availableRelease != nil ? MeMeetTheme.recordGreen : MeMeetTheme.textMuted)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        if store.availableRelease != nil {
+                            Button(tr("View Update", ru: "Обновить")) {
+                                store.showUpdateSheet = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+
+                        Button {
+                            store.checkForUpdates(silentIfUpToDate: false)
+                        } label: {
+                            HStack(spacing: 5) {
+                                if store.isCheckingUpdates {
+                                    ProgressView().controlSize(.mini)
+                                }
+                                Text(tr("Check Now", ru: "Проверить"))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(store.isCheckingUpdates)
+                    }
+
+                    HStack(spacing: 8) {
+                        Toggle(isOn: $store.autoCheckUpdatesOnLaunch) {
+                            Text(tr("Automatically check for updates on launch", ru: "Автоматически проверять обновления при запуске"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(MeMeetTheme.textSecondary)
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        Spacer()
+                    }
+                }
+                .padding(.vertical, 10)
+
+                Divider().overlay(MeMeetTheme.border)
+
+                // Setup Guide / Onboarding
+                HStack(alignment: .center, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(tr("Setup Guide", ru: "Мастер настройки"))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(MeMeetTheme.textPrimary)
+                        Text(tr(
+                            "Revisit permissions, hotkeys, and model quick-start steps",
+                            ru: "Повторно открыть шаги настройки прав, хоткеев и моделей"
+                        ))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                    }
+                    Spacer(minLength: 16)
+                    Button(tr("Open Onboarding…", ru: "Открыть мастер…")) {
+                        onOpenOnboarding()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(.vertical, 10)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(hex: 0x1F2024))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(MeMeetTheme.border))
+            )
+        }
+    }
+}
+
+// MARK: - Settings AI: Speech Recognition Backend (ASR) Section
+
+private struct ASRBackendSettingsSection: View {
+    @Bindable var store: ModelAndUpdateStore
+    let isRussian: Bool
+
+    private func tr(_ en: String, ru: String) -> String {
+        isRussian ? ru : en
+    }
+
+    private var whisperStatusLooksLikeError: Bool {
+        guard let status = store.whisperTestStatus?.lowercased() else { return false }
+        return status.contains("failed") || status.contains("error") || status.contains("ошиб")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: "waveform.and.mic")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(MeMeetTheme.textSecondary)
+                Text(tr("Speech Recognition Backend (ASR)", ru: "Движок распознавания речи (ASR)"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.9))
+            }
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .center, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(tr("Active ASR engine", ru: "Активный ASR-движок"))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(MeMeetTheme.textPrimary)
+                        Text(store.asrBackendKind.subtitle)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(MeMeetTheme.textMuted)
+                    }
+                    Spacer(minLength: 12)
+                    Picker("", selection: $store.asrBackendKind) {
+                        Text(tr("TinyASR Local INT4", ru: "TinyASR INT4")).tag(ASRBackendKind.tinyASR)
+                        Text(tr("Whisper / MLX HTTP", ru: "Whisper / MLX HTTP")).tag(ASRBackendKind.whisperHTTP)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 260)
+                }
+                .padding(.vertical, 10)
+
+                if store.asrBackendKind == .whisperHTTP {
+                    Divider().overlay(MeMeetTheme.border)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            TextField(
+                                "http://127.0.0.1:8000/v1/audio/transcriptions",
+                                text: $store.whisperConfig.baseURL
+                            )
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, design: .monospaced))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .fill(Color.white.opacity(0.05))
+                                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border))
+                            )
+
+                            TextField(
+                                "mlx-community/whisper-large-v3-turbo",
+                                text: $store.whisperConfig.model
+                            )
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(width: 205)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .fill(Color.white.opacity(0.05))
+                                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border))
+                            )
+                        }
+
+                        HStack(spacing: 10) {
+                            SecureField(
+                                tr("API Key (optional for local MLX / whisper.cpp)", ru: "API Key (необязательно для локального MLX / whisper.cpp)"),
+                                text: $store.whisperConfig.apiKey
+                            )
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, design: .monospaced))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .fill(Color.white.opacity(0.05))
+                                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(MeMeetTheme.border))
+                            )
+
+                            Button {
+                                store.testWhisperConnection()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if store.isTestingWhisper {
+                                        ProgressView().controlSize(.mini)
+                                    }
+                                    Text(tr("Test Server", ru: "Проверить"))
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(store.isTestingWhisper)
+                        }
+
+                        if let status = store.whisperTestStatus, !status.isEmpty {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(whisperStatusLooksLikeError ? MeMeetTheme.warningAmber : MeMeetTheme.recordGreen)
+                                    .frame(width: 6, height: 6)
+                                Text(status)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(whisperStatusLooksLikeError ? MeMeetTheme.warningAmber : MeMeetTheme.recordGreen)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule()
+                                    .fill((whisperStatusLooksLikeError ? MeMeetTheme.warningAmber : MeMeetTheme.recordGreen).opacity(0.12))
+                            )
+                        }
+                    }
+                    .padding(.vertical, 10)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(hex: 0x1F2024))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(MeMeetTheme.border))
+            )
+        }
+    }
+}
+
+// MARK: - Settings AI: Local Model Manager Section
+
+private struct LocalModelManagerSettingsSection: View {
+    @Bindable var store: ModelAndUpdateStore
+    let engineBadge: String
+    let isEngineReady: Bool
+    let isRussian: Bool
+
+    @State private var showAllASRPacks: Bool = false
+
+    private func tr(_ en: String, ru: String) -> String {
+        isRussian ? ru : en
+    }
+
+    private var sortedASRModels: [InstalledModelInfo] {
+        let asrOnly = store.catalog.filter { $0.item.category == .asr }
+        return asrOnly.sorted { lhs, rhs in
+            if lhs.isActive != rhs.isActive { return lhs.isActive }
+            if lhs.isInstalled != rhs.isInstalled { return lhs.isInstalled }
+            return false
+        }
+    }
+
+    private var visibleASRModels: [InstalledModelInfo] {
+        let all = sortedASRModels
+        if showAllASRPacks || all.count <= 6 {
+            return all
+        }
+        let installedCount = all.filter(\.isInstalled).count
+        return Array(all.prefix(max(5, installedCount + 2)))
+    }
+
+    private var supportModels: [InstalledModelInfo] {
+        store.catalog.filter { $0.item.category != .asr }
+    }
+
+    private func isUserDownloadedNonActive(_ info: InstalledModelInfo) -> Bool {
+        guard info.isInstalled, !info.isActive, let path = info.installedPath else { return false }
+        let appSupportPath = ModelManager.appSupportModelsDir.standardizedFileURL.resolvingSymlinksInPath().path
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+        return normalized.hasPrefix(appSupportPath + "/") || normalized == appSupportPath
+    }
+
+    private func formattedSize(for info: InstalledModelInfo) -> String {
+        if info.isInstalled && info.diskBytes > 0 {
+            let mb = Double(info.diskBytes) / 1_048_576.0
+            return String(format: "%.1f MB", mb)
+        }
+        return String(format: "~%.1f MB", info.item.approxSizeMB)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(MeMeetTheme.textSecondary)
+                Text(tr("Local Model Manager", ru: "Менеджер локальных моделей"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(MeMeetTheme.textPrimary.opacity(0.9))
+
+                Spacer()
+
+                Text(isEngineReady ? engineBadge : tr("Not loaded", ru: "Не загружена"))
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(isEngineReady ? MeMeetTheme.recordGreen : MeMeetTheme.warningAmber)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        Capsule()
+                            .fill((isEngineReady ? MeMeetTheme.recordGreen : MeMeetTheme.warningAmber).opacity(0.14))
+                    )
+
+                Button {
+                    store.refreshCatalog()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(MeMeetTheme.textSecondary)
+                }
+                .buttonStyle(.plain)
+                .help(tr("Rescan local models", ru: "Пересканировать локальные модели"))
+            }
+
+            VStack(alignment: .leading, spacing: 0) {
+                if let error = store.modelActionError, !error.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(MeMeetTheme.warningAmber)
+                        Text(error)
+                            .font(.system(size: 11))
+                            .foregroundStyle(MeMeetTheme.warningAmber)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button {
+                            store.modelActionError = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(MeMeetTheme.textMuted)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(MeMeetTheme.warningBg)
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(MeMeetTheme.warningAmber.opacity(0.3)))
+                    )
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
+                }
+
+                // Group 1: TinyASR Language Packs
+                groupHeader(tr("TinyASR Language Packs", ru: "Языковые пакеты TinyASR"))
+
+                ForEach(Array(visibleASRModels.enumerated()), id: \.element.id) { index, info in
+                    if index > 0 {
+                        Divider().overlay(MeMeetTheme.border)
+                    }
+                    modelRow(info)
+                }
+
+                if sortedASRModels.count > 6 {
+                    Divider().overlay(MeMeetTheme.border)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showAllASRPacks.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: showAllASRPacks ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(showAllASRPacks
+                                ? tr("Show fewer language packs", ru: "Свернуть список языков")
+                                : tr(
+                                    "Show all \(sortedASRModels.count) TinyASR language packs (+\(sortedASRModels.count - visibleASRModels.count) more)",
+                                    ru: "Показать все \(sortedASRModels.count) языковых пакетов (ещё \(sortedASRModels.count - visibleASRModels.count))"
+                                ))
+                                .font(.system(size: 11.5, weight: .medium))
+                            Spacer()
+                        }
+                        .foregroundStyle(MeMeetTheme.accentBlue)
+                        .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Divider().overlay(MeMeetTheme.strongBorder)
+
+                // Group 2: Support & Neural Engine Models
+                groupHeader(tr("Support & Neural Engine Models", ru: "Вспомогательные и Neural Engine модели"))
+
+                ForEach(Array(supportModels.enumerated()), id: \.element.id) { index, info in
+                    if index > 0 {
+                        Divider().overlay(MeMeetTheme.border)
+                    }
+                    modelRow(info)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(hex: 0x1F2024))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(MeMeetTheme.border))
+            )
+        }
+    }
+
+    private func groupHeader(_ title: String) -> some View {
+        Text(title.uppercased())
+            .font(.system(size: 10, weight: .semibold))
+            .tracking(0.5)
+            .foregroundStyle(MeMeetTheme.textMuted)
+            .padding(.top, 10)
+            .padding(.bottom, 4)
+    }
+
+    private func modelRow(_ info: InstalledModelInfo) -> some View {
+        let item = info.item
+        let downloadProgress = store.downloadProgressById[item.id]
+
+        return HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 6) {
+                    Text(item.displayName)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.textPrimary)
+                        .lineLimit(1)
+
+                    Text(formattedSize(for: info))
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(MeMeetTheme.textMuted)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color.white.opacity(0.05)))
+                }
+
+                Text(item.subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(MeMeetTheme.textMuted)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            if let progress = downloadProgress {
+                HStack(spacing: 7) {
+                    ProgressView(value: min(max(progress, 0.0), 1.0))
+                        .progressViewStyle(.linear)
+                        .frame(width: 72)
+                        .tint(MeMeetTheme.accentBlue)
+                    Text("\(Int((min(max(progress, 0.0), 1.0) * 100.0).rounded()))%")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(MeMeetTheme.textSecondary)
+                        .frame(width: 34, alignment: .trailing)
+                    Button {
+                        store.cancelDownload(modelId: item.id)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(MeMeetTheme.textMuted)
+                    }
+                    .buttonStyle(.plain)
+                    .help(tr("Cancel download", ru: "Отменить загрузку"))
+                }
+            } else if info.isActive {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(MeMeetTheme.recordGreen)
+                        .frame(width: 6, height: 6)
+                    Text(tr("Active", ru: "Активна"))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(MeMeetTheme.recordGreen)
+                }
+                .padding(.horizontal, 8.5)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(MeMeetTheme.recordGreen.opacity(0.14)))
+            } else if info.isInstalled {
+                HStack(spacing: 6) {
+                    Text(tr("Installed", ru: "Установлена"))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(MeMeetTheme.textSecondary)
+                        .padding(.horizontal, 7.5)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(0.06))
+                                .overlay(Capsule().stroke(MeMeetTheme.border))
+                        )
+
+                    if item.isSwitchableASR {
+                        Button(tr("Use", ru: "Выбрать")) {
+                            store.activateASRModel(item)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                    }
+
+                    if isUserDownloadedNonActive(info) {
+                        Button {
+                            store.deleteModel(item)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(MeMeetTheme.textMuted)
+                        }
+                        .buttonStyle(.plain)
+                        .help(tr("Delete downloaded model", ru: "Удалить загруженную модель"))
+                    }
+                }
+            } else if item.downloadURL != nil {
+                Button {
+                    store.downloadModel(item)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(tr("Download", ru: "Скачать"))
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            } else {
+                Text(tr("Not installed", ru: "Не установлена"))
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(MeMeetTheme.textMuted)
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.white.opacity(0.04)))
+            }
+        }
+        .padding(.vertical, 8.5)
     }
 }

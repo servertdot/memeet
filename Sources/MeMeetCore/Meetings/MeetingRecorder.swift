@@ -1,4 +1,5 @@
 import Foundation
+import Accelerate
 
 /// Suppresses acoustic echo bleed when remote speaker audio leaks from loudspeakers into the microphone.
 public final class EchoDeduplicator: @unchecked Sendable {
@@ -93,6 +94,27 @@ public final class EchoDeduplicator: @unchecked Sendable {
 /// - Channel B (`remote`): System Audio (`SystemAudioTap`) -> `TinyASRSession`
 /// Both channels share one loaded `TinyASREngine` instance and synchronize timestamps to a shared monotonic clock.
 public final class MeetingRecorder: @unchecked Sendable {
+    private struct AutoLIDChannelBuffer {
+        static let rmsThreshold: Float = 0.006
+        static let maxPreRollSamples: Int = 4_000     // 0.25 s @ 16 kHz
+        static let targetSpeechSamples: Int = 12_000  // 0.75 s @ 16 kHz
+        static let maxBufferedSamples: Int = 48_000   // 3.0 s hard cap
+
+        var preRoll: [Float] = []
+        var speechBuffer: [Float] = []
+        var speechSamplesCount: Int = 0
+        var speechStarted: Bool = false
+        var bufferStartSec: Double = 0
+
+        mutating func reset() {
+            preRoll.removeAll(keepingCapacity: false)
+            speechBuffer.removeAll(keepingCapacity: false)
+            speechSamplesCount = 0
+            speechStarted = false
+            bufferStartSec = 0
+        }
+    }
+
     public var onCommittedSegment: ((MeetingSegment) -> Void)?
     public var onPartialText: ((MeetingChannel, String) -> Void)?
     public var onAudioLevel: ((MeetingChannel, Float) -> Void)?
@@ -109,13 +131,23 @@ public final class MeetingRecorder: @unchecked Sendable {
     private let stateLock = NSLock()
     private var meetingId: Int64 = 0
     private var startedUptime: TimeInterval = 0
+    private var activeEngine: TinyASREngine?
+    private var activeContextPhrases: [String] = []
+    private var autoLIDEnabled = false
+    private var autoLIDFallbackLanguage = "en"
+    private var sharedDetectedLanguage: String?
     private var meSession: TinyASRSession?
     private var remoteSession: TinyASRSession?
+    private var meLIDBuffer = AutoLIDChannelBuffer()
+    private var remoteLIDBuffer = AutoLIDChannelBuffer()
+    private var meSessionOffsetSec: Double = 0
+    private var remoteSessionOffsetSec: Double = 0
     private var meCommittedWordCount = 0
     private var remoteCommittedWordCount = 0
     private var activeCorrections: [CorrectionPair] = []
     private var savedProfiles: [SpeakerProfile] = []
     private var speakerEmbedder: SpeakerEmbedder?
+    private var audioWriter: MeetingAudioWriter?
     private var isRecording = false
     private var paused = false
     private var micMuted = false
@@ -167,6 +199,152 @@ public final class MeetingRecorder: @unchecked Sendable {
 
     public init() {}
 
+    /// Pure, testable Auto-LID resolver: invokes `detector` on `samples` and validates membership
+    /// in `supportedLanguages`, falling back cleanly to `fallback` (or the first supported language).
+    public static func resolveAutoLanguage(
+        samples: [Float],
+        detector: ([Float]) -> String?,
+        supportedLanguages: [String],
+        fallback: String
+    ) -> String {
+        if !samples.isEmpty,
+           let rawDetected = detector(samples)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawDetected.isEmpty {
+            if supportedLanguages.contains(rawDetected) {
+                return rawDetected
+            }
+            if let matched = supportedLanguages.first(where: { $0.caseInsensitiveCompare(rawDetected) == .orderedSame }) {
+                return matched
+            }
+        }
+        if supportedLanguages.contains(fallback) {
+            return fallback
+        }
+        if let matchedFallback = supportedLanguages.first(where: { $0.caseInsensitiveCompare(fallback) == .orderedSame }) {
+            return matchedFallback
+        }
+        return supportedLanguages.first ?? fallback
+    }
+
+    /// Offline re-transcription & WeSpeaker re-diarization pipeline for a recorded meeting audio file (`.m4a`/`.wav`/etc.).
+    public static func retranscribeMeetingAudio(
+        url: URL,
+        meetingId: Int64,
+        engine: TinyASREngine,
+        language: String,
+        contextPhrases: [String],
+        corrections: [CorrectionPair],
+        speakerEmbedder: SpeakerEmbedder?,
+        savedProfiles: [SpeakerProfile]
+    ) throws -> [MeetingSegment] {
+        let samples = try MeetingAudioStore.decodeAudioFileTo16kMono(url: url)
+        guard !samples.isEmpty else { return [] }
+
+        let preferredFallback = L10n.language == .russian ? "ru" : "en"
+        let fallbackLang = engine.languages.contains(preferredFallback)
+            ? preferredFallback
+            : (engine.languages.first ?? "en")
+
+        let resolvedLang: String
+        if language == "auto" {
+            let lidWindow = extractSpeechWindowForLID(samples: samples, maxSamples: 16_000 * 5)
+            resolvedLang = resolveAutoLanguage(
+                samples: lidWindow,
+                detector: { engine.detectLanguage(samples: $0)?.language },
+                supportedLanguages: engine.languages,
+                fallback: fallbackLang
+            )
+        } else if engine.languages.contains(language) {
+            resolvedLang = language
+        } else {
+            resolvedLang = fallbackLang
+        }
+
+        let session = try engine.makeSession(language: resolvedLang, beam: 4, lowCPU: false)
+        if !contextPhrases.isEmpty {
+            session.setContextPhrases(contextPhrases, score: 1.45)
+        }
+
+        let chunkSize = 5_120 // 320 ms @ 16 kHz
+        var committedWordCount = 0
+        var nextTempId: Int64 = 1
+        var segments: [MeetingSegment] = []
+
+        func appendCommitted(from update: TranscriptUpdate) {
+            let words = update.committedWords
+            guard words.count > committedWordCount else { return }
+            let newWords = Array(words[committedWordCount...])
+            committedWordCount = words.count
+
+            let rawJoined = ASRWord.joinWords(newWords)
+            guard !rawJoined.isEmpty else { return }
+
+            let corrected = DiffLearningEngine.applyCorrections(to: rawJoined, pairs: corrections)
+            let startSec = max(0, newWords.first?.start ?? 0)
+            let endSec = max(startSec, newWords.last?.end ?? startSec)
+
+            var embedding: [Float]? = nil
+            if let embedder = speakerEmbedder {
+                let startSample = max(0, min(samples.count, Int(startSec * 16_000.0)))
+                let endSample = max(startSample, min(samples.count, Int(endSec * 16_000.0)))
+                if endSample > startSample {
+                    let clip = Array(samples[startSample..<endSample])
+                    embedding = embedder.extractEmbedding(samples: clip)
+                }
+            }
+
+            let segment = MeetingSegment(
+                id: nextTempId,
+                meetingId: meetingId,
+                channel: .remote,
+                speakerClusterId: "spk_1",
+                speakerProfileId: nil,
+                speakerLabel: MeetingChannel.remote.defaultSpeakerLabel,
+                startSec: startSec,
+                endSec: endSec,
+                rawText: corrected.text,
+                embedding: embedding
+            )
+            nextTempId += 1
+            segments.append(segment)
+        }
+
+        var offset = 0
+        while offset < samples.count {
+            let end = min(offset + chunkSize, samples.count)
+            let chunk = Array(samples[offset..<end])
+            let update = session.push(samples: chunk)
+            appendCommitted(from: update)
+            offset = end
+        }
+
+        let finalUpdate = session.finish()
+        appendCommitted(from: finalUpdate)
+
+        guard !segments.isEmpty else { return [] }
+
+        // Run offline WeSpeaker agglomerative clustering & saved profile matching
+        let diarizer = SpeakerDiarizer()
+        let refined = diarizer.refinePostMeeting(segments: segments, savedProfiles: savedProfiles)
+        if !refined.isEmpty {
+            let byId = Dictionary(uniqueKeysWithValues: refined.map { ($0.segmentId, $0) })
+            for i in segments.indices {
+                if let assignment = byId[segments[i].id] {
+                    segments[i].speakerClusterId = assignment.clusterId
+                    segments[i].speakerLabel = assignment.label
+                    segments[i].speakerProfileId = assignment.profileId
+                }
+            }
+        }
+
+        // Reset temporary clustering IDs back to 0 for clean database persistence
+        for i in segments.indices {
+            segments[i].id = 0
+        }
+
+        return segments
+    }
+
     public func start(
         meetingId: Int64,
         engine: TinyASREngine,
@@ -174,46 +352,82 @@ public final class MeetingRecorder: @unchecked Sendable {
         contextPhrases: [String],
         corrections: [CorrectionPair],
         speakerEmbedder: SpeakerEmbedder? = nil,
-        savedProfiles: [SpeakerProfile] = []
+        savedProfiles: [SpeakerProfile] = [],
+        preferredMicUID: String? = nil,
+        targetAppBundleIds: Set<String> = [],
+        saveAudioURL: URL? = nil
     ) throws {
         stop(discardPending: true)
 
         self.meetingId = meetingId
         self.startedUptime = ProcessInfo.processInfo.systemUptime
+        self.activeEngine = engine
+        self.activeContextPhrases = contextPhrases
         self.activeCorrections = corrections
         self.speakerEmbedder = speakerEmbedder
         self.savedProfiles = savedProfiles
         self.meCommittedWordCount = 0
         self.remoteCommittedWordCount = 0
+        self.meSessionOffsetSec = 0
+        self.remoteSessionOffsetSec = 0
         self.echoDeduplicator.reset()
         self.diarizer.reset()
+
         stateLock.lock()
         self.paused = false
         self.micMuted = false
         self.systemAudioMuted = false
+        self.sharedDetectedLanguage = nil
         stateLock.unlock()
+
         self.pausedAccumulatedSec = 0
         self.pauseStartedUptime = nil
+
+        meQueue.sync {
+            self.meSession = nil
+            self.meLIDBuffer.reset()
+        }
         remoteQueue.sync {
+            self.remoteSession = nil
+            self.remoteLIDBuffer.reset()
             self.remoteAudioBuffer.removeAll(keepingCapacity: true)
             self.remoteAudioBaseSample = 0
         }
 
-        let fallbackLang = L10n.language == .russian ? "ru" : "en"
-        let resolvedLang = (language == "auto" || !engine.languages.contains(language))
-            ? (engine.languages.contains(fallbackLang) ? fallbackLang : (engine.languages.first ?? "en"))
-            : language
+        // Apply device & per-app audio routing from Contract 1B
+        micCapture.preferredDeviceUID = preferredMicUID
+        systemTap.targetAppBundleIds = targetAppBundleIds
 
-        let meSess = try engine.makeSession(language: resolvedLang, beam: 4, lowCPU: false)
-        let remSess = try engine.makeSession(language: resolvedLang, beam: 4, lowCPU: false)
-
-        if !contextPhrases.isEmpty {
-            meSess.setContextPhrases(contextPhrases, score: 1.45)
-            remSess.setContextPhrases(contextPhrases, score: 1.45)
+        if let saveAudioURL {
+            self.audioWriter = try? MeetingAudioWriter(outputURL: saveAudioURL)
+        } else {
+            self.audioWriter = nil
         }
 
-        meQueue.sync { self.meSession = meSess }
-        remoteQueue.sync { self.remoteSession = remSess }
+        let preferredFallback = L10n.language == .russian ? "ru" : "en"
+        let fallbackLang = engine.languages.contains(preferredFallback)
+            ? preferredFallback
+            : (engine.languages.first ?? "en")
+
+        if language == "auto" {
+            self.autoLIDEnabled = true
+            self.autoLIDFallbackLanguage = fallbackLang
+        } else {
+            self.autoLIDEnabled = false
+            self.autoLIDFallbackLanguage = fallbackLang
+            let resolvedLang = engine.languages.contains(language) ? language : fallbackLang
+
+            let meSess = try engine.makeSession(language: resolvedLang, beam: 4, lowCPU: false)
+            let remSess = try engine.makeSession(language: resolvedLang, beam: 4, lowCPU: false)
+
+            if !contextPhrases.isEmpty {
+                meSess.setContextPhrases(contextPhrases, score: 1.45)
+                remSess.setContextPhrases(contextPhrases, score: 1.45)
+            }
+
+            meQueue.sync { self.meSession = meSess }
+            remoteQueue.sync { self.remoteSession = remSess }
+        }
 
         // Wire Microphone -> Channel A ("Me")
         micCapture.onWaveformBars = { [weak self] bars in
@@ -323,8 +537,17 @@ public final class MeetingRecorder: @unchecked Sendable {
         stateLock.unlock()
 
         guard wasRecording else {
-            meQueue.sync { self.meSession = nil }
-            remoteQueue.sync { self.remoteSession = nil }
+            meQueue.sync {
+                self.meSession = nil
+                self.meLIDBuffer.reset()
+            }
+            remoteQueue.sync {
+                self.remoteSession = nil
+                self.remoteLIDBuffer.reset()
+            }
+            _ = audioWriter?.finish()
+            audioWriter = nil
+            activeEngine = nil
             return
         }
 
@@ -333,24 +556,30 @@ public final class MeetingRecorder: @unchecked Sendable {
             group.enter()
             meQueue.async { [weak self] in
                 defer { group.leave() }
-                guard let self, let sess = self.meSession else { return }
-                let update = sess.finish()
-                self.drainCommitted(channel: .me, update: update)
-                self.meSession = nil
+                guard let self else { return }
+                self.flushChannelOnStopLocked(channel: .me)
             }
             group.enter()
             remoteQueue.async { [weak self] in
                 defer { group.leave() }
-                guard let self, let sess = self.remoteSession else { return }
-                let update = sess.finish()
-                self.drainCommitted(channel: .remote, update: update)
-                self.remoteSession = nil
+                guard let self else { return }
+                self.flushChannelOnStopLocked(channel: .remote)
             }
             _ = group.wait(timeout: .now() + 4.0)
         } else {
-            meQueue.sync { self.meSession = nil }
-            remoteQueue.sync { self.remoteSession = nil }
+            meQueue.sync {
+                self.meSession = nil
+                self.meLIDBuffer.reset()
+            }
+            remoteQueue.sync {
+                self.remoteSession = nil
+                self.remoteLIDBuffer.reset()
+            }
         }
+
+        _ = audioWriter?.finish()
+        audioWriter = nil
+        activeEngine = nil
 
         onPartialText?(.me, "")
         onPartialText?(.remote, "")
@@ -359,24 +588,194 @@ public final class MeetingRecorder: @unchecked Sendable {
     }
 
     private func handleAudio(channel: MeetingChannel, samples: [Float]) {
+        // Persist raw dual-channel audio concurrently when meeting audio recording is enabled
+        audioWriter?.append(channel: channel, samples: samples)
+
         let queue = channel == .me ? meQueue : remoteQueue
         queue.async { [weak self] in
             guard let self, self.shouldCapture(channel: channel) else { return }
-            if channel == .remote {
-                self.remoteAudioBuffer.append(contentsOf: samples)
-                if self.remoteAudioBuffer.count > self.maxRemoteRingSamples {
-                    let drop = self.remoteAudioBuffer.count - self.maxRemoteRingSamples
-                    self.remoteAudioBuffer.removeFirst(drop)
-                    self.remoteAudioBaseSample += drop
+
+            if let sess = (channel == .me ? self.meSession : self.remoteSession) {
+                self.pushSamples(channel: channel, session: sess, samples: samples)
+                return
+            }
+
+            guard self.autoLIDEnabled else { return }
+            self.bufferAndDetectAutoLIDLocked(channel: channel, samples: samples)
+        }
+    }
+
+    private func bufferAndDetectAutoLIDLocked(channel: MeetingChannel, samples: [Float]) {
+        let rms = Self.computeRMS(samples)
+        let isSpeech = rms >= AutoLIDChannelBuffer.rmsThreshold
+        let nowRel = max(0, ProcessInfo.processInfo.systemUptime - startedUptime - pausedAccumulatedSec)
+
+        if channel == .me {
+            if !meLIDBuffer.speechStarted {
+                if isSpeech {
+                    meLIDBuffer.speechStarted = true
+                    let preRollTrimmed: [Float]
+                    if meLIDBuffer.preRoll.count > AutoLIDChannelBuffer.maxPreRollSamples {
+                        preRollTrimmed = Array(meLIDBuffer.preRoll.suffix(AutoLIDChannelBuffer.maxPreRollSamples))
+                    } else {
+                        preRollTrimmed = meLIDBuffer.preRoll
+                    }
+                    meLIDBuffer.preRoll.removeAll(keepingCapacity: false)
+                    meLIDBuffer.speechBuffer = preRollTrimmed + samples
+                    meLIDBuffer.speechSamplesCount = samples.count
+                    meLIDBuffer.bufferStartSec = max(0, nowRel - Double(meLIDBuffer.speechBuffer.count) / 16_000.0)
+                } else {
+                    meLIDBuffer.preRoll.append(contentsOf: samples)
+                    if meLIDBuffer.preRoll.count > AutoLIDChannelBuffer.maxPreRollSamples {
+                        meLIDBuffer.preRoll.removeFirst(meLIDBuffer.preRoll.count - AutoLIDChannelBuffer.maxPreRollSamples)
+                    }
+                    return
+                }
+            } else {
+                meLIDBuffer.speechBuffer.append(contentsOf: samples)
+                if isSpeech {
+                    meLIDBuffer.speechSamplesCount += samples.count
                 }
             }
-            let sess = channel == .me ? self.meSession : self.remoteSession
-            guard let sess else { return }
 
-            let update = sess.push(samples: samples)
-            self.drainCommitted(channel: channel, update: update)
-            self.onPartialText?(channel, update.partialText)
+            if meLIDBuffer.speechSamplesCount >= AutoLIDChannelBuffer.targetSpeechSamples
+                || meLIDBuffer.speechBuffer.count >= AutoLIDChannelBuffer.maxBufferedSamples {
+                initializeAutoLIDSessionLocked(channel: .me, forceFallback: false)
+            }
+        } else {
+            if !remoteLIDBuffer.speechStarted {
+                if isSpeech {
+                    remoteLIDBuffer.speechStarted = true
+                    let preRollTrimmed: [Float]
+                    if remoteLIDBuffer.preRoll.count > AutoLIDChannelBuffer.maxPreRollSamples {
+                        preRollTrimmed = Array(remoteLIDBuffer.preRoll.suffix(AutoLIDChannelBuffer.maxPreRollSamples))
+                    } else {
+                        preRollTrimmed = remoteLIDBuffer.preRoll
+                    }
+                    remoteLIDBuffer.preRoll.removeAll(keepingCapacity: false)
+                    remoteLIDBuffer.speechBuffer = preRollTrimmed + samples
+                    remoteLIDBuffer.speechSamplesCount = samples.count
+                    remoteLIDBuffer.bufferStartSec = max(0, nowRel - Double(remoteLIDBuffer.speechBuffer.count) / 16_000.0)
+                } else {
+                    remoteLIDBuffer.preRoll.append(contentsOf: samples)
+                    if remoteLIDBuffer.preRoll.count > AutoLIDChannelBuffer.maxPreRollSamples {
+                        remoteLIDBuffer.preRoll.removeFirst(remoteLIDBuffer.preRoll.count - AutoLIDChannelBuffer.maxPreRollSamples)
+                    }
+                    return
+                }
+            } else {
+                remoteLIDBuffer.speechBuffer.append(contentsOf: samples)
+                if isSpeech {
+                    remoteLIDBuffer.speechSamplesCount += samples.count
+                }
+            }
+
+            if remoteLIDBuffer.speechSamplesCount >= AutoLIDChannelBuffer.targetSpeechSamples
+                || remoteLIDBuffer.speechBuffer.count >= AutoLIDChannelBuffer.maxBufferedSamples {
+                initializeAutoLIDSessionLocked(channel: .remote, forceFallback: false)
+            }
         }
+    }
+
+    private func initializeAutoLIDSessionLocked(channel: MeetingChannel, forceFallback: Bool) {
+        guard let engine = activeEngine else { return }
+
+        let bufferedSamples: [Float]
+        let startOffset: Double
+        if channel == .me {
+            bufferedSamples = meLIDBuffer.speechBuffer
+            startOffset = meLIDBuffer.bufferStartSec
+            meLIDBuffer.reset()
+        } else {
+            bufferedSamples = remoteLIDBuffer.speechBuffer
+            startOffset = remoteLIDBuffer.bufferStartSec
+            remoteLIDBuffer.reset()
+        }
+        guard !bufferedSamples.isEmpty else { return }
+
+        stateLock.lock()
+        let fallback = sharedDetectedLanguage ?? autoLIDFallbackLanguage
+        stateLock.unlock()
+
+        let resolvedLang: String
+        if forceFallback {
+            resolvedLang = engine.languages.contains(fallback) ? fallback : (engine.languages.first ?? fallback)
+        } else {
+            resolvedLang = Self.resolveAutoLanguage(
+                samples: bufferedSamples,
+                detector: { engine.detectLanguage(samples: $0)?.language },
+                supportedLanguages: engine.languages,
+                fallback: fallback
+            )
+            stateLock.lock()
+            if sharedDetectedLanguage == nil {
+                sharedDetectedLanguage = resolvedLang
+            }
+            stateLock.unlock()
+        }
+
+        guard let newSession = try? engine.makeSession(language: resolvedLang, beam: 4, lowCPU: false) else {
+            return
+        }
+        if !activeContextPhrases.isEmpty {
+            newSession.setContextPhrases(activeContextPhrases, score: 1.45)
+        }
+
+        if channel == .me {
+            meSessionOffsetSec = startOffset
+            meSession = newSession
+        } else {
+            remoteSessionOffsetSec = startOffset
+            remoteSession = newSession
+        }
+
+        // Replay the buffered opening audio in 320 ms chunks so zero opening words are lost
+        let chunkSize = 5_120
+        var offset = 0
+        while offset < bufferedSamples.count {
+            let end = min(offset + chunkSize, bufferedSamples.count)
+            let chunk = Array(bufferedSamples[offset..<end])
+            pushSamples(channel: channel, session: newSession, samples: chunk)
+            offset = end
+        }
+    }
+
+    private func flushChannelOnStopLocked(channel: MeetingChannel) {
+        if channel == .me {
+            if meSession == nil && autoLIDEnabled && !meLIDBuffer.speechBuffer.isEmpty {
+                initializeAutoLIDSessionLocked(channel: .me, forceFallback: true)
+            }
+            if let sess = meSession {
+                let update = sess.finish()
+                drainCommitted(channel: .me, update: update)
+                meSession = nil
+            }
+            meLIDBuffer.reset()
+        } else {
+            if remoteSession == nil && autoLIDEnabled && !remoteLIDBuffer.speechBuffer.isEmpty {
+                initializeAutoLIDSessionLocked(channel: .remote, forceFallback: true)
+            }
+            if let sess = remoteSession {
+                let update = sess.finish()
+                drainCommitted(channel: .remote, update: update)
+                remoteSession = nil
+            }
+            remoteLIDBuffer.reset()
+        }
+    }
+
+    private func pushSamples(channel: MeetingChannel, session: TinyASRSession, samples: [Float]) {
+        if channel == .remote {
+            remoteAudioBuffer.append(contentsOf: samples)
+            if remoteAudioBuffer.count > maxRemoteRingSamples {
+                let drop = remoteAudioBuffer.count - maxRemoteRingSamples
+                remoteAudioBuffer.removeFirst(drop)
+                remoteAudioBaseSample += drop
+            }
+        }
+        let update = session.push(samples: samples)
+        drainCommitted(channel: channel, update: update)
+        onPartialText?(channel, update.partialText)
     }
 
     private func sliceRemoteAudio(startSec: Double, endSec: Double) -> [Float]? {
@@ -404,9 +803,12 @@ public final class MeetingRecorder: @unchecked Sendable {
         guard !rawJoined.isEmpty else { return }
 
         let corrected = DiffLearningEngine.applyCorrections(to: rawJoined, pairs: activeCorrections)
-        let nowRel = max(0, ProcessInfo.processInfo.systemUptime - startedUptime)
-        let startSec = newWords.first?.start ?? max(0, nowRel - 1.0)
-        let endSec = newWords.last?.end ?? nowRel
+        let nowRel = max(0, ProcessInfo.processInfo.systemUptime - startedUptime - pausedAccumulatedSec)
+        let sessionOffset = channel == .me ? meSessionOffsetSec : remoteSessionOffsetSec
+        let rawStart = newWords.first?.start
+        let rawEnd = newWords.last?.end
+        let startSec = rawStart.map { $0 + sessionOffset } ?? max(0, nowRel - 1.0)
+        let endSec = rawEnd.map { $0 + sessionOffset } ?? nowRel
 
         var clusterId = "me"
         var speakerLabel = channel.defaultSpeakerLabel
@@ -417,7 +819,8 @@ public final class MeetingRecorder: @unchecked Sendable {
             echoDeduplicator.recordRemote(text: corrected.text, startSec: startSec, endSec: endSec)
 
             if let embedder = speakerEmbedder,
-               let clip = sliceRemoteAudio(startSec: startSec, endSec: endSec) {
+               let clip = sliceRemoteAudio(startSec: rawStart ?? max(0, startSec - sessionOffset),
+                                           endSec: rawEnd ?? max(0, endSec - sessionOffset)) {
                 embedding = embedder.extractEmbedding(samples: clip)
             }
             let assigned = diarizer.assignOnline(
@@ -444,5 +847,41 @@ public final class MeetingRecorder: @unchecked Sendable {
             embedding: embedding
         )
         onCommittedSegment?(segment)
+    }
+
+    private static func computeRMS(_ samples: [Float]) -> Float {
+        guard !samples.isEmpty else { return 0 }
+        var rms: Float = 0
+        vDSP_rmsqv(samples, 1, &rms, vDSP_Length(samples.count))
+        return rms
+    }
+
+    private static func extractSpeechWindowForLID(samples: [Float], maxSamples: Int) -> [Float] {
+        guard !samples.isEmpty else { return [] }
+        let frameSize = 320 // 20 ms @ 16 kHz
+        let totalFrames = samples.count / frameSize
+        guard totalFrames > 0 else { return Array(samples.prefix(maxSamples)) }
+
+        var speech: [Float] = []
+        speech.reserveCapacity(min(samples.count, maxSamples))
+
+        for f in 0..<totalFrames {
+            let start = f * frameSize
+            let end = start + frameSize
+            var rms: Float = 0
+            samples.withUnsafeBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    vDSP_rmsqv(base.advanced(by: start), 1, &rms, vDSP_Length(frameSize))
+                }
+            }
+            if rms >= AutoLIDChannelBuffer.rmsThreshold {
+                speech.append(contentsOf: samples[start..<end])
+                if speech.count >= maxSamples {
+                    break
+                }
+            }
+        }
+
+        return speech.count >= 4_800 ? speech : Array(samples.prefix(maxSamples))
     }
 }

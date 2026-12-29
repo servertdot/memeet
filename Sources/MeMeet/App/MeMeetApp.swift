@@ -118,6 +118,13 @@ struct MenuBarContentView: View {
             NSApp.activate(ignoringOtherApps: true)
         }
 
+        Button(appState.tr("Ask All Meetings", ru: "Спросить по всем созвонам")) {
+            appState.selectedSection = .meetings
+            appState.showGlobalMeetingsChat = true
+            openWindow(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
+        }
+
         if appState.isMeetingRecording {
             Button(
                 appState.isMeetingPaused
@@ -178,6 +185,34 @@ struct MenuBarContentView: View {
             NSApp.activate(ignoringOtherApps: true)
         }
         .keyboardShortcut(",", modifiers: .command)
+
+        Button(appState.tr("Setup Guide…", ru: "Мастер настройки…")) {
+            openWindow(id: "main")
+            NSApp.activate(ignoringOtherApps: true)
+            appState.reopenOnboarding()
+        }
+
+        Button(appState.tr("Check for Updates…", ru: "Проверить обновления…")) {
+            appState.modelAndUpdateStore.checkForUpdates(silentIfUpToDate: false)
+            if appState.modelAndUpdateStore.availableRelease != nil {
+                appState.modelAndUpdateStore.showUpdateSheet = true
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+            } else {
+                Task { @MainActor in
+                    for _ in 0..<80 {
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                        if !appState.modelAndUpdateStore.isCheckingUpdates {
+                            if appState.modelAndUpdateStore.availableRelease != nil {
+                                openWindow(id: "main")
+                                NSApp.activate(ignoringOtherApps: true)
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+        }
 
         Divider()
 
