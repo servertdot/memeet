@@ -7,6 +7,7 @@ public enum VoiceActionError: LocalizedError {
     case executionFailed(String)
     case unknownTool(String)
     case mcpServerNotFound(String)
+    case partialMatchConfirmationRequired(VoiceActionPlan)
 
     public var errorDescription: String? {
         switch self {
@@ -20,6 +21,8 @@ public enum VoiceActionError: LocalizedError {
             return L10n.tr("Unknown action tool: \(name)", ru: "Неизвестный инструмент: \(name)")
         case .mcpServerNotFound(let id):
             return L10n.tr("MCP server not found or disabled: \(id)", ru: "MCP-сервер не найден или отключён: \(id)")
+        case .partialMatchConfirmationRequired(let plan):
+            return plan.summary
         }
     }
 }
@@ -51,7 +54,12 @@ public enum VoiceActionEngine {
         "type_text",
         "press_hotkey",
         "scroll",
-        "wait"
+        "wait",
+        "media_control",
+        "adjust_volume",
+        "focus_window",
+        "switch_browser_tab",
+        "in_app_search"
     ]
 
     public static let lowRiskTools: Set<String> = [
@@ -60,7 +68,12 @@ public enum VoiceActionEngine {
         "set_volume",
         "toggle_mute",
         "scroll",
-        "wait"
+        "wait",
+        "media_control",
+        "adjust_volume",
+        "focus_window",
+        "switch_browser_tab",
+        "in_app_search"
     ]
 
     // MARK: - Prompt Section & Directive Parsing
@@ -358,7 +371,9 @@ public enum VoiceActionEngine {
     public static func execute(
         plan: VoiceActionPlan,
         mcpServers: [MCPServerConfig],
-        uiSnapshot: UIInspectionSnapshot? = nil
+        uiSnapshot: UIInspectionSnapshot? = nil,
+        installedApps: [InstalledAppInfo]? = nil,
+        availableShortcuts: [String]? = nil
     ) async throws -> VoiceActionExecutionOutcome {
         let args = (try? JSONSerialization.jsonObject(with: plan.rawArgumentsData) as? [String: Any]) ?? [:]
 
@@ -367,6 +382,53 @@ public enum VoiceActionEngine {
             guard let name = (args["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
                 throw VoiceActionError.invalidArguments("name")
             }
+
+            // 1. Direct bundle path launch (set by exact or user-confirmed partial app match)
+            if let path = (args["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !path.isEmpty,
+               FileManager.default.fileExists(atPath: path) {
+                let res = await runProcessAsync(executable: "/usr/bin/open", arguments: [path], timeoutSeconds: 8)
+                guard res.exitCode == 0 else {
+                    throw VoiceActionError.executionFailed(res.stderr.isEmpty ? "Could not open \(name)" : res.stderr)
+                }
+                return VoiceActionExecutionOutcome(
+                    toastMessage: L10n.tr("Opened \(name)", ru: "Открыто: \(name)")
+                )
+            }
+
+            // 2. Resolve against installed macOS apps: exact launches directly; substring/fuzzy proposes confirmation
+            let apps = installedApps ?? PartialMatchResolver.cachedInstalledApps()
+            switch PartialMatchResolver.resolveApp(query: name, installedApps: apps) {
+            case .exact(let app):
+                let openArgs: [String]
+                if let bundlePath = app.bundlePath, FileManager.default.fileExists(atPath: bundlePath) {
+                    openArgs = [bundlePath]
+                } else {
+                    openArgs = ["-a", app.name]
+                }
+                let res = await runProcessAsync(executable: "/usr/bin/open", arguments: openArgs, timeoutSeconds: 8)
+                guard res.exitCode == 0 else {
+                    throw VoiceActionError.executionFailed(res.stderr.isEmpty ? "Could not open \(app.name)" : res.stderr)
+                }
+                return VoiceActionExecutionOutcome(
+                    toastMessage: L10n.tr("Opened \(app.name)", ru: "Открыто: \(app.name)")
+                )
+
+            case .partial(let matches):
+                if let proposal = PartialMatchResolver.makePartialAppProposalPlan(
+                    query: name,
+                    matches: matches,
+                    commandText: plan.commandText,
+                    referencedMeetings: plan.referencedMeetings
+                ) {
+                    throw VoiceActionError.partialMatchConfirmationRequired(proposal)
+                }
+
+            case .none:
+                break
+            }
+
+            // 3. Fallback to macOS LaunchServices (-a) for apps outside standard scanned folders
             let res = await runProcessAsync(executable: "/usr/bin/open", arguments: ["-a", name], timeoutSeconds: 8)
             guard res.exitCode == 0 else {
                 throw VoiceActionError.executionFailed(res.stderr.isEmpty ? "Could not open \(name)" : res.stderr)
@@ -543,8 +605,27 @@ public enum VoiceActionEngine {
             guard let name = (args["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
                 throw VoiceActionError.invalidArguments("name")
             }
+            var resolvedName = name
+            if let shortcuts = availableShortcuts, !shortcuts.isEmpty {
+                switch PartialMatchResolver.resolveShortcut(query: name, shortcuts: shortcuts) {
+                case .exact(let exact):
+                    resolvedName = exact
+                case .partial(let matches):
+                    if let proposal = PartialMatchResolver.makePartialShortcutProposalPlan(
+                        query: name,
+                        matches: matches,
+                        commandText: plan.commandText,
+                        referencedMeetings: plan.referencedMeetings
+                    ) {
+                        throw VoiceActionError.partialMatchConfirmationRequired(proposal)
+                    }
+                case .none:
+                    break
+                }
+            }
+
             let input = ((args["input"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            var cliArgs = ["run", name]
+            var cliArgs = ["run", resolvedName]
             var tempInputURL: URL?
             if !input.isEmpty {
                 let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -559,11 +640,23 @@ public enum VoiceActionEngine {
 
             let res = await runProcessAsync(executable: "/usr/bin/shortcuts", arguments: cliArgs, timeoutSeconds: 25)
             guard res.exitCode == 0 else {
-                throw VoiceActionError.executionFailed(res.stderr.isEmpty ? "Shortcut \"\(name)\" failed" : res.stderr)
+                if availableShortcuts == nil {
+                    let discovered = await discoverInstalledShortcuts()
+                    if case .partial(let matches) = PartialMatchResolver.resolveShortcut(query: name, shortcuts: discovered),
+                       let proposal = PartialMatchResolver.makePartialShortcutProposalPlan(
+                           query: name,
+                           matches: matches,
+                           commandText: plan.commandText,
+                           referencedMeetings: plan.referencedMeetings
+                       ) {
+                        throw VoiceActionError.partialMatchConfirmationRequired(proposal)
+                    }
+                }
+                throw VoiceActionError.executionFailed(res.stderr.isEmpty ? "Shortcut \"\(resolvedName)\" failed" : res.stderr)
             }
             let out = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             return VoiceActionExecutionOutcome(
-                toastMessage: L10n.tr("Shortcut ran: \(name)", ru: "Шорткат выполнен: \(name)"),
+                toastMessage: L10n.tr("Shortcut ran: \(resolvedName)", ru: "Шорткат выполнен: \(resolvedName)"),
                 cardOutput: out.isEmpty ? nil : out
             )
 
@@ -574,12 +667,43 @@ public enum VoiceActionEngine {
                     ru: "Снимок интерфейса активного окна недоступен"
                 ))
             }
-            let targetId: Int
-            if let i = args["id"] as? Int {
-                targetId = i
-            } else if let s = args["id"] as? String, let i = Int(s) {
-                targetId = i
-            } else {
+            let parsedId: Int? = (args["id"] as? Int) ?? (args["id"] as? String).flatMap(Int.init)
+            if let targetId = parsedId, uiSnapshot.element(withId: targetId) != nil {
+                let pressed = try await MainActor.run {
+                    try UIInspectorEngine.press(elementId: targetId, in: uiSnapshot)
+                }
+                return VoiceActionExecutionOutcome(
+                    toastMessage: L10n.tr("Clicked: \(pressed.label)", ru: "Нажато: \(pressed.label)")
+                )
+            }
+
+            // Fallback when ID is missing or stale: resolve by label (exact presses directly; partial proposes confirmation)
+            let fallbackQuery = ((args["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines))
+                .flatMap { $0.isEmpty ? nil : $0 } ?? plan.summary
+            if !fallbackQuery.isEmpty {
+                switch PartialMatchResolver.resolveUIElements(query: fallbackQuery, in: uiSnapshot) {
+                case .exact(let el):
+                    let pressed = try await MainActor.run {
+                        try UIInspectorEngine.press(elementId: el.id, in: uiSnapshot)
+                    }
+                    return VoiceActionExecutionOutcome(
+                        toastMessage: L10n.tr("Clicked: \(pressed.label)", ru: "Нажато: \(pressed.label)")
+                    )
+                case .partial(let matches):
+                    if let proposal = PartialMatchResolver.makePartialUIProposalPlan(
+                        query: fallbackQuery,
+                        matches: matches,
+                        commandText: plan.commandText,
+                        referencedMeetings: plan.referencedMeetings
+                    ) {
+                        throw VoiceActionError.partialMatchConfirmationRequired(proposal)
+                    }
+                case .none:
+                    break
+                }
+            }
+
+            guard let targetId = parsedId else {
                 throw VoiceActionError.invalidArguments("id")
             }
             let pressed = try await MainActor.run {
@@ -597,7 +721,40 @@ public enum VoiceActionEngine {
                 ))
             }
             let targetId: Int? = (args["id"] as? Int) ?? (args["id"] as? String).flatMap(Int.init)
-            let path = args["path"] as? String
+            let path = (args["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if let targetId, let el = uiSnapshot.element(withId: targetId), el.kind == .menuItem {
+                let pressed = try await MainActor.run {
+                    try UIInspectorEngine.press(elementId: targetId, in: uiSnapshot)
+                }
+                return VoiceActionExecutionOutcome(
+                    toastMessage: L10n.tr("Menu: \(pressed.label)", ru: "Меню: \(pressed.label)")
+                )
+            }
+
+            if let path, !path.isEmpty {
+                switch PartialMatchResolver.resolveUIElements(query: path, in: uiSnapshot, preferMenu: true) {
+                case .exact(let el):
+                    let pressed = try await MainActor.run {
+                        try UIInspectorEngine.press(elementId: el.id, in: uiSnapshot)
+                    }
+                    return VoiceActionExecutionOutcome(
+                        toastMessage: L10n.tr("Menu: \(pressed.label)", ru: "Меню: \(pressed.label)")
+                    )
+                case .partial(let matches):
+                    if let proposal = PartialMatchResolver.makePartialUIProposalPlan(
+                        query: path,
+                        matches: matches,
+                        commandText: plan.commandText,
+                        referencedMeetings: plan.referencedMeetings
+                    ) {
+                        throw VoiceActionError.partialMatchConfirmationRequired(proposal)
+                    }
+                case .none:
+                    break
+                }
+            }
+
             let pressed = try await MainActor.run {
                 try UIInspectorEngine.triggerMenuItem(id: targetId, path: path, in: uiSnapshot)
             }
@@ -679,6 +836,81 @@ public enum VoiceActionEngine {
             return VoiceActionExecutionOutcome(
                 toastMessage: L10n.tr("Waited \(clamped)ms", ru: "Пауза \(clamped) мс")
             )
+
+        case "media_control":
+            guard let action = (args["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !action.isEmpty else {
+                throw VoiceActionError.invalidArguments("action")
+            }
+            let label = try await MainActor.run {
+                try MediaAndWindowEngine.sendMediaKey(action)
+            }
+            return VoiceActionExecutionOutcome(toastMessage: label)
+
+        case "adjust_volume":
+            let delta: Int
+            if let i = args["delta"] as? Int {
+                delta = i
+            } else if let d = args["delta"] as? Double {
+                delta = Int(d.rounded())
+            } else if let s = args["delta"] as? String, let i = Int(s) {
+                delta = i
+            } else {
+                throw VoiceActionError.invalidArguments("delta")
+            }
+            let newPercent = try await MediaAndWindowEngine.adjustVolume(deltaPercent: delta)
+            return VoiceActionExecutionOutcome(
+                toastMessage: L10n.tr("Volume \(newPercent)%", ru: "Громкость \(newPercent)%")
+            )
+
+        case "focus_window":
+            let pidValue: Int32
+            if let i = args["pid"] as? Int {
+                pidValue = Int32(i)
+            } else if let n = args["pid"] as? NSNumber {
+                pidValue = n.int32Value
+            } else {
+                throw VoiceActionError.invalidArguments("pid")
+            }
+            let windowIndex = (args["window_index"] as? Int) ?? (args["window_index"] as? NSNumber)?.intValue ?? 0
+            let title = args["title"] as? String
+            let focusedTitle = try await MainActor.run {
+                try MediaAndWindowEngine.focusWindow(pid: pidValue, windowIndex: windowIndex, title: title)
+            }
+            return VoiceActionExecutionOutcome(
+                toastMessage: L10n.tr("Switched to \(focusedTitle)", ru: "Окно: \(focusedTitle)")
+            )
+
+        case "switch_browser_tab":
+            guard let appName = (args["app_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !appName.isEmpty else {
+                throw VoiceActionError.invalidArguments("app_name")
+            }
+            let windowIndex = (args["window_index"] as? Int) ?? (args["window_index"] as? NSNumber)?.intValue ?? 1
+            let tabIndex = (args["tab_index"] as? Int) ?? (args["tab_index"] as? NSNumber)?.intValue ?? 1
+            let tabTitle = try await MediaAndWindowEngine.activateBrowserTab(
+                appName: appName,
+                windowIndex: windowIndex,
+                tabIndex: tabIndex
+            )
+            return VoiceActionExecutionOutcome(
+                toastMessage: L10n.tr("Tab: \(tabTitle)", ru: "Вкладка: \(tabTitle)")
+            )
+
+        case "in_app_search":
+            guard let query = (args["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !query.isEmpty else {
+                throw VoiceActionError.invalidArguments("query")
+            }
+            let shortcut = (args["shortcut"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "cmd+f"
+            let elementId: Int? = (args["element_id"] as? Int) ?? (args["element_id"] as? String).flatMap(Int.init)
+            let msg = try await MediaAndWindowEngine.executeInAppSearch(
+                query: query,
+                shortcut: shortcut,
+                elementId: elementId,
+                uiSnapshot: uiSnapshot
+            )
+            return VoiceActionExecutionOutcome(toastMessage: msg)
 
         default:
             if plan.tool.hasPrefix("mcp::") {

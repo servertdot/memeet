@@ -171,6 +171,21 @@ public final class MeMeetDatabase: @unchecked Sendable {
             created_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_router_neg_app ON router_negative_examples(app_bundle_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS learned_action_aliases (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            query TEXT NOT NULL,
+            query_norm TEXT NOT NULL,
+            tool TEXT NOT NULL,
+            target_title TEXT NOT NULL,
+            target_path TEXT,
+            app_bundle_id TEXT,
+            confirm_count INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            UNIQUE(query_norm, tool, app_bundle_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_action_aliases_lookup ON learned_action_aliases(query_norm, app_bundle_id);
         """)
 
         // Idempotent column migrations for existing Stage 2 databases
@@ -1458,6 +1473,267 @@ public final class MeMeetDatabase: @unchecked Sendable {
 
     public func clearRouterNegativeExamples() throws {
         try exec("DELETE FROM router_negative_examples;")
+    }
+
+    // MARK: - Learned Action Aliases
+
+    @discardableResult
+    public func upsertActionAlias(
+        query: String,
+        tool: String,
+        targetTitle: String,
+        targetPath: String? = nil,
+        appBundleId: String? = nil
+    ) throws -> LearnedActionAlias {
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedQuery = PartialMatchResolver.normalize(trimmedQuery)
+        let queryNorm = normalizedQuery.isEmpty ? trimmedQuery.lowercased() : normalizedQuery
+        let trimmedTool = tool.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTitle = targetTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedPath = targetPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path: String? = (cleanedPath?.isEmpty == false) ? cleanedPath : nil
+        let cleanedBundle = appBundleId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bundle: String? = (cleanedBundle?.isEmpty == false) ? cleanedBundle : nil
+        let now = Date().timeIntervalSince1970
+
+        return try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+
+            // Handle NULL app_bundle_id uniqueness explicitly since SQLite UNIQUE treats NULLs as distinct.
+            let selectSQL = """
+            SELECT id, confirm_count, created_at
+            FROM learned_action_aliases
+            WHERE query_norm = ? AND tool = ? AND ((? IS NULL AND app_bundle_id IS NULL) OR app_bundle_id = ?)
+            LIMIT 1;
+            """
+            var existingId: Int64?
+            var existingCount = 0
+            var existingCreated = now
+
+            var selStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, selectSQL, -1, &selStmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(selStmt) }
+            sqlite3_bind_text(selStmt, 1, queryNorm, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(selStmt, 2, trimmedTool, -1, SQLITE_TRANSIENT)
+            bindOptionalText(selStmt, 3, bundle)
+            bindOptionalText(selStmt, 4, bundle)
+
+            if sqlite3_step(selStmt) == SQLITE_ROW {
+                existingId = sqlite3_column_int64(selStmt, 0)
+                existingCount = Int(sqlite3_column_int(selStmt, 1))
+                existingCreated = sqlite3_column_double(selStmt, 2)
+            }
+
+            if let id = existingId {
+                let newCount = existingCount + 1
+                let updateSQL = """
+                UPDATE learned_action_aliases
+                SET query = ?, target_title = ?, target_path = ?, confirm_count = confirm_count + 1, updated_at = ?
+                WHERE id = ?;
+                """
+                var uStmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, updateSQL, -1, &uStmt, nil) == SQLITE_OK else {
+                    throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                defer { sqlite3_finalize(uStmt) }
+                sqlite3_bind_text(uStmt, 1, trimmedQuery, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(uStmt, 2, trimmedTitle, -1, SQLITE_TRANSIENT)
+                bindOptionalText(uStmt, 3, path)
+                sqlite3_bind_double(uStmt, 4, now)
+                sqlite3_bind_int64(uStmt, 5, id)
+                guard sqlite3_step(uStmt) == SQLITE_DONE else {
+                    throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                return LearnedActionAlias(
+                    id: id,
+                    query: trimmedQuery,
+                    queryNorm: queryNorm,
+                    tool: trimmedTool,
+                    targetTitle: trimmedTitle,
+                    targetPath: path,
+                    appBundleId: bundle,
+                    confirmCount: newCount,
+                    createdAt: Date(timeIntervalSince1970: existingCreated),
+                    updatedAt: Date(timeIntervalSince1970: now)
+                )
+            } else {
+                let insertSQL = """
+                INSERT INTO learned_action_aliases (
+                    query, query_norm, tool, target_title, target_path, app_bundle_id, confirm_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?);
+                """
+                var iStmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, insertSQL, -1, &iStmt, nil) == SQLITE_OK else {
+                    throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                defer { sqlite3_finalize(iStmt) }
+                sqlite3_bind_text(iStmt, 1, trimmedQuery, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(iStmt, 2, queryNorm, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(iStmt, 3, trimmedTool, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(iStmt, 4, trimmedTitle, -1, SQLITE_TRANSIENT)
+                bindOptionalText(iStmt, 5, path)
+                bindOptionalText(iStmt, 6, bundle)
+                sqlite3_bind_double(iStmt, 7, now)
+                sqlite3_bind_double(iStmt, 8, now)
+                guard sqlite3_step(iStmt) == SQLITE_DONE else {
+                    throw DatabaseError.execFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                return LearnedActionAlias(
+                    id: sqlite3_last_insert_rowid(db),
+                    query: trimmedQuery,
+                    queryNorm: queryNorm,
+                    tool: trimmedTool,
+                    targetTitle: trimmedTitle,
+                    targetPath: path,
+                    appBundleId: bundle,
+                    confirmCount: 1,
+                    createdAt: Date(timeIntervalSince1970: now),
+                    updatedAt: Date(timeIntervalSince1970: now)
+                )
+            }
+        }
+    }
+
+    public func fetchActionAliases(appBundleId: String? = nil, limit: Int = 200) throws -> [LearnedActionAlias] {
+        let cleanedBundle = appBundleId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filterBundle: String? = (cleanedBundle?.isEmpty == false) ? cleanedBundle : nil
+
+        return try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            let sql: String
+            if filterBundle != nil {
+                sql = """
+                SELECT id, query, query_norm, tool, target_title, target_path, app_bundle_id, confirm_count, created_at, updated_at
+                FROM learned_action_aliases
+                WHERE app_bundle_id = ? OR app_bundle_id IS NULL
+                ORDER BY (CASE WHEN app_bundle_id = ? THEN 1 ELSE 0 END) DESC, confirm_count DESC, updated_at DESC, id DESC
+                LIMIT ?;
+                """
+            } else {
+                sql = """
+                SELECT id, query, query_norm, tool, target_title, target_path, app_bundle_id, confirm_count, created_at, updated_at
+                FROM learned_action_aliases
+                ORDER BY confirm_count DESC, updated_at DESC, id DESC
+                LIMIT ?;
+                """
+            }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            if let filterBundle {
+                sqlite3_bind_text(stmt, 1, filterBundle, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 2, filterBundle, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int(stmt, 3, Int32(limit))
+            } else {
+                sqlite3_bind_int(stmt, 1, Int32(limit))
+            }
+
+            var out: [LearnedActionAlias] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                out.append(readActionAliasRow(stmt))
+            }
+            return out
+        }
+    }
+
+    public func findActionAlias(
+        query: String,
+        appBundleId: String? = nil,
+        tool: String? = nil
+    ) throws -> LearnedActionAlias? {
+        let queryNorm = PartialMatchResolver.normalize(query)
+        guard !queryNorm.isEmpty else { return nil }
+
+        let cleanedBundle = appBundleId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filterBundle: String? = (cleanedBundle?.isEmpty == false) ? cleanedBundle : nil
+        let cleanedTool = tool?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filterTool: String? = (cleanedTool?.isEmpty == false) ? cleanedTool : nil
+
+        return try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+
+            var clauses = ["query_norm = ?"]
+            if filterTool != nil {
+                clauses.append("tool = ?")
+            }
+            if filterBundle != nil {
+                clauses.append("(app_bundle_id = ? OR app_bundle_id IS NULL)")
+            } else {
+                clauses.append("app_bundle_id IS NULL")
+            }
+
+            let orderClause = filterBundle != nil
+                ? "ORDER BY (CASE WHEN app_bundle_id = ? THEN 1 ELSE 0 END) DESC, confirm_count DESC, updated_at DESC, id DESC"
+                : "ORDER BY confirm_count DESC, updated_at DESC, id DESC"
+
+            let sql = """
+            SELECT id, query, query_norm, tool, target_title, target_path, app_bundle_id, confirm_count, created_at, updated_at
+            FROM learned_action_aliases
+            WHERE \(clauses.joined(separator: " AND "))
+            \(orderClause)
+            LIMIT 1;
+            """
+
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+
+            var paramIndex: Int32 = 1
+            sqlite3_bind_text(stmt, paramIndex, queryNorm, -1, SQLITE_TRANSIENT)
+            paramIndex += 1
+            if let filterTool {
+                sqlite3_bind_text(stmt, paramIndex, filterTool, -1, SQLITE_TRANSIENT)
+                paramIndex += 1
+            }
+            if let filterBundle {
+                sqlite3_bind_text(stmt, paramIndex, filterBundle, -1, SQLITE_TRANSIENT)
+                paramIndex += 1
+                sqlite3_bind_text(stmt, paramIndex, filterBundle, -1, SQLITE_TRANSIENT)
+            }
+
+            guard sqlite3_step(stmt) == SQLITE_ROW else {
+                return nil
+            }
+            return readActionAliasRow(stmt)
+        }
+    }
+
+    public func deleteActionAlias(id: Int64) throws {
+        try queue.sync {
+            guard let db else { throw DatabaseError.execFailed("DB closed") }
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "DELETE FROM learned_action_aliases WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else {
+                throw DatabaseError.prepareFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, id)
+            _ = sqlite3_step(stmt)
+        }
+    }
+
+    public func clearActionAliases() throws {
+        try exec("DELETE FROM learned_action_aliases;")
+    }
+
+    private func readActionAliasRow(_ stmt: OpaquePointer?) -> LearnedActionAlias {
+        LearnedActionAlias(
+            id: sqlite3_column_int64(stmt, 0),
+            query: columnString(stmt, 1),
+            queryNorm: columnString(stmt, 2),
+            tool: columnString(stmt, 3),
+            targetTitle: columnString(stmt, 4),
+            targetPath: columnOptionalString(stmt, 5),
+            appBundleId: columnOptionalString(stmt, 6),
+            confirmCount: Int(sqlite3_column_int(stmt, 7)),
+            createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 8)),
+            updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 9))
+        )
     }
 
     // MARK: - Helpers

@@ -50,9 +50,14 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
     private let fetchMeetingById: FetchMeetingHandler?
     private let sleepMs: SleepHandler
 
+    private struct CheckpointDecision: Sendable {
+        let approved: Bool
+        let overridePlan: VoiceActionPlan?
+    }
+
     private let stateLock = NSLock()
     private var _isCancelled = false
-    private var pendingCheckpointContinuation: CheckedContinuation<Bool, Never>?
+    private var pendingCheckpointContinuation: CheckedContinuation<CheckpointDecision, Never>?
 
     public init(
         observeUI: @escaping ObserveUIHandler = MultiStepAgentRunner.defaultObserveUI,
@@ -76,20 +81,20 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
     }
 
     /// Resumes a suspended safety checkpoint continuation (thread-safe and idempotent).
-    public func resumeCheckpoint(approved: Bool) {
-        let continuation: CheckedContinuation<Bool, Never>? = {
+    public func resumeCheckpoint(approved: Bool, overridePlan: VoiceActionPlan? = nil) {
+        let continuation: CheckedContinuation<CheckpointDecision, Never>? = {
             stateLock.lock()
             defer { stateLock.unlock() }
             let pending = pendingCheckpointContinuation
             pendingCheckpointContinuation = nil
             return pending
         }()
-        continuation?.resume(returning: approved)
+        continuation?.resume(returning: CheckpointDecision(approved: approved, overridePlan: overridePlan))
     }
 
     /// Cancels the running loop and immediately unblocks any pending checkpoint continuation.
     public func cancel() {
-        let continuation: CheckedContinuation<Bool, Never>? = {
+        let continuation: CheckedContinuation<CheckpointDecision, Never>? = {
             stateLock.lock()
             defer { stateLock.unlock() }
             _isCancelled = true
@@ -97,7 +102,7 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
             pendingCheckpointContinuation = nil
             return pending
         }()
-        continuation?.resume(returning: false)
+        continuation?.resume(returning: CheckpointDecision(approved: false, overridePlan: nil))
     }
 
     /// Runs the Observe → Act → Verify loop until completion, cancellation, safety cap, or error.
@@ -236,28 +241,46 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
                         return
                     }
 
-                    if confirmActions && plan.risk == .medium {
-                        let approved = await waitForCheckpoint {
-                            onEvent(.checkpointRequired(step: step, maxSteps: effectiveMaxSteps, plan: plan))
+                    var effectivePlan = plan
+                    if (confirmActions && effectivePlan.risk == .medium) || effectivePlan.partialMatch != nil {
+                        let checkpointPlan = effectivePlan
+                        let decision = await waitForCheckpoint {
+                            onEvent(.checkpointRequired(step: step, maxSteps: effectiveMaxSteps, plan: checkpointPlan))
                         }
-                        if !approved || isCancelled {
+                        if !decision.approved || isCancelled {
                             onEvent(.cancelled(steps: history))
                             return
                         }
+                        effectivePlan = (decision.overridePlan ?? effectivePlan).confirmedPlan()
                     }
 
-                    onEvent(.executing(step: step, maxSteps: effectiveMaxSteps, plan: plan))
+                    onEvent(.executing(step: step, maxSteps: effectiveMaxSteps, plan: effectivePlan))
 
                     do {
-                        let outcome = try await executeAction(plan, uiSnap)
+                        let outcome: VoiceActionExecutionOutcome
+                        do {
+                            outcome = try await executeAction(effectivePlan, uiSnap)
+                        } catch VoiceActionError.partialMatchConfirmationRequired(let suggestedPlan) {
+                            let decision = await waitForCheckpoint {
+                                onEvent(.checkpointRequired(step: step, maxSteps: effectiveMaxSteps, plan: suggestedPlan))
+                            }
+                            if !decision.approved || isCancelled {
+                                onEvent(.cancelled(steps: history))
+                                return
+                            }
+                            effectivePlan = (decision.overridePlan ?? suggestedPlan).confirmedPlan()
+                            onEvent(.executing(step: step, maxSteps: effectiveMaxSteps, plan: effectivePlan))
+                            outcome = try await executeAction(effectivePlan, uiSnap)
+                        }
+
                         totalActionsExecuted += 1
                         if let card = outcome.cardOutput, !card.isEmpty {
                             lastCardOutput = card
                         }
                         let record = AgentStepRecord(
                             stepNumber: step,
-                            tool: plan.tool,
-                            summary: plan.summary,
+                            tool: effectivePlan.tool,
+                            summary: effectivePlan.summary,
                             outcome: outcome.toastMessage,
                             succeeded: true
                         )
@@ -271,8 +294,8 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
                         totalActionsExecuted += 1
                         let record = AgentStepRecord(
                             stepNumber: step,
-                            tool: plan.tool,
-                            summary: plan.summary,
+                            tool: effectivePlan.tool,
+                            summary: effectivePlan.summary,
                             outcome: "Error: \(error.localizedDescription)",
                             succeeded: false
                         )
@@ -282,7 +305,7 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
                         break
                     }
 
-                    let delay = VoiceActionEngine.defaultPostActionDelayMs(for: plan.tool)
+                    let delay = VoiceActionEngine.defaultPostActionDelayMs(for: effectivePlan.tool)
                     if delay > 0 && !isCancelled {
                         await sleepMs(delay)
                     }
@@ -302,9 +325,9 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
         )
     }
 
-    private func waitForCheckpoint(onArmed: @escaping @Sendable () -> Void) async -> Bool {
+    private func waitForCheckpoint(onArmed: @escaping @Sendable () -> Void) async -> CheckpointDecision {
         await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            await withCheckedContinuation { (continuation: CheckedContinuation<CheckpointDecision, Never>) in
                 let cancelImmediately: Bool = {
                     stateLock.lock()
                     defer { stateLock.unlock() }
@@ -315,7 +338,7 @@ public final class MultiStepAgentRunner: @unchecked Sendable {
                     return false
                 }()
                 if cancelImmediately {
-                    continuation.resume(returning: false)
+                    continuation.resume(returning: CheckpointDecision(approved: false, overridePlan: nil))
                 } else {
                     onArmed()
                 }

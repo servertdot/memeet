@@ -249,6 +249,18 @@ struct FloatingHUDView: View {
                         .padding(.vertical, 2)
                         .background(Capsule().fill(Color.white.opacity(0.08)))
                 }
+                if plan.partialMatch != nil {
+                    HStack(spacing: 3) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 8.5, weight: .bold))
+                        Text(appState.tr("Partial match", ru: "По вхождению"))
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(MeMeetTheme.warningAmber)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(MeMeetTheme.warningAmber.opacity(0.15)))
+                }
                 if appState.lastVoiceActionWasOffline {
                     HStack(spacing: 3) {
                         Image(systemName: "bolt.fill")
@@ -281,6 +293,17 @@ struct FloatingHUDView: View {
                 .foregroundStyle(Color.white.opacity(0.95))
                 .lineLimit(3)
 
+            if let partial = plan.partialMatch {
+                Text(appState.tr(
+                    "Closest match for \"\(partial.query)\"",
+                    ru: "Найдено по запросу «\(partial.query)»"
+                ))
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(Color.white.opacity(0.58))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            }
+
             if let steps = appState.activeAgentProgress?.completedSteps, !steps.isEmpty {
                 let trail = steps.suffix(3).map { "✓ \($0.summary)" }.joined(separator: "  ·  ")
                 Text(trail)
@@ -290,7 +313,58 @@ struct FloatingHUDView: View {
                     .truncationMode(.head)
             }
 
-            if !plan.argumentPreviews.isEmpty {
+            if let alternatives = plan.partialMatch?.alternatives, alternatives.count > 1 {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(alternatives.enumerated()), id: \.element.id) { idx, candidate in
+                        Button {
+                            appState.selectPendingVoiceActionOption(at: idx)
+                        } label: {
+                            HStack(spacing: 7) {
+                                Text("\(idx + 1)")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(idx == 0 ? MeMeetTheme.accentBlue : Color.white.opacity(0.65))
+                                    .frame(width: 17, height: 17)
+                                    .background(
+                                        Circle().fill(
+                                            idx == 0
+                                                ? MeMeetTheme.accentBlue.opacity(0.20)
+                                                : Color.white.opacity(0.08)
+                                        )
+                                    )
+                                Text(candidate.title)
+                                    .font(.system(size: 11.5, weight: idx == 0 ? .semibold : .medium))
+                                    .foregroundStyle(Color.white.opacity(idx == 0 ? 0.94 : 0.80))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 6)
+                                if let sub = candidate.subtitle, !sub.isEmpty {
+                                    Text(sub)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(Color.white.opacity(0.42))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(idx == 0 ? MeMeetTheme.accentBlue.opacity(0.11) : Color.white.opacity(0.04))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .stroke(
+                                                idx == 0 ? MeMeetTheme.accentBlue.opacity(0.32) : Color.white.opacity(0.08),
+                                                lineWidth: 1
+                                            )
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(appState.isExecutingVoiceAction)
+                    }
+                }
+            } else if !plan.argumentPreviews.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(plan.argumentPreviews) { item in
                         HStack(alignment: .top, spacing: 6) {
@@ -315,14 +389,20 @@ struct FloatingHUDView: View {
             }
 
             if appState.isLiveActionActive && !appState.isExecutingVoiceAction {
+                let hasMultipleOptions = (plan.partialMatch?.alternatives.count ?? 0) > 1
                 HStack(spacing: 6) {
                     Image(systemName: "mic.fill")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(MeMeetTheme.recordRed)
-                    Text(appState.tr(
-                        "Say \"Yes / Run\" or \"No / Cancel\" — or click below",
-                        ru: "Скажите «Да / Выполняй» или «Нет / Отмена» — или нажмите мышью"
-                    ))
+                    Text(hasMultipleOptions
+                         ? appState.tr(
+                            "Say \"Yes\", \"Second\", or a word from the name — or click",
+                            ru: "Скажите «Да», «Второй» или слово из названия — или выберите мышью"
+                         )
+                         : appState.tr(
+                            "Say \"Yes / Run\" or \"No / Cancel\" — or click below",
+                            ru: "Скажите «Да / Выполняй» или «Нет / Отмена» — или нажмите мышью"
+                         ))
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(Color.white.opacity(0.78))
                     .lineLimit(1)

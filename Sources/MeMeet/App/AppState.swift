@@ -439,6 +439,8 @@ final class AppState: ObservableObject {
     @Published var pendingVoiceAction: VoiceActionPlan? {
         didSet { syncHUDAndCancelHotkeyState() }
     }
+    @Published var learnedActionAliases: [LearnedActionAlias] = []
+    @Published var liveCommandLogs: [LiveCommandLogEntry] = []
     @Published var activeAgentProgress: AgentProgressState? {
         didSet { syncHUDAndCancelHotkeyState() }
     }
@@ -568,6 +570,9 @@ final class AppState: ObservableObject {
             }
         }
     }
+    @Published var liveActionSoundCuesEnabled: Bool {
+        didSet { UserDefaults.standard.set(liveActionSoundCuesEnabled, forKey: "memeet.liveAction.soundCues") }
+    }
     @Published var cancelHotkey: HotkeyBinding? {
         didSet {
             Self.saveHotkey(cancelHotkey, key: "memeet.hotkey.cancel")
@@ -655,6 +660,7 @@ final class AppState: ObservableObject {
         } else {
             self.liveActionInactivityMinutes = 4
         }
+        self.liveActionSoundCuesEnabled = ud.object(forKey: "memeet.liveAction.soundCues") as? Bool ?? true
         self.cancelHotkey = Self.loadHotkey(key: "memeet.hotkey.cancel", fallback: .defaultCancel)
         self.smartContextEnabled = ud.object(forKey: "memeet.smartContext") as? Bool ?? true
         self.autoLearnEnabled = ud.object(forKey: "memeet.autoLearn") as? Bool ?? true
@@ -1140,6 +1146,7 @@ final class AppState: ObservableObject {
         correctionPairs = (try? database.fetchCorrections()) ?? []
         meetings = (try? database.fetchMeetings(limit: 200)) ?? []
         speakerProfiles = (try? database.fetchSpeakerProfiles()) ?? []
+        learnedActionAliases = (try? database.fetchActionAliases(limit: 200)) ?? []
         if selectedDictationId == nil {
             selectedDictationId = dictations.first?.id
         }
@@ -1720,11 +1727,77 @@ final class AppState: ObservableObject {
             return
         }
 
+        let installedApps = PartialMatchResolver.cachedInstalledApps()
+        let installedAppNames = installedApps.isEmpty ? LocalIntentRouter.commonMacApps : installedApps.map(\.name)
+
+        // Instant media/volume controls (work even in background!)
+        if cfg.voiceCommandEnableActions,
+           let mediaPlan = MediaAndWindowEngine.matchMediaOrVolumeCommand(correctedCommand) {
+            lastVoiceActionWasOffline = true
+            let mediaResult = VoiceCommandResult(
+                commandText: correctedCommand,
+                outputText: mediaPlan.summary,
+                mode: .action,
+                referencedMeetings: [],
+                usedMeetingsContext: false,
+                actionPlan: mediaPlan
+            )
+            deliverVoiceCommandResult(mediaResult, snapshot: snapshot)
+            return
+        }
+
+        // Learned action aliases (confirmed partial matches execute directly without re-prompting)
+        if cfg.voiceCommandEnableActions,
+           let aliasPlan = PartialMatchResolver.resolveLearnedAlias(
+               command: correctedCommand,
+               aliases: learnedActionAliases,
+               appBundleId: bundleId,
+               installedApps: installedApps,
+               uiSnapshot: nil,
+               shortcuts: availableShortcuts
+           ) {
+            lastVoiceActionWasOffline = true
+            let aliasResult = VoiceCommandResult(
+                commandText: correctedCommand,
+                outputText: aliasPlan.summary,
+                mode: .action,
+                referencedMeetings: [],
+                usedMeetingsContext: false,
+                actionPlan: aliasPlan
+            )
+            deliverVoiceCommandResult(aliasResult, snapshot: snapshot)
+            return
+        }
+
+        // Exact or partial-substring app match against real installed macOS apps
+        // (e.g. "открой спотифай" -> proposes "Spotify (old)"; "открой обсидиан" -> opens Obsidian)
+        if cfg.voiceCommandEnableActions,
+           let appPlan = PartialMatchResolver.matchExplicitAppCommand(
+               command: correctedCommand,
+               installedApps: installedApps
+           ) {
+            lastVoiceActionWasOffline = true
+            let appResult = VoiceCommandResult(
+                commandText: correctedCommand,
+                outputText: appPlan.summary,
+                mode: .action,
+                referencedMeetings: [],
+                usedMeetingsContext: false,
+                actionPlan: appPlan
+            )
+            deliverVoiceCommandResult(appResult, snapshot: snapshot)
+            return
+        }
+
         // Fast offline System-1 path (~2 ms on Apple Neural Engine):
         // Handles unambiguous Apple Shortcuts, open_app, and toggle_mute without any cloud round-trip!
         if cfg.voiceCommandEnableActions,
            let router = asrWorker.currentIntentRouter(),
-           let fastMatch = router.matchFastLocalAction(command: correctedCommand, shortcuts: availableShortcuts) {
+           let fastMatch = router.matchFastLocalAction(
+               command: correctedCommand,
+               shortcuts: availableShortcuts,
+               installedApps: installedAppNames
+           ) {
             lastVoiceActionWasOffline = true
             let fastResult = VoiceCommandResult(
                 commandText: correctedCommand,
@@ -1746,6 +1819,24 @@ final class AppState: ObservableObject {
                 uiSnapshot = captured
                 activeUIInspectionSnapshot = captured
 
+                if let searchPlan = MediaAndWindowEngine.matchFastInAppSearchCommand(
+                    correctedCommand,
+                    appBundleId: captured.appBundleId,
+                    uiSnapshot: captured
+                ) {
+                    lastVoiceActionWasOffline = true
+                    let searchResult = VoiceCommandResult(
+                        commandText: correctedCommand,
+                        outputText: searchPlan.summary,
+                        mode: .action,
+                        referencedMeetings: [],
+                        usedMeetingsContext: false,
+                        actionPlan: searchPlan
+                    )
+                    deliverVoiceCommandResult(searchResult, snapshot: snapshot)
+                    return
+                }
+
                 // Try instant offline CoreML E5 UI element matcher (~5-15 ms, zero cloud!)
                 if let router = asrWorker.currentIntentRouter(),
                    let fastUI = router.matchFastUIElement(command: correctedCommand, uiSnapshot: captured) {
@@ -1761,7 +1852,50 @@ final class AppState: ObservableObject {
                     deliverVoiceCommandResult(fastResult, snapshot: snapshot)
                     return
                 }
+
+                if let uiAliasPlan = PartialMatchResolver.resolveLearnedAlias(
+                    command: correctedCommand,
+                    aliases: learnedActionAliases,
+                    appBundleId: bundleId,
+                    installedApps: installedApps,
+                    uiSnapshot: captured,
+                    shortcuts: availableShortcuts
+                ) {
+                    lastVoiceActionWasOffline = true
+                    let aliasResult = VoiceCommandResult(
+                        commandText: correctedCommand,
+                        outputText: uiAliasPlan.summary,
+                        mode: .action,
+                        referencedMeetings: [],
+                        usedMeetingsContext: false,
+                        actionPlan: uiAliasPlan
+                    )
+                    deliverVoiceCommandResult(aliasResult, snapshot: snapshot)
+                    return
+                }
             }
+        }
+
+        // Fast offline exact/partial-substring resolver for installed apps, active UI elements/menus, and shortcuts
+        if cfg.voiceCommandEnableActions,
+           let partialPlan = PartialMatchResolver.matchOrSuggestAction(
+               command: correctedCommand,
+               installedApps: installedApps,
+               shortcuts: availableShortcuts,
+               uiSnapshot: uiSnapshot,
+               allowBareUIMatch: false
+           ) {
+            lastVoiceActionWasOffline = true
+            let partialResult = VoiceCommandResult(
+                commandText: correctedCommand,
+                outputText: partialPlan.summary,
+                mode: .action,
+                referencedMeetings: [],
+                usedMeetingsContext: false,
+                actionPlan: partialPlan
+            )
+            deliverVoiceCommandResult(partialResult, snapshot: snapshot)
+            return
         }
 
         lastVoiceActionWasOffline = false
@@ -1857,7 +1991,9 @@ final class AppState: ObservableObject {
 
         // Step 3: Structured macOS Action / Shortcut / MCP Tool
         if result.mode == .action, let plan = result.actionPlan {
-            if plan.risk == .low || !llmConfig.voiceCommandConfirmActions {
+            if plan.partialMatch != nil {
+                pendingVoiceAction = plan
+            } else if plan.risk == .low || !llmConfig.voiceCommandConfirmActions {
                 hudController.hide()
                 runVoiceAction(plan)
             } else {
@@ -1903,12 +2039,140 @@ final class AppState: ObservableObject {
             return
         }
         if let runner = activeAgentRunner {
+            if let plan = pendingVoiceAction {
+                recordLearnedAliasIfApplicable(from: plan, selectedIndex: nil)
+            }
+            let confirmed = pendingVoiceAction?.confirmedPlan()
             pendingVoiceAction = nil
-            runner.resumeCheckpoint(approved: true)
+            runner.resumeCheckpoint(approved: true, overridePlan: confirmed)
             return
         }
         guard let plan = pendingVoiceAction, !isExecutingVoiceAction else { return }
-        runVoiceAction(plan)
+        recordLearnedAliasIfApplicable(from: plan, selectedIndex: nil)
+        runVoiceAction(plan.confirmedPlan())
+    }
+
+    func selectPendingVoiceActionOption(at index: Int) {
+        if isLiveActionActive {
+            liveActionController?.selectConfirmationOptionFromUI(index: index)
+            return
+        }
+        if let runner = activeAgentRunner, let plan = pendingVoiceAction {
+            recordLearnedAliasIfApplicable(from: plan, selectedIndex: index)
+            let chosen = plan.confirmedPlan(selectingOptionIndex: index)
+            pendingVoiceAction = nil
+            runner.resumeCheckpoint(approved: true, overridePlan: chosen)
+            return
+        }
+        guard let plan = pendingVoiceAction, !isExecutingVoiceAction else { return }
+        recordLearnedAliasIfApplicable(from: plan, selectedIndex: index)
+        runVoiceAction(plan.confirmedPlan(selectingOptionIndex: index))
+    }
+
+    func deleteLearnedActionAlias(_ alias: LearnedActionAlias) {
+        try? database?.deleteActionAlias(id: alias.id)
+        learnedActionAliases.removeAll { $0.id == alias.id }
+    }
+
+    func clearLearnedActionAliases() {
+        try? database?.clearActionAliases()
+        learnedActionAliases = []
+        showHUDToast(tr("Learned action aliases cleared", ru: "Запомненные алиасы очищены"), icon: "trash")
+    }
+
+    func clearLiveCommandLogs() {
+        liveCommandLogs = []
+    }
+
+    func copyLiveCommandDiagnostics() {
+        let df = ISO8601DateFormatter()
+        let lines = liveCommandLogs.map { entry -> String in
+            let status = entry.succeeded ? "OK" : "ERR"
+            let labels = entry.uiSampleLabels.isEmpty ? "" : " | UI(\(entry.uiElementsCount)): \(entry.uiSampleLabels.prefix(8).joined(separator: ", "))"
+            return "[\(df.string(from: entry.timestamp))] [\(status)] layer=\(entry.routerLayer) \(entry.latencyMs)ms app=\(entry.appName) raw=\"\(entry.rawTranscript)\" cmd=\"\(entry.correctedCommand)\" tool=\(entry.matchedTool ?? "none") -> \(entry.outcome)\(labels)"
+        }
+        let text = lines.isEmpty ? "No Live Mode commands logged yet." : lines.joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private func recordLearnedAliasIfApplicable(from proposedPlan: VoiceActionPlan, selectedIndex: Int?) {
+        guard autoLearnEnabled,
+              let partial = proposedPlan.partialMatch,
+              !partial.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        let chosenCandidate: VoiceActionCandidate? = {
+            if let idx = selectedIndex, partial.alternatives.indices.contains(idx) {
+                return partial.alternatives[idx]
+            }
+            return partial.alternatives.first
+        }()
+        let tool = chosenCandidate?.tool ?? proposedPlan.tool
+        let learnableTools: Set<String> = ["open_app", "click_ui_element", "trigger_menu_item", "run_shortcut"]
+        guard learnableTools.contains(tool) else { return }
+
+        let targetTitle = chosenCandidate?.title ?? partial.matchedTarget
+        guard !targetTitle.isEmpty, !UIInspectorEngine.isSensitiveLabel(targetTitle) else { return }
+
+        let argsData = chosenCandidate?.rawArgumentsData ?? proposedPlan.rawArgumentsData
+        let args = (try? JSONSerialization.jsonObject(with: argsData) as? [String: Any]) ?? [:]
+        let targetPath = args["path"] as? String
+
+        let scopeBundleId: String? = {
+            guard tool == "click_ui_element" || tool == "trigger_menu_item" else { return nil }
+            if let uiBundle = activeUIInspectionSnapshot?.appBundleId, !uiBundle.isEmpty {
+                return uiBundle
+            }
+            return activeContextSnapshot.appBundleId.isEmpty ? nil : activeContextSnapshot.appBundleId
+        }()
+
+        if let saved = try? database?.upsertActionAlias(
+            query: partial.query,
+            tool: tool,
+            targetTitle: targetTitle,
+            targetPath: targetPath,
+            appBundleId: scopeBundleId
+        ) {
+            if let existingIdx = learnedActionAliases.firstIndex(where: { $0.id == saved.id }) {
+                learnedActionAliases[existingIdx] = saved
+            } else {
+                learnedActionAliases.insert(saved, at: 0)
+            }
+        }
+    }
+
+    private func appendLiveCommandLog(
+        rawTranscript: String,
+        correctedCommand: String,
+        snapshot: SmartContextSnapshot?,
+        routerLayer: String,
+        matchedTool: String?,
+        matchedSummary: String,
+        outcome: String,
+        succeeded: Bool,
+        startedAt: TimeInterval,
+        uiSnapshot: UIInspectionSnapshot?
+    ) {
+        let elapsedMs = max(0, Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1000.0).rounded()))
+        let entry = LiveCommandLogEntry(
+            rawTranscript: rawTranscript,
+            correctedCommand: correctedCommand,
+            appName: snapshot?.appName ?? uiSnapshot?.appName ?? "",
+            appBundleId: snapshot?.appBundleId ?? uiSnapshot?.appBundleId ?? "",
+            routerLayer: routerLayer,
+            matchedTool: matchedTool,
+            matchedSummary: matchedSummary,
+            outcome: outcome,
+            succeeded: succeeded,
+            latencyMs: elapsedMs,
+            uiElementsCount: uiSnapshot?.elements.count ?? 0,
+            uiSampleLabels: uiSnapshot.map { UIInspectorEngine.extractTopBiasingLabels(from: $0, limit: 12) } ?? []
+        )
+        liveCommandLogs.insert(entry, at: 0)
+        if liveCommandLogs.count > 30 {
+            liveCommandLogs.removeLast(liveCommandLogs.count - 30)
+        }
     }
 
     func cancelPendingVoiceAction() {
@@ -2118,18 +2382,22 @@ final class AppState: ObservableObject {
         )
         let bundleId = snapshot.appBundleId.isEmpty ? nil : snapshot.appBundleId
         let terms = (try? database?.fetchTerms(forAppBundleId: bundleId, limit: 200)) ?? []
-        var phrases = DiffLearningEngine.buildContextPhrases(
-            terms: terms,
+        let installedApps = PartialMatchResolver.cachedInstalledApps()
+        let quickUI = UIInspectorEngine.captureFrontmostWindow(
+            maxWindowElements: 30,
+            maxMenuItems: 15,
+            timeBudgetMs: 25
+        )
+        let uiLabels = UIInspectorEngine.extractTopBiasingLabels(from: quickUI, limit: 25)
+        let phrases = LiveContextBiasingBuilder.buildPhrases(
+            dictionaryTerms: terms,
             smartContext: smartContextEnabled ? snapshot : nil,
+            speakerNames: speakerProfiles.map(\.name),
+            shortcuts: availableShortcuts,
+            installedApps: installedApps,
+            uiLabels: uiLabels,
             maxPhrases: 185
         )
-        var existing = Set(phrases.map { $0.lowercased() })
-        for name in speakerProfiles.map(\.name) where !name.isEmpty && existing.insert(name.lowercased()).inserted {
-            phrases.append(name)
-        }
-        for shortcut in availableShortcuts.prefix(20) where !shortcut.isEmpty && shortcut.count <= 32 && existing.insert(shortcut.lowercased()).inserted {
-            phrases.append(shortcut)
-        }
 
         activeSessionGeneration &+= 1
         asrWorker.resetLiveSession(
@@ -2166,14 +2434,19 @@ final class AppState: ObservableObject {
 
         case .confirmationResolved(let approved, let viaVoice):
             if approved {
+                if let plan = pendingVoiceAction {
+                    recordLearnedAliasIfApplicable(from: plan, selectedIndex: nil)
+                }
                 if let runner = activeAgentRunner {
+                    let confirmed = pendingVoiceAction?.confirmedPlan()
                     pendingVoiceAction = nil
-                    runner.resumeCheckpoint(approved: true)
+                    runner.resumeCheckpoint(approved: true, overridePlan: confirmed)
                 } else if let plan = pendingVoiceAction {
                     pendingVoiceAction = nil
-                    runLiveSingleAction(plan, command: pendingLiveCommandText)
+                    runLiveSingleAction(plan.confirmedPlan(), command: pendingLiveCommandText)
                 }
             } else {
+                LiveSoundCuePlayer.play(.actionErrorOrCancel, enabled: liveActionSoundCuesEnabled)
                 if let runner = activeAgentRunner {
                     pendingVoiceAction = nil
                     runner.resumeCheckpoint(approved: false)
@@ -2190,7 +2463,24 @@ final class AppState: ObservableObject {
                 )
             }
 
+        case .confirmationOptionSelected(let index, _):
+            if let plan = pendingVoiceAction {
+                recordLearnedAliasIfApplicable(from: plan, selectedIndex: index)
+            }
+            if let runner = activeAgentRunner {
+                let chosen = pendingVoiceAction?.confirmedPlan(selectingOptionIndex: index)
+                pendingVoiceAction = nil
+                runner.resumeCheckpoint(approved: true, overridePlan: chosen)
+            } else if let plan = pendingVoiceAction {
+                pendingVoiceAction = nil
+                runLiveSingleAction(
+                    plan.confirmedPlan(selectingOptionIndex: index),
+                    command: pendingLiveCommandText
+                )
+            }
+
         case .bargeInCancelled:
+            LiveSoundCuePlayer.play(.actionErrorOrCancel, enabled: liveActionSoundCuesEnabled)
             activeLiveCommandTask?.cancel()
             activeLiveCommandTask = nil
             activeLiveCommandGeneration &+= 1
@@ -2223,6 +2513,7 @@ final class AppState: ObservableObject {
         activeLiveCommandTask = nil
         activeLiveCommandGeneration &+= 1
         let cmdGen = activeLiveCommandGeneration
+        let cmdStartedAt = ProcessInfo.processInfo.systemUptime
 
         let snapshot = SmartContextReader.capture(includeScreenText: true, includeSelection: true)
         let bundleId = snapshot.appBundleId.isEmpty ? nil : snapshot.appBundleId
@@ -2234,6 +2525,8 @@ final class AppState: ObservableObject {
             liveActionController?.returnToListening()
             return
         }
+
+        LiveSoundCuePlayer.play(.commandAccepted, enabled: liveActionSoundCuesEnabled)
 
         pendingLiveCommandText = correctedCommand
         activeContextSnapshot = snapshot
@@ -2252,11 +2545,30 @@ final class AppState: ObservableObject {
         // 1. Instant zero-LLM deterministic navigation commands (scroll, hotkeys, mute)
         if let navPlan = LocalIntentRouter.matchFastNavigationAction(command: correctedCommand) {
             lastVoiceActionWasOffline = true
-            dispatchLiveSingleActionPlan(navPlan, command: correctedCommand)
+            dispatchLiveSingleActionPlan(
+                navPlan,
+                command: correctedCommand,
+                rawTranscript: rawCommand,
+                routerLayer: "fast_nav",
+                startedAt: cmdStartedAt
+            )
             return
         }
 
-        // 2. Multi-step macOS Agent loop when command spans multiple steps
+        // 2. Instant background media controls & relative volume (works even when Spotify/Music is in background!)
+        if let mediaPlan = MediaAndWindowEngine.matchMediaOrVolumeCommand(correctedCommand) {
+            lastVoiceActionWasOffline = true
+            dispatchLiveSingleActionPlan(
+                mediaPlan,
+                command: correctedCommand,
+                rawTranscript: rawCommand,
+                routerLayer: "media",
+                startedAt: cmdStartedAt
+            )
+            return
+        }
+
+        // 3. Multi-step macOS Agent loop when command spans multiple steps
         if UIInspectorEngine.looksLikeMultiStepCommand(correctedCommand), cfg.voiceCommandMode != .off {
             var preloadedMeetings: [RetrievedMeetingContext] = []
             var meetingCatalog: [MeetingCatalogItem] = []
@@ -2284,6 +2596,18 @@ final class AppState: ObservableObject {
             } else {
                 fetchById = nil
             }
+            appendLiveCommandLog(
+                rawTranscript: rawCommand,
+                correctedCommand: correctedCommand,
+                snapshot: snapshot,
+                routerLayer: "multi_step",
+                matchedTool: "agent",
+                matchedSummary: correctedCommand,
+                outcome: "Started multi-step agent",
+                succeeded: true,
+                startedAt: cmdStartedAt,
+                uiSnapshot: nil
+            )
             runMultiStepAgent(
                 goal: correctedCommand,
                 preloadedMeetings: preloadedMeetings,
@@ -2295,74 +2619,144 @@ final class AppState: ObservableObject {
             return
         }
 
-        // 3. Instant local System-1 CoreML router (open_app, toggle_mute, Apple Shortcuts)
-        if let router = asrWorker.currentIntentRouter(),
-           let fastMatch = router.matchFastLocalAction(command: correctedCommand, shortcuts: availableShortcuts) {
+        let installedApps = PartialMatchResolver.cachedInstalledApps()
+        let installedAppNames = installedApps.isEmpty ? LocalIntentRouter.commonMacApps : installedApps.map(\.name)
+
+        // 4. Learned action aliases (confirmed partial matches run immediately without re-prompting!)
+        if let aliasPlan = PartialMatchResolver.resolveLearnedAlias(
+            command: correctedCommand,
+            aliases: learnedActionAliases,
+            appBundleId: bundleId,
+            installedApps: installedApps,
+            uiSnapshot: nil,
+            shortcuts: availableShortcuts
+        ) {
             lastVoiceActionWasOffline = true
-            dispatchLiveSingleActionPlan(fastMatch.plan, command: correctedCommand)
+            dispatchLiveSingleActionPlan(
+                aliasPlan,
+                command: correctedCommand,
+                rawTranscript: rawCommand,
+                routerLayer: "alias_memory",
+                startedAt: cmdStartedAt
+            )
             return
         }
 
-        // 4. Frontmost UI inspection + instant CoreML UI element / menu item click
+        // 5. Exact or partial-substring app match against real installed macOS apps
+        if let appPlan = PartialMatchResolver.matchExplicitAppCommand(
+            command: correctedCommand,
+            installedApps: installedApps
+        ) {
+            lastVoiceActionWasOffline = true
+            dispatchLiveSingleActionPlan(
+                appPlan,
+                command: correctedCommand,
+                rawTranscript: rawCommand,
+                routerLayer: appPlan.partialMatch != nil ? "partial_match" : "app_match",
+                startedAt: cmdStartedAt
+            )
+            return
+        }
+
+        // 6. Instant local System-1 CoreML router (open_app, toggle_mute, Apple Shortcuts)
+        if let router = asrWorker.currentIntentRouter(),
+           let fastMatch = router.matchFastLocalAction(
+               command: correctedCommand,
+               shortcuts: availableShortcuts,
+               installedApps: installedAppNames
+           ) {
+            lastVoiceActionWasOffline = true
+            dispatchLiveSingleActionPlan(
+                fastMatch.plan,
+                command: correctedCommand,
+                rawTranscript: rawCommand,
+                routerLayer: "coreml_action",
+                startedAt: cmdStartedAt
+            )
+            return
+        }
+
+        // 7. Frontmost UI inspection + fast in-app search + CoreML UI + learned UI aliases + partial UI match
         var uiSnapshot: UIInspectionSnapshot? = nil
         let captured = UIInspectorEngine.captureFrontmostWindow()
         if !captured.isEmpty {
             uiSnapshot = captured
             activeUIInspectionSnapshot = captured
 
+            if let searchPlan = MediaAndWindowEngine.matchFastInAppSearchCommand(
+                correctedCommand,
+                appBundleId: captured.appBundleId,
+                uiSnapshot: captured
+            ) {
+                lastVoiceActionWasOffline = true
+                dispatchLiveSingleActionPlan(
+                    searchPlan,
+                    command: correctedCommand,
+                    rawTranscript: rawCommand,
+                    routerLayer: "local_search",
+                    startedAt: cmdStartedAt
+                )
+                return
+            }
+
+            if let uiAliasPlan = PartialMatchResolver.resolveLearnedAlias(
+                command: correctedCommand,
+                aliases: learnedActionAliases,
+                appBundleId: bundleId,
+                installedApps: installedApps,
+                uiSnapshot: captured,
+                shortcuts: availableShortcuts
+            ) {
+                lastVoiceActionWasOffline = true
+                dispatchLiveSingleActionPlan(
+                    uiAliasPlan,
+                    command: correctedCommand,
+                    rawTranscript: rawCommand,
+                    routerLayer: "alias_memory",
+                    startedAt: cmdStartedAt
+                )
+                return
+            }
+
             if let router = asrWorker.currentIntentRouter(),
                let fastUI = router.matchFastUIElement(command: correctedCommand, uiSnapshot: captured) {
                 lastVoiceActionWasOffline = true
-                dispatchLiveSingleActionPlan(fastUI.plan, command: correctedCommand)
+                dispatchLiveSingleActionPlan(
+                    fastUI.plan,
+                    command: correctedCommand,
+                    rawTranscript: rawCommand,
+                    routerLayer: "coreml_ui",
+                    startedAt: cmdStartedAt
+                )
                 return
             }
         }
 
-        // 5. LLM fallback (Pure Action Mode with Live Session History — NEVER pastes raw dictation)
-        guard cfg.voiceCommandMode != .off else {
-            showHUDToast(
-                tr(
-                    "Enable Voice Command LLM in Settings → AI & Models",
-                    ru: "Включите LLM для голосовых команд в Settings → AI и модели"
-                ),
-                icon: "sparkles"
+        if let partialPlan = PartialMatchResolver.matchOrSuggestAction(
+            command: correctedCommand,
+            installedApps: installedApps,
+            shortcuts: availableShortcuts,
+            uiSnapshot: uiSnapshot,
+            allowBareUIMatch: true
+        ) {
+            lastVoiceActionWasOffline = true
+            dispatchLiveSingleActionPlan(
+                partialPlan,
+                command: correctedCommand,
+                rawTranscript: rawCommand,
+                routerLayer: "partial_match",
+                startedAt: cmdStartedAt
             )
-            liveActionController?.returnToListening()
             return
         }
 
-        var preloadedMeetings: [RetrievedMeetingContext] = []
-        var meetingCatalog: [MeetingCatalogItem] = []
-        if cfg.voiceCommandUseMeetings, let db {
-            meetingCatalog = MeetingContextRetriever.recentCatalog(database: db, limit: 8)
-            if MeetingContextRetriever.shouldPreloadMeetings(
-                command: correctedCommand,
-                selectedText: snapshot.selectedText,
-                knownSpeakers: knownSpeakers,
-                recentMeetingTitles: recentTitles
-            ) {
-                voiceCommandStatusText = tr("Checking meetings…", ru: "Ищу по созвонам…")
-                preloadedMeetings = MeetingContextRetriever.retrieve(
-                    query: correctedCommand,
-                    selectedText: snapshot.selectedText,
-                    database: db,
-                    embedder: semanticEmbedder
-                )
-            } else {
-                voiceCommandStatusText = tr("Thinking…", ru: "Думаю…")
-            }
-        } else {
-            voiceCommandStatusText = tr("Thinking…", ru: "Думаю…")
-        }
-
-        let fetchById: (@Sendable (Int64) -> RetrievedMeetingContext?)?
-        if cfg.voiceCommandUseMeetings, let db {
-            fetchById = { meetingId in
-                MeetingContextRetriever.fetchMeetingDetail(meetingId: meetingId, database: db)
-            }
-        } else {
-            fetchById = nil
-        }
+        // 8. Async deeper resolution: background Window/Browser-Tab switching + Deep Query-Guided AX Search + LLM fallback
+        let normalizedForWindowCheck = PartialMatchResolver.normalize(correctedCommand)
+        let wantsWindowOrTabSwitch = normalizedForWindowCheck.contains("окно")
+            || normalizedForWindowCheck.contains("вкладк")
+            || normalizedForWindowCheck.contains("window")
+            || normalizedForWindowCheck.contains("tab")
+        let deepQueryInfo = PartialMatchResolver.extractUIQuery(from: correctedCommand, allowBare: true)
 
         let shortcutsSnapshot = availableShortcuts
         let enabledMCPIds = Set(mcpServers.filter(\.isEnabled).map(\.id))
@@ -2372,6 +2766,140 @@ final class AppState: ObservableObject {
 
         activeLiveCommandTask = Task { @MainActor [weak self] in
             guard let self else { return }
+
+            // 8a. Cross-window & background browser tab matching ("переключись на окно memeet", "вкладка гитхаб")
+            if wantsWindowOrTabSwitch {
+                let openWindows = MediaAndWindowEngine.discoverOpenWindows()
+                let browserTabs = await MediaAndWindowEngine.discoverBrowserTabs()
+                guard !Task.isCancelled, self.activeLiveCommandGeneration == cmdGen, self.isLiveActionActive else { return }
+                let allCandidates = openWindows + browserTabs
+                if let winPlan = MediaAndWindowEngine.matchWindowOrBrowserTabCommand(
+                    correctedCommand,
+                    candidates: allCandidates
+                ) {
+                    self.activeLiveCommandTask = nil
+                    self.lastVoiceActionWasOffline = true
+                    self.dispatchLiveSingleActionPlan(
+                        winPlan,
+                        command: correctedCommand,
+                        rawTranscript: rawCommand,
+                        routerLayer: "window_switch",
+                        startedAt: cmdStartedAt
+                    )
+                    return
+                }
+            }
+
+            // 8b. Deep Query-Guided AX Search (up to 3600 nodes / 180ms) for heavy Electron/Chrome/Spotify trees
+            if let qInfo = deepQueryInfo {
+                let deepSnap = await Task.detached(priority: .userInitiated) {
+                    UIInspectorEngine.searchFrontmostWindow(
+                        query: qInfo.query,
+                        preferTab: qInfo.preferTab,
+                        preferMenu: qInfo.preferMenu
+                    )
+                }.value
+                guard !Task.isCancelled, self.activeLiveCommandGeneration == cmdGen, self.isLiveActionActive else { return }
+                if !deepSnap.isEmpty {
+                    self.activeUIInspectionSnapshot = deepSnap
+                    if let deepAlias = PartialMatchResolver.resolveLearnedAlias(
+                        command: correctedCommand,
+                        aliases: self.learnedActionAliases,
+                        appBundleId: bundleId,
+                        installedApps: installedApps,
+                        uiSnapshot: deepSnap,
+                        shortcuts: shortcutsSnapshot
+                    ) {
+                        self.activeLiveCommandTask = nil
+                        self.lastVoiceActionWasOffline = true
+                        self.dispatchLiveSingleActionPlan(
+                            deepAlias,
+                            command: correctedCommand,
+                            rawTranscript: rawCommand,
+                            routerLayer: "deep_ax",
+                            startedAt: cmdStartedAt
+                        )
+                        return
+                    }
+                    if let deepProposal = PartialMatchResolver.makePartialUIProposalPlan(
+                        query: qInfo.query,
+                        matches: Array(deepSnap.elements.prefix(4)),
+                        commandText: correctedCommand
+                    ) {
+                        self.activeLiveCommandTask = nil
+                        self.lastVoiceActionWasOffline = true
+                        self.dispatchLiveSingleActionPlan(
+                            deepProposal,
+                            command: correctedCommand,
+                            rawTranscript: rawCommand,
+                            routerLayer: "deep_ax",
+                            startedAt: cmdStartedAt
+                        )
+                        return
+                    }
+                }
+            }
+
+            // 8c. LLM fallback (Pure Action Mode with Live Session History — NEVER pastes raw dictation)
+            guard cfg.voiceCommandMode != .off else {
+                self.activeLiveCommandTask = nil
+                self.appendLiveCommandLog(
+                    rawTranscript: rawCommand,
+                    correctedCommand: correctedCommand,
+                    snapshot: snapshot,
+                    routerLayer: "none",
+                    matchedTool: nil,
+                    matchedSummary: correctedCommand,
+                    outcome: "No offline match & LLM disabled",
+                    succeeded: false,
+                    startedAt: cmdStartedAt,
+                    uiSnapshot: finalUISnapshot
+                )
+                LiveSoundCuePlayer.play(.actionErrorOrCancel, enabled: self.liveActionSoundCuesEnabled)
+                self.showHUDToast(
+                    self.tr(
+                        "No local match · Enable LLM in Settings → AI",
+                        ru: "Не найдено локально · Включите LLM в Настройках"
+                    ),
+                    icon: "sparkles"
+                )
+                self.liveActionController?.returnToListening()
+                return
+            }
+
+            var preloadedMeetings: [RetrievedMeetingContext] = []
+            var meetingCatalog: [MeetingCatalogItem] = []
+            if cfg.voiceCommandUseMeetings, let db {
+                meetingCatalog = MeetingContextRetriever.recentCatalog(database: db, limit: 8)
+                if MeetingContextRetriever.shouldPreloadMeetings(
+                    command: correctedCommand,
+                    selectedText: snapshot.selectedText,
+                    knownSpeakers: knownSpeakers,
+                    recentMeetingTitles: recentTitles
+                ) {
+                    self.voiceCommandStatusText = self.tr("Checking meetings…", ru: "Ищу по созвонам…")
+                    preloadedMeetings = MeetingContextRetriever.retrieve(
+                        query: correctedCommand,
+                        selectedText: snapshot.selectedText,
+                        database: db,
+                        embedder: semanticEmbedder
+                    )
+                } else {
+                    self.voiceCommandStatusText = self.tr("Thinking…", ru: "Думаю…")
+                }
+            } else {
+                self.voiceCommandStatusText = self.tr("Thinking…", ru: "Думаю…")
+            }
+
+            let fetchById: (@Sendable (Int64) -> RetrievedMeetingContext?)?
+            if cfg.voiceCommandUseMeetings, let db {
+                fetchById = { meetingId in
+                    MeetingContextRetriever.fetchMeetingDetail(meetingId: meetingId, database: db)
+                }
+            } else {
+                fetchById = nil
+            }
+
             do {
                 let result = try await service.runVoiceCommand(
                     command: correctedCommand,
@@ -2398,12 +2926,31 @@ final class AppState: ObservableObject {
                 self.activeLiveCommandTask = nil
 
                 if result.mode == .action, let plan = result.actionPlan {
-                    self.dispatchLiveSingleActionPlan(plan, command: correctedCommand)
+                    self.dispatchLiveSingleActionPlan(
+                        plan,
+                        command: correctedCommand,
+                        rawTranscript: rawCommand,
+                        routerLayer: "llm",
+                        startedAt: cmdStartedAt
+                    )
                 } else {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(result.outputText, forType: .string)
                     self.voiceCommandCardCopied = true
                     self.voiceCommandCard = result
+                    LiveSoundCuePlayer.play(.actionSuccess, enabled: self.liveActionSoundCuesEnabled)
+                    self.appendLiveCommandLog(
+                        rawTranscript: rawCommand,
+                        correctedCommand: correctedCommand,
+                        snapshot: snapshot,
+                        routerLayer: "llm",
+                        matchedTool: "answer",
+                        matchedSummary: correctedCommand,
+                        outcome: String(result.outputText.prefix(80)),
+                        succeeded: true,
+                        startedAt: cmdStartedAt,
+                        uiSnapshot: finalUISnapshot
+                    )
                     self.liveActionController?.completeCommand(
                         command: correctedCommand,
                         tool: "answer",
@@ -2415,6 +2962,19 @@ final class AppState: ObservableObject {
             } catch {
                 guard !Task.isCancelled, self.activeLiveCommandGeneration == cmdGen else { return }
                 self.activeLiveCommandTask = nil
+                LiveSoundCuePlayer.play(.actionErrorOrCancel, enabled: self.liveActionSoundCuesEnabled)
+                self.appendLiveCommandLog(
+                    rawTranscript: rawCommand,
+                    correctedCommand: correctedCommand,
+                    snapshot: snapshot,
+                    routerLayer: "llm",
+                    matchedTool: "error",
+                    matchedSummary: correctedCommand,
+                    outcome: error.localizedDescription,
+                    succeeded: false,
+                    startedAt: cmdStartedAt,
+                    uiSnapshot: finalUISnapshot
+                )
                 self.showHUDToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
                 if self.isLiveActionActive {
                     self.liveActionController?.completeCommand(
@@ -2429,20 +2989,41 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func dispatchLiveSingleActionPlan(_ plan: VoiceActionPlan, command: String) {
-        if plan.risk == .medium && llmConfig.voiceCommandConfirmActions {
+    private func dispatchLiveSingleActionPlan(
+        _ plan: VoiceActionPlan,
+        command: String,
+        rawTranscript: String? = nil,
+        routerLayer: String = "action",
+        startedAt: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        liveCmdLastRaw = rawTranscript ?? command
+        liveCmdLastLayer = routerLayer
+        liveCmdLastStartedAt = startedAt
+
+        if plan.partialMatch != nil || (plan.risk == .medium && llmConfig.voiceCommandConfirmActions) {
             pendingVoiceAction = plan
+            LiveSoundCuePlayer.play(.confirmationPrompt, enabled: liveActionSoundCuesEnabled)
             liveActionController?.enterConfirmation(plan: plan)
         } else {
             runLiveSingleAction(plan, command: command)
         }
     }
 
+    private var liveCmdLastRaw: String = ""
+    private var liveCmdLastLayer: String = "action"
+    private var liveCmdLastStartedAt: TimeInterval = 0
+
     private func runLiveSingleAction(_ plan: VoiceActionPlan, command: String) {
         let cmdGen = activeLiveCommandGeneration
         let serversSnapshot = mcpServers
         let uiSnap = activeUIInspectionSnapshot
+        let ctxSnap = activeContextSnapshot
         let wasOffline = lastVoiceActionWasOffline
+        let shortcutsSnapshot = availableShortcuts
+        let installedAppsSnapshot = PartialMatchResolver.cachedInstalledApps()
+        let logRaw = liveCmdLastRaw.isEmpty ? command : liveCmdLastRaw
+        let logLayer = liveCmdLastLayer
+        let logStartedAt = liveCmdLastStartedAt > 0 ? liveCmdLastStartedAt : ProcessInfo.processInfo.systemUptime
 
         isExecutingVoiceAction = true
         liveActionController?.beginActing(summary: plan.summary)
@@ -2453,7 +3034,9 @@ final class AppState: ObservableObject {
                 let outcome = try await VoiceActionEngine.execute(
                     plan: plan,
                     mcpServers: serversSnapshot,
-                    uiSnapshot: uiSnap
+                    uiSnapshot: uiSnap,
+                    installedApps: installedAppsSnapshot,
+                    availableShortcuts: shortcutsSnapshot
                 )
                 guard !Task.isCancelled, self.activeLiveCommandGeneration == cmdGen else { return }
                 self.activeLiveCommandTask = nil
@@ -2461,6 +3044,20 @@ final class AppState: ObservableObject {
                 self.pendingVoiceAction = nil
                 self.activeUIInspectionSnapshot = nil
                 self.lastVoiceActionWasOffline = false
+
+                LiveSoundCuePlayer.play(.actionSuccess, enabled: self.liveActionSoundCuesEnabled)
+                self.appendLiveCommandLog(
+                    rawTranscript: logRaw,
+                    correctedCommand: command,
+                    snapshot: ctxSnap,
+                    routerLayer: logLayer,
+                    matchedTool: plan.tool,
+                    matchedSummary: plan.summary,
+                    outcome: outcome.toastMessage,
+                    succeeded: true,
+                    startedAt: logStartedAt,
+                    uiSnapshot: uiSnap
+                )
 
                 if let cardOutput = outcome.cardOutput, !cardOutput.isEmpty {
                     NSPasteboard.general.clearContents()
@@ -2489,6 +3086,15 @@ final class AppState: ObservableObject {
                         succeeded: true
                     )
                 }
+            } catch VoiceActionError.partialMatchConfirmationRequired(let suggestedPlan) {
+                guard !Task.isCancelled, self.activeLiveCommandGeneration == cmdGen else { return }
+                self.activeLiveCommandTask = nil
+                self.isExecutingVoiceAction = false
+                self.pendingVoiceAction = suggestedPlan
+                LiveSoundCuePlayer.play(.confirmationPrompt, enabled: self.liveActionSoundCuesEnabled)
+                if self.isLiveActionActive {
+                    self.liveActionController?.enterConfirmation(plan: suggestedPlan)
+                }
             } catch {
                 guard !Task.isCancelled, self.activeLiveCommandGeneration == cmdGen else { return }
                 self.activeLiveCommandTask = nil
@@ -2496,6 +3102,19 @@ final class AppState: ObservableObject {
                 self.pendingVoiceAction = nil
                 self.activeUIInspectionSnapshot = nil
                 self.lastVoiceActionWasOffline = false
+                LiveSoundCuePlayer.play(.actionErrorOrCancel, enabled: self.liveActionSoundCuesEnabled)
+                self.appendLiveCommandLog(
+                    rawTranscript: logRaw,
+                    correctedCommand: command,
+                    snapshot: ctxSnap,
+                    routerLayer: logLayer,
+                    matchedTool: plan.tool,
+                    matchedSummary: plan.summary,
+                    outcome: error.localizedDescription,
+                    succeeded: false,
+                    startedAt: logStartedAt,
+                    uiSnapshot: uiSnap
+                )
                 self.showHUDToast(error.localizedDescription, icon: "exclamationmark.triangle.fill")
                 if self.isLiveActionActive {
                     self.liveActionController?.completeCommand(
@@ -2577,7 +3196,9 @@ final class AppState: ObservableObject {
                 try await VoiceActionEngine.execute(
                     plan: plan,
                     mcpServers: serversSnapshot,
-                    uiSnapshot: uiSnapshot
+                    uiSnapshot: uiSnapshot,
+                    installedApps: PartialMatchResolver.cachedInstalledApps(),
+                    availableShortcuts: shortcutsSnapshot
                 )
             },
             fetchMeetingById: fetchById
@@ -2823,13 +3444,17 @@ final class AppState: ObservableObject {
         isExecutingVoiceAction = true
         let serversSnapshot = mcpServers
         let uiSnap = activeUIInspectionSnapshot
+        let shortcutsSnapshot = availableShortcuts
+        let installedAppsSnapshot = PartialMatchResolver.cachedInstalledApps()
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
                 let outcome = try await VoiceActionEngine.execute(
                     plan: plan,
                     mcpServers: serversSnapshot,
-                    uiSnapshot: uiSnap
+                    uiSnapshot: uiSnap,
+                    installedApps: installedAppsSnapshot,
+                    availableShortcuts: shortcutsSnapshot
                 )
                 self.isExecutingVoiceAction = false
                 self.pendingVoiceAction = nil
@@ -2854,6 +3479,9 @@ final class AppState: ObservableObject {
                     self.smartFallbackRawText = nil
                     self.smartFallbackBundleId = nil
                 }
+            } catch VoiceActionError.partialMatchConfirmationRequired(let suggestedPlan) {
+                self.isExecutingVoiceAction = false
+                self.pendingVoiceAction = suggestedPlan
             } catch {
                 self.isExecutingVoiceAction = false
                 self.pendingVoiceAction = nil
@@ -3018,11 +3646,13 @@ final class AppState: ObservableObject {
         if smartSingleHotkeyEnabled,
            let router = asrWorker.currentIntentRouter() {
             let negExamples = (try? database?.fetchRouterNegativeExamples(forAppBundleId: bundleId, limit: 100)) ?? []
+            let discoveredApps = PartialMatchResolver.cachedInstalledApps().map(\.name)
             let decision = router.classifySingleHotkey(
                 text: corrected.text,
                 context: snapshot,
                 shortcuts: availableShortcuts,
-                negativeExamples: negExamples
+                negativeExamples: negExamples,
+                installedApps: discoveredApps.isEmpty ? LocalIntentRouter.commonMacApps : discoveredApps
             )
 
             switch decision {

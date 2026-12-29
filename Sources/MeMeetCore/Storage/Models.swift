@@ -693,6 +693,67 @@ public struct VoiceActionArgPreview: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct VoiceActionCandidate: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let tool: String
+    public let rawArgumentsData: Data
+    public let argumentPreviews: [VoiceActionArgPreview]
+    public let title: String
+    public let subtitle: String?
+    public let summary: String
+
+    public init(
+        id: String,
+        tool: String,
+        rawArgumentsData: Data,
+        argumentPreviews: [VoiceActionArgPreview],
+        title: String,
+        subtitle: String? = nil,
+        summary: String
+    ) {
+        self.id = id
+        self.tool = tool
+        self.rawArgumentsData = rawArgumentsData
+        self.argumentPreviews = argumentPreviews
+        self.title = title
+        self.subtitle = subtitle
+        self.summary = summary
+    }
+
+    public func toExecutablePlan(
+        commandText: String,
+        risk: VoiceActionRisk = .low,
+        referencedMeetings: [String] = []
+    ) -> VoiceActionPlan {
+        VoiceActionPlan(
+            tool: tool,
+            rawArgumentsData: rawArgumentsData,
+            argumentPreviews: argumentPreviews,
+            summary: summary,
+            commandText: commandText,
+            risk: risk,
+            referencedMeetings: referencedMeetings,
+            partialMatch: nil
+        )
+    }
+}
+
+public struct VoiceActionPartialMatchInfo: Equatable, Sendable {
+    public let query: String
+    public let matchedTarget: String
+    public let alternatives: [VoiceActionCandidate]
+
+    public init(
+        query: String,
+        matchedTarget: String,
+        alternatives: [VoiceActionCandidate] = []
+    ) {
+        self.query = query
+        self.matchedTarget = matchedTarget
+        self.alternatives = alternatives
+    }
+}
+
 public struct VoiceActionPlan: Equatable, Sendable {
     public let tool: String
     public let rawArgumentsData: Data
@@ -701,6 +762,7 @@ public struct VoiceActionPlan: Equatable, Sendable {
     public let commandText: String
     public let risk: VoiceActionRisk
     public let referencedMeetings: [String]
+    public let partialMatch: VoiceActionPartialMatchInfo?
 
     public init(
         tool: String,
@@ -709,7 +771,8 @@ public struct VoiceActionPlan: Equatable, Sendable {
         summary: String,
         commandText: String,
         risk: VoiceActionRisk,
-        referencedMeetings: [String] = []
+        referencedMeetings: [String] = [],
+        partialMatch: VoiceActionPartialMatchInfo? = nil
     ) {
         self.tool = tool
         self.rawArgumentsData = rawArgumentsData
@@ -718,6 +781,32 @@ public struct VoiceActionPlan: Equatable, Sendable {
         self.commandText = commandText
         self.risk = risk
         self.referencedMeetings = referencedMeetings
+        self.partialMatch = partialMatch
+    }
+
+    /// Returns a confirmed executable copy of this plan (or one of its partial-match alternatives)
+    /// with `partialMatch` cleared so execution proceeds directly without re-prompting.
+    public func confirmedPlan(selectingOptionIndex index: Int? = nil) -> VoiceActionPlan {
+        if let index,
+           let alternatives = partialMatch?.alternatives,
+           alternatives.indices.contains(index) {
+            return alternatives[index].toExecutablePlan(
+                commandText: commandText,
+                risk: .low,
+                referencedMeetings: referencedMeetings
+            )
+        }
+        guard partialMatch != nil else { return self }
+        return VoiceActionPlan(
+            tool: tool,
+            rawArgumentsData: rawArgumentsData,
+            argumentPreviews: argumentPreviews,
+            summary: summary,
+            commandText: commandText,
+            risk: .low,
+            referencedMeetings: referencedMeetings,
+            partialMatch: nil
+        )
     }
 
     public var displayBadge: String {
@@ -734,6 +823,11 @@ public struct VoiceActionPlan: Equatable, Sendable {
         case "press_hotkey": return L10n.tr("Hotkey", ru: "Клавиша")
         case "scroll": return L10n.tr("Scroll", ru: "Прокрутка")
         case "wait": return L10n.tr("Wait", ru: "Пауза")
+        case "media_control": return L10n.tr("Media", ru: "Медиа")
+        case "adjust_volume": return L10n.tr("System Audio", ru: "Звук системы")
+        case "focus_window": return L10n.tr("Switch Window", ru: "Переключить окно")
+        case "switch_browser_tab": return L10n.tr("Browser Tab", ru: "Вкладка браузера")
+        case "in_app_search": return L10n.tr("Search", ru: "Поиск")
         default:
             if tool.hasPrefix("mcp::") {
                 let parts = tool.split(separator: ":", omittingEmptySubsequences: true)
@@ -759,6 +853,11 @@ public struct VoiceActionPlan: Equatable, Sendable {
         case "press_hotkey": return "command"
         case "scroll": return "arrow.up.arrow.down"
         case "wait": return "clock"
+        case "media_control": return "playpause.fill"
+        case "adjust_volume": return "speaker.wave.2"
+        case "focus_window": return "macwindow"
+        case "switch_browser_tab": return "safari"
+        case "in_app_search": return "magnifyingglass"
         default:
             return tool.hasPrefix("mcp::") ? "puzzlepiece.extension.fill" : "sparkles"
         }
@@ -1000,4 +1099,133 @@ public enum LiveActionStopReason: Equatable, Sendable {
     case voiceCommand
     case inactivityTimeout
     case error(String)
+}
+
+// MARK: - Live Action V2 Models (Alias Memory, Windows, Inspector, Sound Cues)
+
+public struct LearnedActionAlias: Identifiable, Equatable, Sendable {
+    public var id: Int64
+    public var query: String
+    public var queryNorm: String
+    public var tool: String
+    public var targetTitle: String
+    public var targetPath: String?
+    public var appBundleId: String?
+    public var confirmCount: Int
+    public var createdAt: Date
+    public var updatedAt: Date
+
+    public init(
+        id: Int64 = 0,
+        query: String,
+        queryNorm: String,
+        tool: String,
+        targetTitle: String,
+        targetPath: String? = nil,
+        appBundleId: String? = nil,
+        confirmCount: Int = 1,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.query = query
+        self.queryNorm = queryNorm
+        self.tool = tool
+        self.targetTitle = targetTitle
+        self.targetPath = targetPath
+        self.appBundleId = appBundleId
+        self.confirmCount = confirmCount
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct OpenWindowCandidate: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let kind: String // "window" | "browser_tab"
+    public let appName: String
+    public let appBundleId: String
+    public let pid: Int32
+    public let title: String
+    public let subtitle: String?
+    public let windowIndex: Int
+    public let tabIndex: Int?
+
+    public init(
+        id: String,
+        kind: String,
+        appName: String,
+        appBundleId: String,
+        pid: Int32,
+        title: String,
+        subtitle: String? = nil,
+        windowIndex: Int = 0,
+        tabIndex: Int? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.appName = appName
+        self.appBundleId = appBundleId
+        self.pid = pid
+        self.title = title
+        self.subtitle = subtitle
+        self.windowIndex = windowIndex
+        self.tabIndex = tabIndex
+    }
+}
+
+public struct LiveCommandLogEntry: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let timestamp: Date
+    public let rawTranscript: String
+    public let correctedCommand: String
+    public let appName: String
+    public let appBundleId: String
+    public let routerLayer: String
+    public let matchedTool: String?
+    public let matchedSummary: String
+    public let outcome: String
+    public let succeeded: Bool
+    public let latencyMs: Int
+    public let uiElementsCount: Int
+    public let uiSampleLabels: [String]
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        rawTranscript: String,
+        correctedCommand: String,
+        appName: String,
+        appBundleId: String,
+        routerLayer: String,
+        matchedTool: String? = nil,
+        matchedSummary: String,
+        outcome: String,
+        succeeded: Bool,
+        latencyMs: Int = 0,
+        uiElementsCount: Int = 0,
+        uiSampleLabels: [String] = []
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.rawTranscript = rawTranscript
+        self.correctedCommand = correctedCommand
+        self.appName = appName
+        self.appBundleId = appBundleId
+        self.routerLayer = routerLayer
+        self.matchedTool = matchedTool
+        self.matchedSummary = matchedSummary
+        self.outcome = outcome
+        self.succeeded = succeeded
+        self.latencyMs = latencyMs
+        self.uiElementsCount = uiElementsCount
+        self.uiSampleLabels = uiSampleLabels
+    }
+}
+
+public enum LiveSoundCue: String, Sendable {
+    case commandAccepted
+    case confirmationPrompt
+    case actionSuccess
+    case actionErrorOrCancel
 }

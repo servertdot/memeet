@@ -229,11 +229,11 @@ public enum UIInspectorEngine {
 
     // MARK: - Capture Active Window & Menu Bar
 
-    /// Inspects the frontmost application's visible window controls + menu bar items within a strict time budget (~55 ms).
+    /// Inspects the frontmost application's visible window controls + menu bar items within a strict time budget (~75 ms).
     public static func captureFrontmostWindow(
-        maxWindowElements: Int = 55,
-        maxMenuItems: Int = 35,
-        timeBudgetMs: Double = 55
+        maxWindowElements: Int = 75,
+        maxMenuItems: Int = 65,
+        timeBudgetMs: Double = 75
     ) -> UIInspectionSnapshot {
         guard SmartContextReader.isAccessibilityTrusted(prompt: false),
               let app = NSWorkspace.shared.frontmostApplication else {
@@ -277,7 +277,7 @@ public enum UIInspectorEngine {
                 windowFrame: windowFrame,
                 focusedElement: focusedElement,
                 maxElements: maxWindowElements,
-                maxVisitedNodes: 550,
+                maxVisitedNodes: 850,
                 deadline: deadline,
                 collected: &collected,
                 liveMap: &liveMap,
@@ -311,7 +311,7 @@ public enum UIInspectorEngine {
         collectMenuBarItems(
             appElement: appElement,
             maxItems: maxMenuItems,
-            deadline: deadline + 0.025, // small extra allowance for menu bar scan
+            deadline: deadline + 0.04, // small extra allowance for menu bar scan
             collected: &collected,
             liveMap: &liveMap,
             nextId: &nextId,
@@ -325,6 +325,399 @@ public enum UIInspectorEngine {
             elements: collected,
             liveElements: liveMap
         )
+    }
+
+    // MARK: - Deep Query-Guided AX Search & Biasing Helpers
+
+    private struct RankedElementEntry {
+        let element: InspectableUIElement
+        let tier: PartialMatchTier
+        let score: Double
+        let index: Int
+    }
+
+    private struct LiveScoredCandidate {
+        let element: InspectableUIElement
+        let axElement: AXUIElement
+        let tier: PartialMatchTier
+        let score: Double
+        let order: Int
+    }
+
+    /// Performs a deeper query-guided BFS over the frontmost app's focused window and full menu bar
+    /// (including 1-level submenus), scoring interactive candidates against `query` during traversal
+    /// and keeping the top `maxMatches` live `AXUIElement`s in a valid `UIInspectionSnapshot`
+    /// with 1-based IDs so `press(elementId:in:)` and `focus(elementId:in:)` work directly.
+    public static func searchFrontmostWindow(
+        query: String,
+        preferTab: Bool = false,
+        preferMenu: Bool = false,
+        maxVisitedNodes: Int = 3600,
+        timeBudgetMs: Double = 180,
+        maxMatches: Int = 6
+    ) -> UIInspectionSnapshot {
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let variants = PartialMatchResolver.queryVariants(for: trimmedQuery, includeUISynonyms: true)
+        guard !variants.isEmpty, maxMatches > 0, maxVisitedNodes > 0 else {
+            return UIInspectionSnapshot()
+        }
+
+        guard SmartContextReader.isAccessibilityTrusted(prompt: false),
+              let app = NSWorkspace.shared.frontmostApplication else {
+            return UIInspectionSnapshot()
+        }
+
+        let appName = app.localizedName ?? ""
+        let bundleId = app.bundleIdentifier ?? ""
+        if SmartContextReader.privacyBlacklist.contains(bundleId) || bundleId == Bundle.main.bundleIdentifier {
+            return UIInspectionSnapshot(appName: appName, appBundleId: bundleId)
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        let totalBudgetSec = max(0.01, timeBudgetMs / 1000.0)
+        let totalDeadline = now + totalBudgetSec
+
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        enableAccessibilityForWebApps(appElement)
+
+        let systemWide = AXUIElementCreateSystemWide()
+        var focusedElement = copyAXElement(systemWide, attribute: kAXFocusedUIElementAttribute)
+        if let focused = focusedElement {
+            var pid: pid_t = 0
+            if AXUIElementGetPid(focused, &pid) != .success || pid != app.processIdentifier {
+                focusedElement = nil
+            }
+        }
+        if focusedElement == nil {
+            focusedElement = copyAXElement(appElement, attribute: kAXFocusedUIElementAttribute)
+        }
+
+        var windowTitle = ""
+        let focusedWindow = copyAXElement(appElement, attribute: kAXFocusedWindowAttribute)
+        let windowFrame: CGRect?
+        if let focusedWindow {
+            windowTitle = copyString(focusedWindow, attribute: kAXTitleAttribute) ?? ""
+            windowFrame = readFrame(of: focusedWindow)
+        } else {
+            windowFrame = nil
+        }
+
+        var bestByKey: [String: LiveScoredCandidate] = [:]
+        var nextOrder = 0
+        var foundFocused = false
+
+        func recordCandidate(
+            _ kind: UIElementKind,
+            _ label: String,
+            _ menuPath: [String],
+            _ frame: CGRect?,
+            _ isSensitive: Bool,
+            _ isFocused: Bool,
+            _ axElement: AXUIElement
+        ) {
+            guard let match = scoreCandidate(
+                kind: kind,
+                label: label,
+                menuPath: menuPath,
+                variants: variants,
+                preferTab: preferTab,
+                preferMenu: preferMenu
+            ) else { return }
+
+            let key = "\(kind.rawValue)|\(label.lowercased())"
+            let order = nextOrder
+            nextOrder += 1
+            let candidate = LiveScoredCandidate(
+                element: InspectableUIElement(
+                    id: 0,
+                    kind: kind,
+                    label: label,
+                    menuPath: menuPath,
+                    frame: frame,
+                    isSensitive: isSensitive,
+                    isFocused: isFocused
+                ),
+                axElement: axElement,
+                tier: match.tier,
+                score: match.score,
+                order: order
+            )
+
+            if let existing = bestByKey[key] {
+                let isBetter = candidate.tier > existing.tier
+                    || (candidate.tier == existing.tier && candidate.score > existing.score + 0.0001)
+                    || (candidate.tier == existing.tier
+                        && abs(candidate.score - existing.score) <= 0.0001
+                        && candidate.element.isFocused
+                        && !existing.element.isFocused)
+                if isBetter {
+                    bestByKey[key] = candidate
+                }
+            } else {
+                bestByKey[key] = candidate
+            }
+        }
+
+        if preferMenu {
+            let menuDeadline = now + totalBudgetSec * 0.40
+            searchMenuBarItems(
+                appElement: appElement,
+                deadline: menuDeadline,
+                onCandidate: recordCandidate
+            )
+            if let focusedWindow {
+                searchWindowElementsBFS(
+                    root: focusedWindow,
+                    windowFrame: windowFrame,
+                    focusedElement: focusedElement,
+                    maxVisitedNodes: maxVisitedNodes,
+                    deadline: totalDeadline,
+                    foundFocused: &foundFocused,
+                    onCandidate: recordCandidate
+                )
+            }
+        } else {
+            let windowDeadline = now + totalBudgetSec * 0.78
+            if let focusedWindow {
+                searchWindowElementsBFS(
+                    root: focusedWindow,
+                    windowFrame: windowFrame,
+                    focusedElement: focusedElement,
+                    maxVisitedNodes: maxVisitedNodes,
+                    deadline: windowDeadline,
+                    foundFocused: &foundFocused,
+                    onCandidate: recordCandidate
+                )
+            }
+            searchMenuBarItems(
+                appElement: appElement,
+                deadline: totalDeadline,
+                onCandidate: recordCandidate
+            )
+        }
+
+        // Also check the focused editable input if it wasn't visited during BFS (never secure fields)
+        if let focused = focusedElement, !foundFocused {
+            let role = copyString(focused, attribute: kAXRoleAttribute) ?? ""
+            let subrole = copyString(focused, attribute: kAXSubroleAttribute) ?? ""
+            let isSecure = subrole == (kAXSecureTextFieldSubrole as String) || role == "AXSecureTextField"
+            if !isSecure && isEditableInputElement(focused, role: role),
+               let label = extractInputLabel(of: focused, role: role, isFocused: true),
+               !label.isEmpty {
+                recordCandidate(.textField, label, [], readFrame(of: focused), false, true, focused)
+            }
+        }
+
+        guard !bestByKey.isEmpty else {
+            return UIInspectionSnapshot(
+                appName: appName,
+                appBundleId: bundleId,
+                windowTitle: windowTitle
+            )
+        }
+
+        var sorted = Array(bestByKey.values)
+        sorted.sort { lhs, rhs in
+            if lhs.tier != rhs.tier { return lhs.tier > rhs.tier }
+            if abs(lhs.score - rhs.score) > 0.0001 { return lhs.score > rhs.score }
+            if lhs.element.label.count != rhs.element.label.count {
+                return lhs.element.label.count < rhs.element.label.count
+            }
+            return lhs.order < rhs.order
+        }
+
+        var finalElements: [InspectableUIElement] = []
+        var liveMap: [Int: AXUIElement] = [:]
+        finalElements.reserveCapacity(min(maxMatches, sorted.count))
+
+        for (idx, candidate) in sorted.prefix(maxMatches).enumerated() {
+            let id = idx + 1
+            let el = InspectableUIElement(
+                id: id,
+                kind: candidate.element.kind,
+                label: candidate.element.label,
+                menuPath: candidate.element.menuPath,
+                frame: candidate.element.frame,
+                isSensitive: candidate.element.isSensitive,
+                isFocused: candidate.element.isFocused
+            )
+            finalElements.append(el)
+            liveMap[id] = candidate.axElement
+        }
+
+        return UIInspectionSnapshot(
+            appName: appName,
+            appBundleId: bundleId,
+            windowTitle: windowTitle,
+            elements: finalElements,
+            liveElements: liveMap
+        )
+    }
+
+    /// Pure testable ranking helper that scores and ranks candidate UI elements against `query`
+    /// using `PartialMatchResolver.queryVariants` and `PartialMatchResolver.scoreMatch`.
+    public static func rankElementsForQuery(
+        _ elements: [InspectableUIElement],
+        query: String,
+        preferTab: Bool = false,
+        preferMenu: Bool = false,
+        maxMatches: Int = 6
+    ) -> [InspectableUIElement] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !elements.isEmpty, maxMatches > 0 else { return [] }
+
+        let variants = PartialMatchResolver.queryVariants(for: trimmed, includeUISynonyms: true)
+        guard !variants.isEmpty else { return [] }
+
+        var scored: [RankedElementEntry] = []
+        scored.reserveCapacity(min(elements.count, maxMatches * 4))
+
+        for (index, el) in elements.enumerated() {
+            guard let match = scoreCandidate(
+                kind: el.kind,
+                label: el.label,
+                menuPath: el.menuPath,
+                variants: variants,
+                preferTab: preferTab,
+                preferMenu: preferMenu
+            ) else { continue }
+            scored.append(RankedElementEntry(
+                element: el,
+                tier: match.tier,
+                score: match.score,
+                index: index
+            ))
+        }
+
+        guard !scored.isEmpty else { return [] }
+
+        scored.sort { lhs, rhs in
+            if lhs.tier != rhs.tier { return lhs.tier > rhs.tier }
+            if abs(lhs.score - rhs.score) > 0.0001 { return lhs.score > rhs.score }
+            if lhs.element.label.count != rhs.element.label.count {
+                return lhs.element.label.count < rhs.element.label.count
+            }
+            if lhs.element.id != rhs.element.id {
+                return lhs.element.id < rhs.element.id
+            }
+            return lhs.index < rhs.index
+        }
+
+        return Array(scored.prefix(maxMatches).map(\.element))
+    }
+
+    /// Pure helper that extracts concise, clean labels (tabs, buttons, links, menu leaf names;
+    /// 2...28 chars; deduplicated case-insensitively; no pure numbers/punctuation) suitable for
+    /// `tinyasr` context biasing.
+    public static func extractTopBiasingLabels(
+        from snapshot: UIInspectionSnapshot,
+        limit: Int = 25
+    ) -> [String] {
+        guard limit > 0, !snapshot.elements.isEmpty else { return [] }
+
+        let priorityKinds: [UIElementKind] = [.tab, .button, .link, .menuItem]
+        var results: [String] = []
+        results.reserveCapacity(min(limit, snapshot.elements.count))
+        var seen = Set<String>()
+
+        for targetKind in priorityKinds {
+            if results.count >= limit { break }
+            for el in snapshot.elements where el.kind == targetKind {
+                if results.count >= limit { break }
+                let rawLabel = (targetKind == .menuItem) ? menuLeafLabel(for: el) : el.label
+                guard let cleaned = cleanBiasingLabel(rawLabel) else { continue }
+                let dedupKey = cleaned.lowercased()
+                if seen.insert(dedupKey).inserted {
+                    results.append(cleaned)
+                }
+            }
+        }
+
+        return results
+    }
+
+    private static func menuLeafLabel(for element: InspectableUIElement) -> String {
+        if let last = element.menuPath.last?.trimmingCharacters(in: .whitespacesAndNewlines), !last.isEmpty {
+            return last
+        }
+        if element.kind == .menuItem, element.label.contains("→") {
+            if let last = element.label.split(separator: "→").last {
+                let trimmed = last.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+        }
+        return element.label
+    }
+
+    private static func cleanBiasingLabel(_ raw: String) -> String? {
+        let collapsed = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+
+        let trimSet = CharacterSet.whitespacesAndNewlines
+            .union(.punctuationCharacters)
+            .union(.symbols)
+        let cleaned = collapsed.trimmingCharacters(in: trimSet)
+        guard cleaned.count >= 2 && cleaned.count <= 28 else { return nil }
+
+        guard cleaned.unicodeScalars.contains(where: { CharacterSet.letters.contains($0) }) else {
+            return nil
+        }
+
+        return cleaned
+    }
+
+    private static func scoreCandidate(
+        kind: UIElementKind,
+        label: String,
+        menuPath: [String],
+        variants: [String],
+        preferTab: Bool,
+        preferMenu: Bool
+    ) -> (tier: PartialMatchTier, score: Double)? {
+        let leafLabel: String
+        if let last = menuPath.last?.trimmingCharacters(in: .whitespacesAndNewlines), !last.isEmpty {
+            leafLabel = last
+        } else if kind == .menuItem, label.contains("→"),
+                  let last = label.split(separator: "→").last {
+            let trimmed = last.trimmingCharacters(in: .whitespacesAndNewlines)
+            leafLabel = trimmed.isEmpty ? label : trimmed
+        } else {
+            leafLabel = label
+        }
+
+        let leafMatch = PartialMatchResolver.scoreMatch(queryVariants: variants, target: leafLabel)
+        let fullMatch = (leafLabel == label)
+            ? nil
+            : PartialMatchResolver.scoreMatch(queryVariants: variants, target: label)
+
+        let best: (tier: PartialMatchTier, score: Double)?
+        switch (leafMatch, fullMatch) {
+        case let (l?, f?):
+            if l.tier > f.tier || (l.tier == f.tier && l.score >= f.score) {
+                best = l
+            } else {
+                best = f
+            }
+        case let (l?, nil):
+            best = l
+        case let (nil, f?):
+            best = f
+        case (nil, nil):
+            best = nil
+        }
+
+        guard var match = best else { return nil }
+        if preferTab && kind == .tab {
+            match.score += 0.04
+        } else if preferMenu && kind == .menuItem {
+            match.score += 0.04
+        }
+        return match
     }
 
     /// Formats a snapshot compactly for LLM prompt injection.
@@ -575,6 +968,32 @@ public enum UIInspectorEngine {
                         continue
                     }
                 }
+            } else if (role == "AXGroup" || role == (kAXStaticTextRole as String) || role == "AXImage"),
+                      let elFrame = frame,
+                      elFrame.width >= 8, elFrame.width <= 520,
+                      elFrame.height >= 8, elFrame.height <= 110,
+                      isEnabled(current.element),
+                      let label = extractDirectCompactLabel(of: current.element),
+                      supportsPressAction(current.element) {
+                // Electron / CEF apps (e.g. Spotify, Discord, Slack) often expose clickable cards,
+                // sidebar playlists, and icon controls as AXGroup/AXStaticText with AXPress.
+                let dedupKey = isFocused
+                    ? "button|\(label.lowercased())|focused"
+                    : "button|\(label.lowercased())"
+                if seenKeys.insert(dedupKey).inserted {
+                    let id = nextId
+                    nextId += 1
+                    if isFocused { foundFocused = true }
+                    collected.append(InspectableUIElement(
+                        id: id,
+                        kind: .button,
+                        label: label,
+                        frame: elFrame,
+                        isSensitive: isSensitiveLabel(label),
+                        isFocused: isFocused
+                    ))
+                    liveMap[id] = current.element
+                }
             }
 
             guard current.depth < maxDepth else { continue }
@@ -629,23 +1048,60 @@ public enum UIInspectorEngine {
         }
 
         var menuCount = 0
+        let topMenus = Array(topItems.dropFirst().prefix(10))
+        // Fair per-menu cap so File/Edit never starve Playback, View, Controls, Window, or Bookmarks
+        let perMenuLimit = max(8, min(14, maxItems / max(1, min(topMenus.count, 6))))
+
         // Skip index 0 (Apple logo menu) and scan app menus
-        for barItem in topItems.dropFirst().prefix(9) {
+        for barItem in topMenus {
             if CFAbsoluteTimeGetCurrent() > deadline || menuCount >= maxItems { break }
             let topTitle = (copyString(barItem, attribute: kAXTitleAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !topTitle.isEmpty else { continue }
-            // Skip Edit menu basic clipboard items & Help menu clutter unless small
             guard let subMenus = copyChildren(of: barItem) else { continue }
+            var addedForThisMenu = 0
+
             for menu in subMenus {
                 guard let items = copyChildren(of: menu) else { continue }
-                for item in items.prefix(24) {
-                    if menuCount >= maxItems || CFAbsoluteTimeGetCurrent() > deadline { break }
+                for item in items.prefix(28) {
+                    if menuCount >= maxItems || addedForThisMenu >= perMenuLimit || CFAbsoluteTimeGetCurrent() > deadline { break }
                     guard isEnabled(item) else { continue }
                     let itemTitle = (copyString(item, attribute: kAXTitleAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !itemTitle.isEmpty, itemTitle != "—" else { continue }
 
-                    // Skip submenus that only open another container without direct action
-                    if let sub = copyChildren(of: item), !sub.isEmpty { continue }
+                    // If this item opens a submenu, inspect 1 level deep (e.g. Playback → Repeat → Track)
+                    if let subContainers = copyChildren(of: item), !subContainers.isEmpty {
+                        var subAdded = 0
+                        for subMenu in subContainers {
+                            guard let subItems = copyChildren(of: subMenu) else { continue }
+                            for subItem in subItems.prefix(8) {
+                                if menuCount >= maxItems || addedForThisMenu >= perMenuLimit || subAdded >= 4 || CFAbsoluteTimeGetCurrent() > deadline { break }
+                                guard isEnabled(subItem) else { continue }
+                                if let deeper = copyChildren(of: subItem), !deeper.isEmpty { continue }
+                                let subTitle = (copyString(subItem, attribute: kAXTitleAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !subTitle.isEmpty, subTitle != "—" else { continue }
+                                let path = [topTitle, itemTitle, subTitle]
+                                let fullLabel = "\(topTitle) → \(itemTitle) → \(subTitle)"
+                                let dedupKey = "menu|\(fullLabel.lowercased())"
+                                if seenKeys.insert(dedupKey).inserted {
+                                    let id = nextId
+                                    nextId += 1
+                                    collected.append(InspectableUIElement(
+                                        id: id,
+                                        kind: .menuItem,
+                                        label: fullLabel,
+                                        menuPath: path,
+                                        frame: nil,
+                                        isSensitive: isSensitiveLabel(subTitle)
+                                    ))
+                                    liveMap[id] = subItem
+                                    menuCount += 1
+                                    addedForThisMenu += 1
+                                    subAdded += 1
+                                }
+                            }
+                        }
+                        continue
+                    }
 
                     let path = [topTitle, itemTitle]
                     let fullLabel = "\(topTitle) → \(itemTitle)"
@@ -663,10 +1119,215 @@ public enum UIInspectorEngine {
                         ))
                         liveMap[id] = item
                         menuCount += 1
+                        addedForThisMenu += 1
                     }
                 }
             }
         }
+    }
+
+    private static func searchWindowElementsBFS(
+        root: AXUIElement,
+        windowFrame: CGRect?,
+        focusedElement: AXUIElement?,
+        maxVisitedNodes: Int,
+        deadline: CFAbsoluteTime,
+        foundFocused: inout Bool,
+        onCandidate: (UIElementKind, String, [String], CGRect?, Bool, Bool, AXUIElement) -> Void
+    ) {
+        var queue: [(element: AXUIElement, depth: Int, inTabGroup: Bool)] = [(root, 0, false)]
+        var head = 0
+        var visited = 0
+        let maxDepth = 24
+
+        while head < queue.count && visited < maxVisitedNodes {
+            if visited % 24 == 0 && CFAbsoluteTimeGetCurrent() > deadline {
+                break
+            }
+            let current = queue[head]
+            head += 1
+            visited += 1
+
+            let role = copyString(current.element, attribute: kAXRoleAttribute) ?? ""
+            let subrole = copyString(current.element, attribute: kAXSubroleAttribute) ?? ""
+
+            // Never inspect or descend into secure password fields
+            if subrole == (kAXSecureTextFieldSubrole as String) || role == "AXSecureTextField" {
+                continue
+            }
+
+            // Skip menu bar (scanned separately), scrollbars, and splitters
+            if role == (kAXMenuBarRole as String) || role == (kAXScrollBarRole as String) || role == (kAXSplitterRole as String) {
+                continue
+            }
+
+            let isTabGroup = current.inTabGroup || role == (kAXTabGroupRole as String)
+            let frame = readFrame(of: current.element)
+
+            // Prune containers completely outside visible window bounds (keep tab groups and toolbars unpruned)
+            if current.depth >= 2, !isTabGroup, role != "AXToolbar",
+               let winFrame = windowFrame, let elFrame = frame,
+               elFrame.width > 0, elFrame.height > 0,
+               !winFrame.insetBy(dx: -40, dy: -40).intersects(elFrame) {
+                continue
+            }
+
+            let isFocused = isSameAXElement(current.element, focusedElement)
+
+            if let kind = mapInteractiveKind(role: role, subrole: subrole, inTabGroup: isTabGroup) {
+                if kind == .row {
+                    if frame == nil || (frame?.height ?? 0) <= 260 {
+                        let isVisibleSize = (frame == nil) || ((frame?.width ?? 0) >= 2 && (frame?.height ?? 0) >= 2)
+                        if isVisibleSize, let label = collectRowStaticText(of: current.element), !label.isEmpty {
+                            if isFocused { foundFocused = true }
+                            onCandidate(.row, label, [], frame, false, isFocused, current.element)
+                        }
+                    }
+                    // Continue descending into rows so nested buttons/links inside rows can also be matched
+                } else {
+                    let extractedLabel: String?
+                    if kind == .textField {
+                        extractedLabel = extractInputLabel(of: current.element, role: role, isFocused: isFocused)
+                    } else {
+                        extractedLabel = extractBestLabel(of: current.element, kind: kind)
+                    }
+
+                    if isEnabled(current.element),
+                       let label = extractedLabel,
+                       !label.isEmpty {
+                        let isVisibleSize = (frame == nil) || ((frame?.width ?? 0) >= 2 && (frame?.height ?? 0) >= 2)
+                        if isVisibleSize {
+                            if isFocused { foundFocused = true }
+                            let sensitive = kind == .textField ? false : isSensitiveLabel(label)
+                            onCandidate(kind, label, [], frame, sensitive, isFocused, current.element)
+                        }
+                    }
+
+                    // Don't descend into leaf controls
+                    if kind == .button || kind == .link || kind == .checkbox || kind == .tab || kind == .textField {
+                        continue
+                    }
+                }
+            } else if role == "AXGroup" || role == (kAXStaticTextRole as String) || role == "AXImage" {
+                let isCompactVisible: Bool
+                if let elFrame = frame {
+                    isCompactVisible = elFrame.width >= 8 && elFrame.width <= 560
+                        && elFrame.height >= 8 && elFrame.height <= 120
+                } else {
+                    isCompactVisible = false
+                }
+                if isCompactVisible,
+                   isEnabled(current.element),
+                   supportsPressAction(current.element),
+                   let label = extractClickableContainerLabel(of: current.element, role: role) {
+                    if isFocused { foundFocused = true }
+                    onCandidate(.button, label, [], frame, isSensitiveLabel(label), isFocused, current.element)
+                }
+            }
+
+            guard current.depth < maxDepth else { continue }
+            if let children = copyChildren(of: current.element) {
+                let cap: Int
+                if role == "AXWebArea" || role == "AXTable" || role == "AXOutline" || role == "AXList" || role == "AXScrollArea" {
+                    cap = 240
+                } else {
+                    cap = 120
+                }
+                for child in children.prefix(cap) {
+                    queue.append((child, current.depth + 1, isTabGroup))
+                }
+            }
+        }
+    }
+
+    private static func searchMenuBarItems(
+        appElement: AXUIElement,
+        deadline: CFAbsoluteTime,
+        onCandidate: (UIElementKind, String, [String], CGRect?, Bool, Bool, AXUIElement) -> Void
+    ) {
+        guard let menuBar = copyAXElement(appElement, attribute: kAXMenuBarAttribute),
+              let topItems = copyChildren(of: menuBar), topItems.count > 1 else {
+            return
+        }
+
+        // Skip index 0 (Apple menu) and scan full app menu bar including 1-level submenus
+        for barItem in topItems.dropFirst().prefix(20) {
+            if CFAbsoluteTimeGetCurrent() > deadline { break }
+            let topTitle = (copyString(barItem, attribute: kAXTitleAttribute) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !topTitle.isEmpty else { continue }
+            guard let subMenus = copyChildren(of: barItem) else { continue }
+
+            for menu in subMenus {
+                guard let items = copyChildren(of: menu) else { continue }
+                for item in items.prefix(120) {
+                    if CFAbsoluteTimeGetCurrent() > deadline { break }
+                    guard isEnabled(item) else { continue }
+                    let itemTitle = (copyString(item, attribute: kAXTitleAttribute) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !itemTitle.isEmpty, itemTitle != "—" else { continue }
+
+                    // Inspect 1-level submenus (e.g. Playback → Repeat → Track)
+                    if let subContainers = copyChildren(of: item), !subContainers.isEmpty {
+                        for subMenu in subContainers {
+                            guard let subItems = copyChildren(of: subMenu) else { continue }
+                            for subItem in subItems.prefix(60) {
+                                if CFAbsoluteTimeGetCurrent() > deadline { break }
+                                guard isEnabled(subItem) else { continue }
+                                if let deeper = copyChildren(of: subItem), !deeper.isEmpty { continue }
+                                let subTitle = (copyString(subItem, attribute: kAXTitleAttribute) ?? "")
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !subTitle.isEmpty, subTitle != "—" else { continue }
+                                let path = [topTitle, itemTitle, subTitle]
+                                let fullLabel = "\(topTitle) → \(itemTitle) → \(subTitle)"
+                                onCandidate(.menuItem, fullLabel, path, nil, isSensitiveLabel(subTitle), false, subItem)
+                            }
+                        }
+                        continue
+                    }
+
+                    let path = [topTitle, itemTitle]
+                    let fullLabel = "\(topTitle) → \(itemTitle)"
+                    onCandidate(.menuItem, fullLabel, path, nil, isSensitiveLabel(itemTitle), false, item)
+                }
+            }
+        }
+    }
+
+    private static func extractClickableContainerLabel(of element: AXUIElement, role: String) -> String? {
+        if let direct = extractDirectCompactLabel(of: element) {
+            return direct
+        }
+        if role == (kAXStaticTextRole as String),
+           let val = copyString(element, attribute: kAXValueAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !val.isEmpty, val.count <= 80 {
+            return clampLabel(val)
+        }
+        if role == "AXGroup",
+           let childText = firstChildStaticText(of: element, depth: 0),
+           !childText.isEmpty, childText.count <= 80 {
+            return clampLabel(childText)
+        }
+        return nil
+    }
+
+    private static func extractDirectCompactLabel(of element: AXUIElement) -> String? {
+        for attr in [kAXDescriptionAttribute, kAXTitleAttribute, kAXHelpAttribute] {
+            if let s = copyString(element, attribute: attr)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !s.isEmpty, s.count <= 80 {
+                return clampLabel(s)
+            }
+        }
+        return nil
+    }
+
+    private static func supportsPressAction(_ element: AXUIElement) -> Bool {
+        var namesRef: CFArray?
+        guard AXUIElementCopyActionNames(element, &namesRef) == .success,
+              let names = namesRef as? [String] else {
+            return false
+        }
+        return names.contains(kAXPressAction as String) || names.contains(kAXConfirmAction as String)
     }
 
     // MARK: - AX Attribute Helpers

@@ -168,6 +168,140 @@ public enum LiveVoiceClassifier {
         return words.allSatisfy(isFillerWord)
     }
 
+    private static let optionIndexMap: [String: Int] = [
+        // 1st option (index 0)
+        "1": 0, "первый": 0, "первое": 0, "первая": 0, "первую": 0, "один": 0, "вариант 1": 0, "вариант один": 0, "номер один": 0,
+        "first": 0, "one": 0, "option 1": 0, "option one": 0, "number one": 0,
+        // 2nd option (index 1)
+        "2": 1, "второй": 1, "второе": 1, "вторая": 1, "вторую": 1, "два": 1, "вариант 2": 1, "вариант два": 1, "номер два": 1,
+        "second": 1, "two": 1, "option 2": 1, "option two": 1, "number two": 1,
+        // 3rd option (index 2)
+        "3": 2, "третий": 2, "третье": 2, "третья": 2, "третью": 2, "три": 2, "вариант 3": 2, "вариант три": 2, "номер три": 2,
+        "third": 2, "three": 2, "option 3": 2, "option three": 2, "number three": 2,
+        // 4th option (index 3)
+        "4": 3, "четвертый": 3, "четвертое": 3, "четвертая": 3, "четвертую": 3, "четыре": 3, "вариант 4": 3, "вариант четыре": 3, "номер четыре": 3,
+        "fourth": 3, "four": 3, "option 4": 3, "option four": 3, "number four": 3
+    ]
+
+    private static let optionLeadWords: Set<String> = [
+        "вариант", "номер", "выбери", "выбрать", "открой", "открыть",
+        "нажми", "нажать", "кликни", "давай", "ну", "включи", "запусти",
+        "переключи", "переключись", "пункт",
+        "option", "number", "pick", "choose", "open", "select", "click", "run", "use", "the"
+    ]
+
+    /// Recognizes spoken option selection (RU + EN, e.g. "второй", "second", "вариант 2", or a
+    /// distinguishing word from candidate titles like "олд" / "nightly" / "любимые") when a confirmation
+    /// card presents multiple partial-match candidates. Returns a 0-based index in `0..<optionCount`.
+    public static func classifyConfirmationOption(
+        _ text: String,
+        optionCount: Int,
+        candidateTitles: [String] = []
+    ) -> Int? {
+        guard optionCount > 1 else { return nil }
+        let normalized = normalize(text)
+        guard !normalized.isEmpty else { return nil }
+
+        let words = splitWords(normalized)
+        guard !words.isEmpty, words.count <= 4 else { return nil }
+        if words.contains(where: { negationTokens.contains($0) }) {
+            return nil
+        }
+
+        let trimmedWords = stripTrailingPoliteWords(words)
+        let trimmedJoined = trimmedWords.joined(separator: " ")
+
+        if let idx = optionIndexMap[normalized], idx < optionCount {
+            return idx
+        }
+        if let idx = optionIndexMap[trimmedJoined], idx < optionCount {
+            return idx
+        }
+        if trimmedWords.count >= 2 {
+            let tailBigram = "\(trimmedWords[trimmedWords.count - 2]) \(trimmedWords[trimmedWords.count - 1])"
+            if let idx = optionIndexMap[tailBigram], idx < optionCount {
+                return idx
+            }
+        }
+        if let last = trimmedWords.last, let idx = optionIndexMap[last], idx < optionCount {
+            // Only accept trailing single-word match when preceding words are filler/lead-in words
+            let leadWords = trimmedWords.dropLast()
+            if leadWords.allSatisfy({ optionLeadWords.contains($0) || isFillerWord($0) }) {
+                return idx
+            }
+        }
+
+        // Candidate title matching by distinguishing word/substring when no ordinal matched.
+        let usableCount = min(optionCount, candidateTitles.count)
+        guard usableCount > 1 else { return nil }
+        guard !isNoiseOrFiller(trimmedJoined) else { return nil }
+
+        let usableTitles = Array(candidateTitles.prefix(usableCount))
+
+        // First score the full (polite-stripped) utterance; if nothing matches, strip leading
+        // filler/verb words (e.g. "открой олд" -> "олд", "pick nightly" -> "nightly") and retry.
+        if let matchedIndex = matchCandidateTitle(query: trimmedJoined, candidateTitles: usableTitles) {
+            return matchedIndex
+        }
+
+        let strippedLeadWords = stripLeadingOptionWords(trimmedWords)
+        if !strippedLeadWords.isEmpty && strippedLeadWords != trimmedWords {
+            let strippedQuery = strippedLeadWords.joined(separator: " ")
+            if !isNoiseOrFiller(strippedQuery) {
+                return matchCandidateTitle(query: strippedQuery, candidateTitles: usableTitles)
+            }
+        }
+
+        return nil
+    }
+
+    private static func stripLeadingOptionWords(_ words: [String]) -> [String] {
+        var idx = 0
+        while idx < words.count && (optionLeadWords.contains(words[idx]) || isFillerWord(words[idx])) {
+            idx += 1
+        }
+        return idx < words.count ? Array(words[idx...]) : []
+    }
+
+    private static func matchCandidateTitle(
+        query: String,
+        candidateTitles: [String]
+    ) -> Int? {
+        let variants = PartialMatchResolver.queryVariants(for: query, includeUISynonyms: true)
+        guard !variants.isEmpty else { return nil }
+
+        var scored: [(index: Int, tier: PartialMatchTier, score: Double)] = []
+        scored.reserveCapacity(candidateTitles.count)
+
+        for (index, title) in candidateTitles.enumerated() {
+            if let match = PartialMatchResolver.scoreMatch(queryVariants: variants, target: title) {
+                scored.append((index: index, tier: match.tier, score: match.score))
+            }
+        }
+
+        guard !scored.isEmpty else { return nil }
+
+        scored.sort { lhs, rhs in
+            if lhs.tier != rhs.tier { return lhs.tier > rhs.tier }
+            if abs(lhs.score - rhs.score) > 0.0001 { return lhs.score > rhs.score }
+            return lhs.index < rhs.index
+        }
+
+        let best = scored[0]
+        guard best.score >= 0.72 else { return nil }
+
+        if scored.count == 1 {
+            return best.index
+        }
+
+        let second = scored[1]
+        if best.tier > second.tier || (best.score - second.score) >= 0.08 {
+            return best.index
+        }
+
+        return nil
+    }
+
     /// Classifies a spoken confirmation/rejection while a medium-risk confirmation card is shown.
     /// Rejects are always checked before approvals so phrases like "не выполняй" or "do not run"
     /// never accidentally approve. Unrelated ambient sentences (> 4 words or non-matching) return `.none`.
@@ -403,6 +537,7 @@ public enum LiveActionControllerEvent: Equatable, Sendable {
     case phaseChanged(LiveActionPhase)
     case dispatchCommand(String)
     case confirmationResolved(approved: Bool, viaVoice: Bool)
+    case confirmationOptionSelected(index: Int, viaVoice: Bool)
     case bargeInCancelled
     case resetASRSession
     case historyUpdated([LiveActionHistoryEntry])
@@ -610,7 +745,38 @@ public final class LiveActionController: @unchecked Sendable {
                     out.append(.phaseChanged(.listening))
 
                 case .none:
-                    break
+                    let candidateTitles = plan.partialMatch?.alternatives.map(\.title) ?? []
+                    let optionCount = candidateTitles.count
+                    if optionCount > 1 {
+                        let chosenIndex = LiveVoiceClassifier.classifyConfirmationOption(
+                            fullTrimmed,
+                            optionCount: optionCount,
+                            candidateTitles: candidateTitles
+                        ) ?? (!partialTrimmed.isEmpty && !LiveVoiceClassifier.containsNegation(fullTrimmed)
+                            ? LiveVoiceClassifier.classifyConfirmationOption(
+                                partialTrimmed,
+                                optionCount: optionCount,
+                                candidateTitles: candidateTitles
+                            )
+                            : nil) ?? (fullTrimmed.isEmpty && !committedTrimmed.isEmpty
+                            ? LiveVoiceClassifier.classifyConfirmationOption(
+                                committedTrimmed,
+                                optionCount: optionCount,
+                                candidateTitles: candidateTitles
+                            )
+                            : nil)
+                        if let idx = chosenIndex {
+                            let chosenTitle = plan.partialMatch?.alternatives[idx].summary ?? plan.summary
+                            _phase = .processing(command: chosenTitle)
+                            _lastTranscriptText = ""
+                            _lastSpeechActivityTime = nil
+                            _lastInactivityResetTime = currentTime
+                            _postTransitionCooldownUntil = currentTime + _configuration.postTransitionCooldownSeconds
+                            out.append(.confirmationOptionSelected(index: idx, viaVoice: true))
+                            out.append(.resetASRSession)
+                            out.append(.phaseChanged(_phase))
+                        }
+                    }
                 }
 
             case .processing, .acting:
@@ -753,6 +919,26 @@ public final class LiveActionController: @unchecked Sendable {
 
             return [
                 .confirmationResolved(approved: approved, viaVoice: false),
+                .resetASRSession,
+                .phaseChanged(_phase)
+            ]
+        }
+        emit(events)
+    }
+
+    public func selectConfirmationOptionFromUI(index: Int) {
+        let events: [LiveActionControllerEvent] = withLock {
+            guard case .awaitingConfirmation(let plan) = _phase else { return [] }
+            let alternatives = plan.partialMatch?.alternatives ?? []
+            guard alternatives.indices.contains(index) else { return [] }
+            let currentTime = now()
+            _lastTranscriptText = ""
+            _lastSpeechActivityTime = nil
+            _lastInactivityResetTime = currentTime
+            _postTransitionCooldownUntil = currentTime + _configuration.postTransitionCooldownSeconds
+            _phase = .acting(summary: alternatives[index].summary, step: nil, maxSteps: nil)
+            return [
+                .confirmationOptionSelected(index: index, viaVoice: false),
                 .resetASRSession,
                 .phaseChanged(_phase)
             ]

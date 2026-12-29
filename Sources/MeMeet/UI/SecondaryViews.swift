@@ -843,7 +843,44 @@ struct SettingsView: View {
                 .labelsHidden()
                 .fixedSize()
             }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                appState.tr("Subtle audio cues", ru: "Звуковые подсказки"),
+                subtitle: appState.tr(
+                    "Soft macOS chime when commands are accepted, need confirmation, or complete",
+                    ru: "Тихие сигналы при принятии команды, показе карточки подтверждения и завершении"
+                )
+            ) {
+                Toggle("", isOn: $appState.liveActionSoundCuesEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .fixedSize()
+            }
         }
+
+        LearnedActionAliasesSection(
+            aliases: appState.learnedActionAliases,
+            isRussian: appState.appLanguage == .russian,
+            onDelete: { alias in
+                appState.deleteLearnedActionAlias(alias)
+            },
+            onClearAll: {
+                appState.clearLearnedActionAliases()
+            }
+        )
+
+        LiveCommandInspectorSection(
+            entries: appState.liveCommandLogs,
+            isRussian: appState.appLanguage == .russian,
+            onClear: {
+                appState.clearLiveCommandLogs()
+            },
+            onCopyDiagnostics: {
+                appState.copyLiveCommandDiagnostics()
+            }
+        )
 
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "info.circle")
