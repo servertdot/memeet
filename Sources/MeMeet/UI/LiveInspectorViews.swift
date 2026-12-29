@@ -440,6 +440,10 @@ struct LiveCommandInspectorSection: View {
 
                 Spacer(minLength: 6)
 
+                if let usage = entry.llmUsage {
+                    tokenUsageBadge(usage)
+                }
+
                 latencyBadge(entry.latencyMs)
             }
 
@@ -579,6 +583,27 @@ struct LiveCommandInspectorSection: View {
             }
         }
         .padding(.vertical, 10)
+    }
+
+    private func tokenUsageBadge(_ usage: LLMUsageStats) -> some View {
+        let inStr = usage.inputTokens >= 1000
+            ? String(format: "%.1fk", Double(usage.inputTokens) / 1000.0)
+            : "\(usage.inputTokens)"
+        let outStr = "\(usage.outputTokens)"
+        let pct = usage.inputTokens > 0
+            ? Int((Double(usage.cachedInputTokens) / Double(usage.inputTokens) * 100.0).rounded())
+            : 0
+        let label = pct > 0 ? "\(inStr)→\(outStr) · \(pct)%⚡" : "\(inStr)→\(outStr)"
+        return Text(label)
+            .font(.system(size: 10, weight: .medium, design: .monospaced))
+            .foregroundStyle(pct > 0 ? MeMeetTheme.waveformGreen.opacity(0.85) : MeMeetTheme.textMuted)
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 1.5)
+            .background(Capsule().fill(Color.white.opacity(0.05)))
+            .help(tr(
+                "LLM tokens: \(usage.inputTokens) in / \(usage.outputTokens) out (cached: \(usage.cachedInputTokens))",
+                ru: "Токены LLM: \(usage.inputTokens) вход / \(usage.outputTokens) выход (кэш: \(usage.cachedInputTokens))"
+            ))
     }
 
     private func routerLayerPill(_ layer: String) -> some View {

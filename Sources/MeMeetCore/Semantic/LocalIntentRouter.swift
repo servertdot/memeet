@@ -35,7 +35,6 @@ public final class LocalIntentRouter: @unchecked Sendable {
         "Xcode",
         "Spotify",
         "Music",
-        "Settings",
         "System Settings"
     ]
 
@@ -73,8 +72,7 @@ public final class LocalIntentRouter: @unchecked Sendable {
         "Xcode": ["икскод", "xcode"],
         "Spotify": ["спотифай", "spotify"],
         "Music": ["музыка", "музыку", "music", "apple music"],
-        "System Settings": ["настройки", "системные настройки", "settings", "system settings"],
-        "Settings": ["настройки", "системные настройки", "settings", "system settings"]
+        "System Settings": ["системные настройки", "настройки системы", "настройки мака", "system settings"]
     ]
 
     // Open / launch verbs required before matching open_app
@@ -507,15 +505,21 @@ public final class LocalIntentRouter: @unchecked Sendable {
                 score = min(1.0, score + 0.02)
             }
 
-            // Literal containment boost (e.g. "GitHub" inside tab "GitHub — Pull Requests", or "Отправить" == "Отправить")
+            // Literal containment boost:
+            // - Exact leaf/full match is always strong.
+            // - For menu items, NEVER auto-match partial substrings unless user explicitly asked for a menu
+            //   (prevents "Выбери select" -> "Edit → Select All" and "at Right Details" -> "Move & Resize → Right"!).
+            // - Never treat short leaf labels embedded inside longer multi-word queries as literal matches.
             let exactLeaf = normLeaf == targetPhrase || normFull == targetPhrase
-            let containsTarget = targetPhrase.count >= 3 && (normLeaf.contains(targetPhrase) || normFull.contains(targetPhrase))
-            let targetContainsLeaf = normLeaf.count >= 3 && targetPhrase.contains(normLeaf)
-            let isLiteral = exactLeaf || containsTarget || targetContainsLeaf
+            let allowSubstringForElement = (el.kind != .menuItem) || wantsMenu
+            let containsTarget = allowSubstringForElement
+                && targetPhrase.count >= 4
+                && (normLeaf.contains(targetPhrase) || normFull.contains(targetPhrase))
+            let isLiteral = exactLeaf || containsTarget
             if exactLeaf {
                 score = min(1.0, score + 0.06)
-            } else if containsTarget || targetContainsLeaf {
-                score = min(1.0, score + 0.035)
+            } else if containsTarget {
+                score = min(1.0, score + 0.03)
             }
 
             scored.append(UICandidate(
@@ -528,8 +532,8 @@ public final class LocalIntentRouter: @unchecked Sendable {
 
         guard !scored.isEmpty else { return nil }
         scored.sort { lhs, rhs in
-            let lLit = lhs.isLiteralMatch && lhs.score >= 0.82
-            let rLit = rhs.isLiteralMatch && rhs.score >= 0.82
+            let lLit = lhs.isLiteralMatch && lhs.score >= 0.84
+            let rLit = rhs.isLiteralMatch && rhs.score >= 0.84
             if lLit != rLit { return lLit }
             if lLit && rLit && lhs.matchLength != rhs.matchLength {
                 return lhs.matchLength > rhs.matchLength
@@ -541,8 +545,16 @@ public final class LocalIntentRouter: @unchecked Sendable {
         let runnerUp: Float = scored.count > 1 ? scored[1].score : 0.0
         let margin = best.score - runnerUp
 
-        let passesSemantic = best.score >= 0.87 && margin >= 0.022
-        let passesLiteral = best.isLiteralMatch && best.score >= 0.82 && margin >= 0.01
+        // Never blindly click a menu item on pure semantic similarity unless exact or user said "menu".
+        if best.element.kind == .menuItem && !wantsMenu {
+            let bestLeaf = Self.normalizeText(best.element.menuPath.last ?? best.element.label)
+            if bestLeaf != targetPhrase && Self.normalizeText(best.element.label) != targetPhrase {
+                return nil
+            }
+        }
+
+        let passesSemantic = best.score >= 0.88 && margin >= 0.024
+        let passesLiteral = best.isLiteralMatch && best.score >= 0.84 && margin >= 0.015
 
         guard passesSemantic || passesLiteral else {
             return nil
@@ -598,10 +610,11 @@ public final class LocalIntentRouter: @unchecked Sendable {
             "hold the button ", "hold button ", "hold on ", "hold the ", "hold ",
             "long press the button ", "long press button ", "long press the ", "long press ",
             "переключись на вкладку ", "переключи на вкладку ", "перейди на вкладку ", "перейди во вкладку ",
+            "переключись на таб ", "переключи на таб ", "перейди на таб ", "перейди в таб ", "открой таб ", "таб ",
             "переключись на ", "переключи на ", "перейди на ", "перейди в ",
-            "нажми на кнопку ", "нажми кнопку ", "нажми на ", "нажми ",
+            "нажми на кнопку ", "нажми кнопку ", "нажми на иконку ", "нажми иконку ", "нажми на ", "нажми ",
             "кликни по кнопке ", "кликни на кнопку ", "кликни кнопку ", "кликни на ", "кликни по ", "кликни ",
-            "выбери пункт меню ", "выбери в меню ", "выбери ",
+            "выбери пункт меню ", "выбери в меню ", "выбери ", "открой ",
             "switch to tab ", "go to tab ", "select tab ", "open tab ",
             "click on the button ", "click the button ", "click button ", "click on ", "click the ", "click ",
             "press the button ", "press button ", "press the ", "press ",

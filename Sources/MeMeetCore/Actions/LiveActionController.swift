@@ -121,7 +121,7 @@ public enum LiveVoiceClassifier {
 
     private static let listeningExitWords: Set<String> = [
         // Russian
-        "стоп", "выход", "выключись", "хватит",
+        "стоп", "выход", "выключись", "хватит", "пока",
         // English
         "stop", "exit", "quit", "goodbye", "bye"
     ]
@@ -447,7 +447,7 @@ public enum LiveVoiceClassifier {
         if trimmedWords.count == 1, let only = trimmedWords.first {
             return listeningExitWords.contains(only)
         }
-        if trimmedWords == ["bye", "bye"] {
+        if trimmedWords == ["bye", "bye"] || trimmedWords == ["до", "свидания"] || trimmedWords == ["пока", "пока"] {
             return true
         }
         return false

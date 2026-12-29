@@ -84,20 +84,14 @@ public enum VoiceActionEngine {
 
     // MARK: - Prompt Section & Directive Parsing
 
-    public static func buildToolsPromptSection(
+    /// Prefix-stable (cacheable) static tools block without changing timestamps or window UI elements.
+    public static func buildStaticToolsPromptSection(
         shortcuts: [String],
         mcpTools: [MCPToolDescriptor],
-        uiSnapshot: UIInspectionSnapshot? = nil,
-        referenceDate: Date = Date()
+        includeUITools: Bool = true
     ) -> String {
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "EEEE, yyyy-MM-dd HH:mm"
-        let nowStr = df.string(from: referenceDate)
-
         var lines: [String] = [
             "=== MACOS ACTIONS & TOOLS (use ONLY if the user explicitly asks to perform an action, NOT for text rewriting/translation/Q&A) ===",
-            "Current local date & time: \(nowStr)",
             "If the user explicitly asks to perform an action below, output ONLY a single action block and nothing else:",
             "[[ACTION]]",
             "{\"tool\": \"<tool_name>\", \"args\": { ... }, \"summary\": \"<short human-readable summary in the user's language>\"}",
@@ -111,12 +105,12 @@ public enum VoiceActionEngine {
             "- set_volume: {\"percent\": 0..100} — set macOS output volume.",
             "- toggle_mute: {} — mute or unmute macOS output audio.",
             "- type_text: {\"text\": \"...\", \"element_id\": <optional input id>, \"submit\": false} — paste text into the focused field (or focus element_id first); set submit: true only to also press Return/Send.",
-            "- press_hotkey: {\"keys\": \"cmd+k\" | \"cmd+l\" | \"cmd+f\" | \"cmd+t\" | \"return\" | \"down\" | \"up\" | \"tab\" | \"escape\"} — send a keyboard shortcut.",
+            "- press_hotkey: {\"keys\": \"cmd+k\" | \"cmd+l\" | \"cmd+f\" | \"cmd+t\" | \"return\" | \"down\" | \"up\" | \"tab\" | \"escape\"} — send a keyboard shortcut. To close an in-app modal, dialog, or settings overlay, prefer clicking a visible Close/Done button or pressing `escape` rather than `cmd+w` (which closes the entire window).",
             "- scroll: {\"direction\": \"down\" | \"up\" | \"left\" | \"right\", \"amount\": 5} — scroll active view.",
             "- wait: {\"ms\": 400} — brief wait for UI/page load."
         ]
 
-        if let uiSnapshot, !uiSnapshot.isEmpty {
+        if includeUITools {
             lines.append("- click_ui_element: {\"id\": <number>, \"label\": \"<element label>\"} — click a visible button, link, tab, or checkbox from ACTIVE WINDOW UI ELEMENTS below.")
             lines.append("- hold_ui_element: {\"id\": <number>, \"label\": \"<element label>\"} — press and hold a visible button/control from ACTIVE WINDOW UI ELEMENTS below (in Live Mode stays held until released).")
             lines.append("- trigger_menu_item: {\"id\": <number>, \"path\": \"<Menu → Item>\"} — execute an app menu command from ACTIVE WINDOW UI ELEMENTS below.")
@@ -137,15 +131,45 @@ public enum VoiceActionEngine {
             }
         }
 
+        return lines.joined(separator: "\n")
+    }
+
+    /// Dynamic per-request context (current timestamp + active window UI elements) kept outside the cached prefix.
+    public static func buildDynamicToolsContextSection(
+        uiSnapshot: UIInspectionSnapshot? = nil,
+        referenceDate: Date = Date()
+    ) -> String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "EEEE, yyyy-MM-dd HH:mm"
+        let nowStr = df.string(from: referenceDate)
+
+        var parts: [String] = ["Current local date & time: \(nowStr)"]
         if let uiSnapshot, !uiSnapshot.isEmpty {
             let uiBlock = UIInspectorEngine.formatForPrompt(uiSnapshot)
             if !uiBlock.isEmpty {
-                lines.append("")
-                lines.append(uiBlock)
+                parts.append(uiBlock)
             }
         }
+        return parts.joined(separator: "\n\n")
+    }
 
-        return lines.joined(separator: "\n")
+    public static func buildToolsPromptSection(
+        shortcuts: [String],
+        mcpTools: [MCPToolDescriptor],
+        uiSnapshot: UIInspectionSnapshot? = nil,
+        referenceDate: Date = Date()
+    ) -> String {
+        let staticPart = buildStaticToolsPromptSection(
+            shortcuts: shortcuts,
+            mcpTools: mcpTools,
+            includeUITools: uiSnapshot != nil && !(uiSnapshot?.isEmpty ?? true)
+        )
+        let dynamicPart = buildDynamicToolsContextSection(
+            uiSnapshot: uiSnapshot,
+            referenceDate: referenceDate
+        )
+        return "\(staticPart)\n\n\(dynamicPart)"
     }
 
     /// Builds a structured `VoiceActionPlan` from a decoded JSON object dictionary.

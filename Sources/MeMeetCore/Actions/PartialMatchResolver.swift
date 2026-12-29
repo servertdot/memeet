@@ -218,8 +218,9 @@ public enum PartialMatchResolver {
         "споти": ["spotify"],
         "музыка": ["music", "apple music"],
         "музыку": ["music", "apple music"],
-        "настройки": ["system settings", "settings"],
-        "системные настройки": ["system settings", "settings"],
+        "системные настройки": ["system settings"],
+        "настройки системы": ["system settings"],
+        "настройки мака": ["system settings"],
         "обсидиан": ["obsidian"],
         "фигма": ["figma"],
         "фигму": ["figma"],
@@ -263,6 +264,17 @@ public enum PartialMatchResolver {
         "параметры": ["settings", "preferences"],
         "поиск": ["search", "find"],
         "найти": ["search", "find"],
+        "статистика": ["usage", "stats", "statistics", "analytics"],
+        "статистику": ["usage", "stats", "statistics", "analytics"],
+        "использование": ["usage"],
+        "лимиты": ["limits", "usage"],
+        "стоимость": ["cost", "billing", "usage"],
+        "кост": ["cost"],
+        "внешний вид": ["appearance"],
+        "оформление": ["appearance"],
+        "темы": ["themes", "appearance"],
+        "расширенные": ["advanced"],
+        "дополнительно": ["advanced"],
         "плей": ["play", "playback"],
         "играть": ["play"],
         "воспроизвести": ["play"],
@@ -289,9 +301,11 @@ public enum PartialMatchResolver {
         "очередь": ["queue"],
         "отправить": ["send", "submit"],
         "сохранить": ["save"],
-        "обновить": ["reload", "refresh", "update"],
+        "обнови": ["refresh", "reload", "update"],
+        "обновить": ["refresh", "reload", "update"],
         "перезагрузить": ["reload", "refresh"],
         "закрыть": ["close"],
+        "закрой": ["close"],
         "удалить": ["delete", "remove"],
         "профиль": ["profile", "account"],
         "аккаунт": ["account", "profile"],
@@ -308,6 +322,109 @@ public enum PartialMatchResolver {
         "экспорт": ["export"],
         "печать": ["print"]
     ]
+
+    private static let currentAppScopePrefixes: [String] = [
+        "в текущем приложении ",
+        "в этом приложении ",
+        "в этом окне ",
+        "в активном окне ",
+        "в открытом приложении ",
+        "тут в приложении ",
+        "in this app ",
+        "in the current app ",
+        "in current app ",
+        "in this window "
+    ]
+
+    private static let conversationalLeadInPhrases: [String] = [
+        // Multi-word Russian preambles (never strip negations like "нет"/"не"!)
+        "я понял спасибо ", "я понял ", "понял спасибо ", "понятно спасибо ",
+        "ну давай ", "хорошо давай ", "окей давай ", "ок давай ", "так давай ", "ладно давай ",
+        "а теперь ", "а можно ", "можешь ", "давай пожалуйста ",
+        // Single-word Russian preambles
+        "ага ", "угу ", "ну ", "ок ", "окей ", "давай ", "ладно ", "хорошо ",
+        "понял ", "понятно ", "спасибо ", "так ", "короче ", "слушай ", "смотри ",
+        "пожалуйста ", "теперь ", "отлично ", "супер ", "классно ",
+        // Multi-word English preambles (never strip negations like "no"/"don't"!)
+        "got it thanks ", "got it ", "thank you ", "all right ", "okay now ", "can you ", "could you ",
+        // Single-word English preambles
+        "okay ", "ok ", "alright ", "thanks ", "well ", "so ", "now ", "hey ", "please ", "yeah ", "yep ", "sure ", "great "
+    ]
+
+    private static let currentAppScopeSuffixes: [String] = [
+        " открытого приложения",
+        " текущего приложения",
+        " этого приложения",
+        " активного приложения",
+        " этого окна",
+        " активного окна",
+        " of this app",
+        " of current app",
+        " in this app",
+        " in current app"
+    ]
+
+    /// Strips conversational preambles (e.g. `"Ага, нажми кнопку Обновить"` -> `"нажми кнопку Обновить"`,
+    /// `"В текущем приложении открою настройки"` -> `"открою настройки"`, `preferCurrentAppUI: true`)
+    /// so offline matchers catch natural spoken commands without wasting an LLM roundtrip.
+    public static func stripConversationalLeadIns(_ command: String) -> (cleaned: String, preferCurrentAppUI: Bool) {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", false) }
+
+        var working = normalize(trimmed)
+        guard !working.isEmpty else { return (trimmed, false) }
+
+        var preferCurrentAppUI = false
+        var changed = true
+        var passes = 0
+
+        while changed && passes < 5 {
+            changed = false
+            passes += 1
+
+            for scope in currentAppScopePrefixes {
+                if working.hasPrefix(scope) {
+                    let rem = String(working.dropFirst(scope.count)).trimmingCharacters(in: .whitespaces)
+                    if !rem.isEmpty {
+                        working = rem
+                        preferCurrentAppUI = true
+                        changed = true
+                        break
+                    }
+                }
+            }
+            if changed { continue }
+
+            for suffix in currentAppScopeSuffixes {
+                if working.hasSuffix(suffix) {
+                    let rem = String(working.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+                    if !rem.isEmpty {
+                        working = rem
+                        preferCurrentAppUI = true
+                        changed = true
+                        break
+                    }
+                }
+            }
+            if changed { continue }
+
+            for lead in conversationalLeadInPhrases {
+                if working.hasPrefix(lead) {
+                    let rem = String(working.dropFirst(lead.count)).trimmingCharacters(in: .whitespaces)
+                    if !rem.isEmpty {
+                        working = rem
+                        changed = true
+                        break
+                    }
+                }
+            }
+        }
+
+        if working == normalize(trimmed) {
+            return (trimmed, preferCurrentAppUI)
+        }
+        return (working, preferCurrentAppUI)
+    }
 
     private static let openAppVerbPrefixes: [String] = [
         "открой приложение ", "открыть приложение ", "запусти приложение ", "запустить приложение ",
@@ -339,8 +456,10 @@ public enum PartialMatchResolver {
 
     private static let uiCommandVerbPrefixes: [String] = [
         "переключись на вкладку ", "переключи на вкладку ", "перейди на вкладку ", "перейди во вкладку ",
+        "переключись на таб ", "переключи на таб ", "перейди на таб ", "перейди в таб ",
         "открой вкладку ", "выбери вкладку ", "вкладка ", "вкладку ",
-        "нажми на кнопку ", "нажми кнопку ", "нажми на ", "нажми ", "нажать на ", "нажать ",
+        "открой таб ", "выбери таб ", "таб ",
+        "нажми на кнопку ", "нажми кнопку ", "нажми на иконку ", "нажми иконку ", "нажми на ", "нажми ", "нажать на ", "нажать ",
         "кликни по кнопке ", "кликни на кнопку ", "кликни кнопку ", "кликни по ", "кликни на ", "кликни ",
         "выбери пункт меню ", "выбери в меню ", "открой меню ", "пункт меню ", "меню ", "выбери ", "выбрать ",
         "включи ", "включить ", "выключи ", "выключить ", "покажи ", "показать ",
@@ -716,7 +835,17 @@ public enum PartialMatchResolver {
             return .exact(exactItems[0].el)
         }
         if exactItems.count > 1 {
-            // Multiple exact matches (e.g. button "Settings" + menu "App → Settings") -> offer them to pick
+            // If all exact matches refer to the same leaf label (e.g. button "Settings" + menu "App → Settings"),
+            // pick the window control directly (or menu item when user explicitly asked for menu) without prompting!
+            let uniqueLeafLabels = Set(exactItems.map { normalize($0.el.menuPath.last ?? $0.el.label) })
+            if uniqueLeafLabels.count == 1 {
+                if preferMenu, let menuMatch = exactItems.first(where: { $0.el.kind == .menuItem }) {
+                    return .exact(menuMatch.el)
+                }
+                if !preferMenu, let windowMatch = exactItems.first(where: { $0.el.kind != .menuItem }) {
+                    return .exact(windowMatch.el)
+                }
+            }
             return .partial(Array(exactItems.prefix(maxSuggestions).map(\.el)))
         }
 
@@ -883,7 +1012,9 @@ public enum PartialMatchResolver {
 
     private static let nonAppOpenTargets: Set<String> = [
         "вкладку", "вкладка", "новую", "меню", "кнопку", "кнопка", "ссылку", "ссылка", "сайт", "страницу", "окно", "файл", "папку",
-        "tab", "new", "menu", "button", "link", "site", "website", "page", "window", "file", "folder"
+        "настройки", "настройку", "параметры", "таб",
+        "tab", "new", "menu", "button", "link", "site", "website", "page", "window", "file", "folder",
+        "settings", "preferences"
     ]
 
     /// Resolves an explicit app-open command (e.g. `"открой спотифай"`, `"open t3 code"`) against
@@ -925,18 +1056,27 @@ public enum PartialMatchResolver {
         }
     }
 
+    private static let trailingUIVerbSuffixes: [String] = [
+        " выбери вкладку", " выбери таб", " открой вкладку", " нажми кнопку",
+        " выбери", " выбере", " нажми", " кликни", " открой",
+        " select tab", " open tab", " select", " click", " open"
+    ]
+
     /// Extracts a clean target phrase + role hints from a spoken command for query-guided deep AX search.
     public static func extractUIQuery(
         from command: String,
         allowBare: Bool = false
     ) -> (query: String, preferTab: Bool, preferMenu: Bool)? {
-        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = stripConversationalLeadIns(command).cleaned
+        let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
         let normalized = normalize(trimmed)
         let words = normalized.split(separator: " ").map(String.init)
-        guard !words.isEmpty, words.count <= 8 else { return nil }
-        if words.contains(where: { multiStepConjunctions.contains($0) }) { return nil }
+        guard !words.isEmpty, words.count <= 9 else { return nil }
+        // Only reject genuine multi-step commands ("open X and write Y"), NOT English UI labels
+        // that legitimately contain "and" (e.g. "Project defaults and overrides", "Diffs & pull requests").
+        if UIInspectorEngine.looksLikeMultiStepCommand(trimmed) { return nil }
         if containsBlockedKeyword(normalized: normalized, words: words) { return nil }
 
         let preferTab = normalized.contains("вкладк") || normalized.contains("таб") || words.contains("tab")
@@ -952,7 +1092,16 @@ public enum PartialMatchResolver {
             guard clean.count >= 2 else { return nil }
             return (clean, preferTab, preferMenu)
         }
-        if allowBare && words.count <= 3 {
+        for suffix in trailingUIVerbSuffixes {
+            if normalized.hasSuffix(suffix) {
+                let rem = String(normalized.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+                let clean = stripTrailingPoliteWords(rem)
+                if clean.count >= 2 {
+                    return (clean, preferTab, preferMenu)
+                }
+            }
+        }
+        if allowBare && words.count <= 4 {
             let clean = stripTrailingPoliteWords(normalized)
             guard clean.count >= 3 else { return nil }
             return (clean, preferTab, preferMenu)
@@ -1074,10 +1223,13 @@ public enum PartialMatchResolver {
         installedApps: [InstalledAppInfo] = cachedInstalledApps(),
         shortcuts: [String] = [],
         uiSnapshot: UIInspectionSnapshot? = nil,
-        allowBareUIMatch: Bool = false
+        allowBareUIMatch: Bool = false,
+        skipAppOpenMatch: Bool = false
     ) -> VoiceActionPlan? {
-        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = stripConversationalLeadIns(command)
+        let trimmed = stripped.cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        let preferCurrentUI = skipAppOpenMatch || stripped.preferCurrentAppUI
 
         let normalized = normalize(trimmed)
         let words = normalized.split(separator: " ").map(String.init)
@@ -1092,7 +1244,7 @@ public enum PartialMatchResolver {
         }
 
         // 1. Explicit app-open command ("открой спотифай", "запусти т3", "open spotify")
-        if let appPlan = matchExplicitAppCommand(command: trimmed, installedApps: installedApps) {
+        if !preferCurrentUI, let appPlan = matchExplicitAppCommand(command: trimmed, installedApps: installedApps) {
             return appPlan
         }
 

@@ -86,6 +86,16 @@ public enum MediaAndWindowEngine {
     // MARK: - In-App Search Prefixes & Guards
 
     private static let inAppSearchRawPrefixes: [String] = [
+        "введи в поиск ",
+        "ввести в поиск ",
+        "введи в поиске ",
+        "вбей в поиск ",
+        "в поиск введи ",
+        "в поиске введи ",
+        "напиши в поиск ",
+        "напиши в поиске ",
+        "type in search ",
+        "enter in search ",
         "search for ",
         "search ",
         "find ",

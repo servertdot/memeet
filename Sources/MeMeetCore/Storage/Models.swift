@@ -875,6 +875,7 @@ public struct VoiceCommandResult: Equatable, Sendable {
     public let referencedMeetings: [String]
     public let usedMeetingsContext: Bool
     public let actionPlan: VoiceActionPlan?
+    public let llmUsage: LLMUsageStats?
 
     public init(
         commandText: String,
@@ -882,7 +883,8 @@ public struct VoiceCommandResult: Equatable, Sendable {
         mode: VoiceCommandOutcomeMode,
         referencedMeetings: [String] = [],
         usedMeetingsContext: Bool = false,
-        actionPlan: VoiceActionPlan? = nil
+        actionPlan: VoiceActionPlan? = nil,
+        llmUsage: LLMUsageStats? = nil
     ) {
         self.commandText = commandText
         self.outputText = outputText
@@ -890,6 +892,7 @@ public struct VoiceCommandResult: Equatable, Sendable {
         self.referencedMeetings = referencedMeetings
         self.usedMeetingsContext = usedMeetingsContext
         self.actionPlan = actionPlan
+        self.llmUsage = llmUsage
     }
 }
 
@@ -1194,6 +1197,7 @@ public struct LiveCommandLogEntry: Identifiable, Equatable, Sendable {
     public let latencyMs: Int
     public let uiElementsCount: Int
     public let uiSampleLabels: [String]
+    public let llmUsage: LLMUsageStats?
 
     public init(
         id: UUID = UUID(),
@@ -1209,7 +1213,8 @@ public struct LiveCommandLogEntry: Identifiable, Equatable, Sendable {
         succeeded: Bool,
         latencyMs: Int = 0,
         uiElementsCount: Int = 0,
-        uiSampleLabels: [String] = []
+        uiSampleLabels: [String] = [],
+        llmUsage: LLMUsageStats? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -1225,6 +1230,7 @@ public struct LiveCommandLogEntry: Identifiable, Equatable, Sendable {
         self.latencyMs = latencyMs
         self.uiElementsCount = uiElementsCount
         self.uiSampleLabels = uiSampleLabels
+        self.llmUsage = llmUsage
     }
 }
 

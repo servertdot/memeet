@@ -212,7 +212,46 @@ struct DeepAXSearchTests {
         #expect(UIInspectorEngine.extractTopBiasingLabels(from: UIInspectionSnapshot(), limit: 10).isEmpty)
     }
 
-    // MARK: - 3. searchFrontmostWindow Guardrails
+    // MARK: - 3. Row-Heading Context Enrichment (Settings Rows: "Thread details: 11 of 16 on")
+
+    @Test("Enriches right-side dropdowns and buttons with left-side row heading while ignoring subtitles and far-left sidebar")
+    func rowHeadingContextEnrichment() {
+        let elements = [
+            InspectableUIElement(id: 1, kind: .popup, label: "Match chat", frame: CGRect(x: 920, y: 120, width: 170, height: 34)),
+            InspectableUIElement(id: 2, kind: .popup, label: "11 of 16 on", frame: CGRect(x: 920, y: 204, width: 170, height: 34)),
+            InspectableUIElement(id: 3, kind: .button, label: "Customize", frame: CGRect(x: 920, y: 288, width: 170, height: 34))
+        ]
+        let staticLabels = [
+            // Far-left sidebar labels on similar Y coordinates (must NOT override settings column headings!)
+            UIInspectorEngine.StaticTextAnchor(text: "Appearance", frame: CGRect(x: 32, y: 124, width: 100, height: 18)),
+            UIInspectorEngine.StaticTextAnchor(text: "General", frame: CGRect(x: 32, y: 208, width: 90, height: 18)),
+            // Settings rows (heading + longer subtitle below)
+            UIInspectorEngine.StaticTextAnchor(text: "HTML preview width", frame: CGRect(x: 300, y: 116, width: 180, height: 20)),
+            UIInspectorEngine.StaticTextAnchor(text: "Let HTML previews in a chat grow wider than its messages.", frame: CGRect(x: 300, y: 140, width: 420, height: 16)),
+            UIInspectorEngine.StaticTextAnchor(text: "Thread details", frame: CGRect(x: 300, y: 200, width: 140, height: 20)),
+            UIInspectorEngine.StaticTextAnchor(text: "Choose what the thread details card shows. On the card, right-click.", frame: CGRect(x: 300, y: 224, width: 460, height: 16)),
+            UIInspectorEngine.StaticTextAnchor(text: "Sidebar thread rows", frame: CGRect(x: 300, y: 284, width: 170, height: 20)),
+            UIInspectorEngine.StaticTextAnchor(text: "Choose what sidebar thread cards show, and where.", frame: CGRect(x: 300, y: 308, width: 380, height: 16))
+        ]
+
+        let enriched = UIInspectorEngine.enrichControlLabelsWithRowHeadings(
+            elements: elements,
+            staticLabels: staticLabels
+        )
+
+        #expect(enriched.map(\.label) == [
+            "HTML preview width: Match chat",
+            "Thread details: 11 of 16 on",
+            "Sidebar thread rows: Customize"
+        ])
+
+        // Verify query-guided ranking immediately finds #2 when searching for "Thread details"
+        let ranked = UIInspectorEngine.rankElementsForQuery(enriched, query: "thread details")
+        #expect(ranked.first?.id == 2)
+        #expect(ranked.first?.label == "Thread details: 11 of 16 on")
+    }
+
+    // MARK: - 4. searchFrontmostWindow Guardrails
 
     @Test("searchFrontmostWindow returns empty snapshot for empty query or non-positive budgets")
     func searchFrontmostWindowGuardrails() {

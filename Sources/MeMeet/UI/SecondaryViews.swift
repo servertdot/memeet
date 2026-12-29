@@ -659,27 +659,6 @@ struct SettingsView: View {
 
             Divider().overlay(MeMeetTheme.border)
 
-            settingsRow(
-                appState.tr("System volume while dictating", ru: "Громкость системы при диктовке"),
-                subtitle: appState.tr(
-                    "Ducks system audio while speaking and restores afterward (100% = off)",
-                    ru: "Приглушает звук на время речи и возвращает обратно (100% — без приглушения)"
-                )
-            ) {
-                HStack(spacing: 10) {
-                    Slider(value: duckVolumeBinding, in: 0...100)
-                        .frame(width: 132)
-                        .controlSize(.small)
-                    Text(duckVolumeLabel)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(appState.dictationDuckVolumePercent >= 100 ? MeMeetTheme.textMuted : MeMeetTheme.textPrimary)
-                        .frame(width: 38, alignment: .trailing)
-                }
-                .fixedSize()
-            }
-
-            Divider().overlay(MeMeetTheme.border)
-
             settingsRow(appState.tr("Show live caption above HUD", ru: "Показывать живой текст над HUD")) {
                 Toggle("", isOn: $appState.showLiveCaptionAboveHUD)
                     .labelsHidden()
@@ -785,6 +764,27 @@ struct SettingsView: View {
                     appState.isRecordingShortcut = recording
                 }
             }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                appState.tr("System volume while dictating", ru: "Громкость системы при диктовке"),
+                subtitle: appState.tr(
+                    "Ducks system audio while speaking and restores afterward (100% = off)",
+                    ru: "Приглушает звук на время речи и возвращает обратно (100% — без приглушения)"
+                )
+            ) {
+                HStack(spacing: 10) {
+                    Slider(value: duckVolumeBinding, in: 0...100)
+                        .frame(width: 132)
+                        .controlSize(.small)
+                    Text(duckVolumeLabel)
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(appState.dictationDuckVolumePercent >= 100 ? MeMeetTheme.textMuted : MeMeetTheme.textPrimary)
+                        .frame(width: 38, alignment: .trailing)
+                }
+                .fixedSize()
+            }
         }
 
         settingsSection(appState.tr("Voice Command (Inline AI)", ru: "Голосовые команды (Inline AI)"), icon: "sparkles") {
@@ -833,8 +833,8 @@ struct SettingsView: View {
             settingsRow(
                 appState.tr("Live Action Mode (Toggle)", ru: "Live-режим команд (Toggle)"),
                 subtitle: appState.tr(
-                    "Separate toggle hotkey for continuous hands-free voice commands (pure action mode, voice Yes/No confirmations, no audio ducking)",
-                    ru: "Отдельный хоткей для непрерывного управления командами голосом (только команды, подтверждение «Да/Нет» голосом, без приглушения звука)"
+                    "Separate toggle hotkey for continuous hands-free voice commands (pure action mode, voice Yes/No confirmations)",
+                    ru: "Отдельный хоткей для непрерывного управления командами голосом (только команды, подтверждение «Да/Нет» голосом)"
                 )
             ) {
                 HotkeyRecorderButton(
@@ -843,6 +843,61 @@ struct SettingsView: View {
                 ) { recording in
                     appState.isRecordingShortcut = recording
                 }
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                appState.tr("Speaker echo cancellation (AEC)", ru: "Эхоподавление динамиков (AEC)"),
+                subtitle: appState.tr(
+                    "Subtracts system audio from the mic in real time via Core Audio Tap so speakers don't trigger false commands",
+                    ru: "Вычитает звук динамиков из микрофона в реальном времени через System Audio Tap, чтобы видео/музыка не мешали командам"
+                )
+            ) {
+                HStack(spacing: 8) {
+                    if appState.isLiveEchoCancellationActive {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(MeMeetTheme.waveformGreen)
+                                .frame(width: 6, height: 6)
+                            Text(appState.tr("Active", ru: "Активно"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(MeMeetTheme.waveformGreen)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(MeMeetTheme.waveformGreen.opacity(0.14)))
+                    }
+
+                    Picker("", selection: $appState.liveActionEchoCancellationMode) {
+                        ForEach(LiveEchoCancellationMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                }
+            }
+
+            Divider().overlay(MeMeetTheme.border)
+
+            settingsRow(
+                appState.tr("System volume in Live Mode", ru: "Громкость системы в Live-режиме"),
+                subtitle: appState.tr(
+                    "Optionally lowers system audio while Live Mode is active and restores afterward (100% = off)",
+                    ru: "Приглушает системный звук на время работы Live-режима и возвращает обратно (100% — без приглушения)"
+                )
+            ) {
+                HStack(spacing: 10) {
+                    Slider(value: liveDuckVolumeBinding, in: 0...100)
+                        .frame(width: 132)
+                        .controlSize(.small)
+                    Text(liveDuckVolumeLabel)
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(appState.liveActionDuckVolumePercent >= 100 ? MeMeetTheme.textMuted : MeMeetTheme.textPrimary)
+                        .frame(width: 38, alignment: .trailing)
+                }
+                .fixedSize()
             }
 
             Divider().overlay(MeMeetTheme.border)
@@ -1456,6 +1511,17 @@ struct SettingsView: View {
 
     private var duckVolumeLabel: String {
         "\(Int(appState.dictationDuckVolumePercent.rounded()))%"
+    }
+
+    private var liveDuckVolumeBinding: Binding<Double> {
+        Binding(
+            get: { appState.liveActionDuckVolumePercent },
+            set: { appState.liveActionDuckVolumePercent = round($0) }
+        )
+    }
+
+    private var liveDuckVolumeLabel: String {
+        "\(Int(appState.liveActionDuckVolumePercent.rounded()))%"
     }
 
     private func presetChip(_ title: String, action: @escaping () -> Void) -> some View {

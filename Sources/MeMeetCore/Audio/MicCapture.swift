@@ -46,6 +46,24 @@ public final class MicCapture: @unchecked Sendable {
     private let fftLog2n: vDSP_Length = 8 // 256-point FFT @ 16 kHz -> 62.5 Hz per bin
     private var fftSetup: FFTSetup?
 
+    private let preprocessorLock = NSLock()
+    private var _audioPreprocessor: (([Float]) -> [Float])?
+
+    /// Optional real-time 16 kHz audio preprocessor (e.g., Live Mode Acoustic Echo Canceller)
+    /// applied before both waveform visualization and ASR streaming.
+    public var audioPreprocessor: (([Float]) -> [Float])? {
+        get {
+            preprocessorLock.lock()
+            defer { preprocessorLock.unlock() }
+            return _audioPreprocessor
+        }
+        set {
+            preprocessorLock.lock()
+            _audioPreprocessor = newValue
+            preprocessorLock.unlock()
+        }
+    }
+
     public var onAudioChunk: (([Float]) -> Void)?
     public var onWaveformBars: (([Float]) -> Void)?
 
@@ -173,7 +191,14 @@ public final class MicCapture: @unchecked Sendable {
             }
 
             let count = Int(outBuffer.frameLength)
-            let samples = Array(UnsafeBufferPointer(start: chData, count: count))
+            let rawSamples = Array(UnsafeBufferPointer(start: chData, count: count))
+            let samples: [Float]
+            if let processor = self.audioPreprocessor {
+                samples = processor(rawSamples)
+                guard !samples.isEmpty else { return }
+            } else {
+                samples = rawSamples
+            }
             self.emitWaveform(samples: samples)
             self.onAudioChunk?(samples)
         }

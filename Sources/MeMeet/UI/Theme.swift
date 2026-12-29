@@ -97,7 +97,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     func title(for language: AppLanguage) -> String {
         switch self {
         case .general: return L10n.tr("General", ru: "Общие", language: language)
-        case .hotkeys: return L10n.tr("Hotkeys", ru: "Горячие клавиши", language: language)
+        case .hotkeys: return L10n.tr("Dictation & Commands", ru: "Диктовка и команды", language: language)
         case .ai: return L10n.tr("AI & Models", ru: "AI и модели", language: language)
         case .permissions: return L10n.tr("Permissions", ru: "Права macOS", language: language)
         }
@@ -110,7 +110,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .general: return "macwindow"
-        case .hotkeys: return "keyboard"
+        case .hotkeys: return "waveform.and.mic"
         case .ai: return "brain"
         case .permissions: return "lock.shield"
         }

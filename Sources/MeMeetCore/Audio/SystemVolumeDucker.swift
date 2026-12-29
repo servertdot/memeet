@@ -40,6 +40,36 @@ public final class SystemVolumeDucker: @unchecked Sendable {
         }
     }
 
+    /// Updates the ducked volume dynamically while already ducked without losing the original `savedVolume`.
+    /// If not currently ducked, initiates ducking via `duck(to:)`.
+    public func updateDuckLevel(to targetLevel: Float) {
+        let clampedTarget = max(0.0, min(1.0, targetLevel))
+        lock.lock()
+        if !isDucked {
+            lock.unlock()
+            duck(to: clampedTarget)
+            return
+        }
+        defer { lock.unlock() }
+        let targetDevice = savedDeviceID != kAudioObjectUnknown
+            ? savedDeviceID
+            : (Self.defaultOutputDeviceID() ?? kAudioObjectUnknown)
+        guard targetDevice != kAudioObjectUnknown else { return }
+        let effectiveLevel = min(savedVolume, clampedTarget)
+        _ = Self.setVolume(effectiveLevel, deviceID: targetDevice)
+    }
+
+    /// Clears any saved pre-duck volume without altering the current volume.
+    /// Call when the user explicitly sets/adjusts system volume by voice during Live Mode
+    /// so exiting Live Mode preserves their requested volume instead of reverting it.
+    public func abandonSavedRestore() {
+        lock.lock()
+        defer { lock.unlock() }
+        isDucked = false
+        savedDeviceID = kAudioObjectUnknown
+        savedVolume = 0
+    }
+
     /// Restores the volume saved prior to `duck(to:)`. Safe to call multiple times.
     public func restore() {
         lock.lock()

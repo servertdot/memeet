@@ -230,11 +230,11 @@ public enum UIInspectorEngine {
 
     // MARK: - Capture Active Window & Menu Bar
 
-    /// Inspects the frontmost application's visible window controls + menu bar items within a strict time budget (~75 ms).
+    /// Inspects the frontmost application's visible window controls + menu bar items within a strict time budget (~120 ms).
     public static func captureFrontmostWindow(
-        maxWindowElements: Int = 75,
-        maxMenuItems: Int = 65,
-        timeBudgetMs: Double = 75
+        maxWindowElements: Int = 100,
+        maxMenuItems: Int = 28,
+        timeBudgetMs: Double = 120
     ) -> UIInspectionSnapshot {
         guard SmartContextReader.isAccessibilityTrusted(prompt: false),
               let app = NSWorkspace.shared.frontmostApplication else {
@@ -269,6 +269,7 @@ public enum UIInspectorEngine {
         var foundFocused = false
 
         var windowTitle = ""
+        var visibleStaticLabels: [StaticTextAnchor] = []
         if let focusedWindow = copyAXElement(appElement, attribute: kAXFocusedWindowAttribute) {
             windowTitle = copyString(focusedWindow, attribute: kAXTitleAttribute) ?? ""
             let windowFrame = readFrame(of: focusedWindow)
@@ -278,13 +279,21 @@ public enum UIInspectorEngine {
                 windowFrame: windowFrame,
                 focusedElement: focusedElement,
                 maxElements: maxWindowElements,
-                maxVisitedNodes: 850,
+                maxVisitedNodes: 2600,
                 deadline: deadline,
                 collected: &collected,
                 liveMap: &liveMap,
+                staticLabels: &visibleStaticLabels,
                 nextId: &nextId,
                 seenKeys: &seenKeys,
                 foundFocused: &foundFocused
+            )
+        }
+
+        if !visibleStaticLabels.isEmpty && !collected.isEmpty {
+            collected = Self.enrichControlLabelsWithRowHeadings(
+                elements: collected,
+                staticLabels: visibleStaticLabels
             )
         }
 
@@ -343,6 +352,104 @@ public enum UIInspectorEngine {
         let tier: PartialMatchTier
         let score: Double
         let order: Int
+    }
+
+    public struct StaticTextAnchor: Equatable, Sendable {
+        public let text: String
+        public let frame: CGRect
+
+        public init(text: String, frame: CGRect) {
+            self.text = text
+            self.frame = frame
+        }
+    }
+
+    /// Enriches generic/value-only settings controls (e.g., `[popup] 11 of 16 on`, `[button] Customize`,
+    /// `[checkbox] Off`) with the primary heading label sitting to their left on the same horizontal row
+    /// (e.g., `"Thread details: 11 of 16 on"`, `"Sidebar thread rows: Customize"`).
+    /// Pure in-memory geometry pass (< 0.1 ms, zero extra AX calls).
+    public static func enrichControlLabelsWithRowHeadings(
+        elements: [InspectableUIElement],
+        staticLabels: [StaticTextAnchor]
+    ) -> [InspectableUIElement] {
+        guard !elements.isEmpty, !staticLabels.isEmpty else { return elements }
+
+        let usableLabels = staticLabels.filter { anchor in
+            let t = anchor.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.count >= 2 && t.count <= 70 && anchor.frame.width >= 8 && anchor.frame.height >= 6 && anchor.frame.height <= 52
+        }
+        guard !usableLabels.isEmpty else { return elements }
+
+        return elements.map { el in
+            guard el.kind == .popup || el.kind == .checkbox || el.kind == .button || el.kind == .textField,
+                  let elFrame = el.frame,
+                  elFrame.height >= 12, elFrame.height <= 68 else {
+                return el
+            }
+
+            guard let heading = findRowHeading(for: elFrame, in: usableLabels) else {
+                return el
+            }
+
+            let normHeading = PartialMatchResolver.normalize(heading)
+            let normExisting = PartialMatchResolver.normalize(el.label)
+            guard !normHeading.isEmpty else { return el }
+            if normExisting.contains(normHeading) || normHeading == normExisting {
+                return el
+            }
+
+            let combined = el.label.isEmpty ? heading : clampLabel("\(heading): \(el.label)")
+            return InspectableUIElement(
+                id: el.id,
+                kind: el.kind,
+                label: combined,
+                menuPath: el.menuPath,
+                frame: el.frame,
+                isSensitive: el.isSensitive || isSensitiveLabel(heading),
+                isFocused: el.isFocused
+            )
+        }
+    }
+
+    private static func findRowHeading(
+        for controlFrame: CGRect,
+        in labels: [StaticTextAnchor]
+    ) -> String? {
+        // 1. Collect labels strictly to the left of the control within the same horizontal row band.
+        let candidates = labels.filter { lbl in
+            let f = lbl.frame
+            guard f.maxX <= controlFrame.minX + 16,
+                  f.minX < controlFrame.minX - 18,
+                  (controlFrame.minX - f.maxX) <= 920 else {
+                return false
+            }
+            guard f.minY >= controlFrame.minY - 28,
+                  f.maxY <= controlFrame.maxY + 24,
+                  abs(f.midY - controlFrame.midY) <= 30 else {
+                return false
+            }
+            return true
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        // 2. Prefer concise headings (<= 46 chars) over long multi-word descriptions if any concise label exists.
+        let concise = candidates.filter { $0.text.count <= 46 }
+        let pool = concise.isEmpty ? candidates : concise
+
+        // 3. Pick the rightmost text column (closest to the control horizontally, ignoring far-left sidebar text).
+        let rightmostMinX = pool.map(\.frame.minX).max() ?? 0
+        let sameColumn = pool.filter { abs($0.frame.minX - rightmostMinX) <= 28 }
+
+        // 4. Within that row column, pick the topmost label (smallest minY -> title above subtitle).
+        guard let best = sameColumn.min(by: { lhs, rhs in
+            if abs(lhs.frame.minY - rhs.frame.minY) > 3 {
+                return lhs.frame.minY < rhs.frame.minY
+            }
+            return lhs.text.count < rhs.text.count
+        }) else {
+            return nil
+        }
+        return best.text
     }
 
     /// Performs a deeper query-guided BFS over the frontmost app's focused window and full menu bar
@@ -406,6 +513,8 @@ public enum UIInspectorEngine {
         var bestByKey: [String: LiveScoredCandidate] = [:]
         var nextOrder = 0
         var foundFocused = false
+        var deepRawControls: [(InspectableUIElement, AXUIElement)] = []
+        var deepStaticLabels: [StaticTextAnchor] = []
 
         func recordCandidate(
             _ kind: UIElementKind,
@@ -474,6 +583,8 @@ public enum UIInspectorEngine {
                     maxVisitedNodes: maxVisitedNodes,
                     deadline: totalDeadline,
                     foundFocused: &foundFocused,
+                    rawControls: &deepRawControls,
+                    staticLabels: &deepStaticLabels,
                     onCandidate: recordCandidate
                 )
             }
@@ -487,6 +598,8 @@ public enum UIInspectorEngine {
                     maxVisitedNodes: maxVisitedNodes,
                     deadline: windowDeadline,
                     foundFocused: &foundFocused,
+                    rawControls: &deepRawControls,
+                    staticLabels: &deepStaticLabels,
                     onCandidate: recordCandidate
                 )
             }
@@ -495,6 +608,26 @@ public enum UIInspectorEngine {
                 deadline: totalDeadline,
                 onCandidate: recordCandidate
             )
+        }
+
+        // Enrich deep-discovered controls with left-side row headings (e.g. "Thread details: 11 of 16 on")
+        // so query-guided search matches controls by their setting title even when the button shows a value.
+        if !deepRawControls.isEmpty && !deepStaticLabels.isEmpty {
+            let enriched = Self.enrichControlLabelsWithRowHeadings(
+                elements: deepRawControls.map(\.0),
+                staticLabels: deepStaticLabels
+            )
+            for (idx, el) in enriched.enumerated() where el.label != deepRawControls[idx].0.label {
+                recordCandidate(
+                    el.kind,
+                    el.label,
+                    el.menuPath,
+                    el.frame,
+                    el.isSensitive,
+                    el.isFocused,
+                    deepRawControls[idx].1
+                )
+            }
         }
 
         // Also check the focused editable input if it wasn't visited during BFS (never secure fields)
@@ -1022,6 +1155,7 @@ public enum UIInspectorEngine {
         deadline: CFAbsoluteTime,
         collected: inout [InspectableUIElement],
         liveMap: inout [Int: AXUIElement],
+        staticLabels: inout [StaticTextAnchor],
         nextId: inout Int,
         seenKeys: inout Set<String>,
         foundFocused: inout Bool
@@ -1031,7 +1165,7 @@ public enum UIInspectorEngine {
         var visited = 0
         var rowCount = 0
         let maxRows = 20
-        let maxDepth = 14
+        let maxDepth = 24
 
         while head < queue.count && visited < maxVisitedNodes && collected.count < maxElements {
             if visited % 24 == 0 && CFAbsoluteTimeGetCurrent() > deadline {
@@ -1066,7 +1200,7 @@ public enum UIInspectorEngine {
 
             let isFocused = isSameAXElement(current.element, focusedElement)
 
-            if let kind = mapInteractiveKind(role: role, subrole: subrole, inTabGroup: isTabGroup) {
+            if let kind = mapInteractiveKind(element: current.element, role: role, subrole: subrole, inTabGroup: isTabGroup) {
                 if kind == .row {
                     // Cap visible rows so chat/mail/file lists appear clearly without crowding out buttons
                     if rowCount >= maxRows {
@@ -1128,19 +1262,49 @@ public enum UIInspectorEngine {
                         }
                     }
                     // Don't descend into leaf controls (saves huge time on web buttons/inputs with nested spans)
-                    if kind == .button || kind == .link || kind == .checkbox || kind == .tab || kind == .textField {
+                    if kind == .button || kind == .link || kind == .checkbox || kind == .tab || kind == .textField || kind == .popup {
                         continue
                     }
                 }
-            } else if (role == "AXGroup" || role == (kAXStaticTextRole as String) || role == "AXImage"),
+            } else if role == (kAXStaticTextRole as String) || role == "AXHeading",
                       let elFrame = frame,
-                      elFrame.width >= 8, elFrame.width <= 520,
-                      elFrame.height >= 8, elFrame.height <= 110,
+                      elFrame.width >= 8, elFrame.height >= 6, elFrame.height <= 52 {
+                if staticLabels.count < 160,
+                   let text = extractDirectCompactLabel(of: current.element),
+                   text.count >= 2 && text.count <= 70 {
+                    staticLabels.append(StaticTextAnchor(text: text, frame: elFrame))
+                }
+                if elFrame.width <= 520,
+                   isEnabled(current.element),
+                   let label = extractDirectCompactLabel(of: current.element),
+                   supportsPressAction(current.element) {
+                    let dedupKey = isFocused
+                        ? "button|\(label.lowercased())|focused"
+                        : "button|\(label.lowercased())"
+                    if seenKeys.insert(dedupKey).inserted {
+                        let id = nextId
+                        nextId += 1
+                        if isFocused { foundFocused = true }
+                        collected.append(InspectableUIElement(
+                            id: id,
+                            kind: .button,
+                            label: label,
+                            frame: elFrame,
+                            isSensitive: isSensitiveLabel(label),
+                            isFocused: isFocused
+                        ))
+                        liveMap[id] = current.element
+                    }
+                }
+            } else if (role == "AXGroup" || role == "AXImage"),
+                      let elFrame = frame,
+                      elFrame.width >= 8, elFrame.width <= 560,
+                      elFrame.height >= 8, elFrame.height <= 120,
                       isEnabled(current.element),
-                      let label = extractDirectCompactLabel(of: current.element),
-                      supportsPressAction(current.element) {
-                // Electron / CEF apps (e.g. Spotify, Discord, Slack) often expose clickable cards,
-                // sidebar playlists, and icon controls as AXGroup/AXStaticText with AXPress.
+                      supportsPressAction(current.element),
+                      let label = extractClickableContainerLabel(of: current.element, role: role) {
+                // Electron / CEF apps (e.g. T3 Code settings search results, Spotify, Discord, Slack)
+                // expose clickable rows/cards as AXGroup with text inside child AXStaticText nodes.
                 let dedupKey = isFocused
                     ? "button|\(label.lowercased())|focused"
                     : "button|\(label.lowercased())"
@@ -1162,21 +1326,37 @@ public enum UIInspectorEngine {
 
             guard current.depth < maxDepth else { continue }
             if let children = copyChildren(of: current.element) {
-                let cap = role == "AXWebArea" ? 120 : 60
-                for child in children.prefix(cap) {
-                    queue.append((child, current.depth + 1, isTabGroup))
+                let cap = role == "AXWebArea" ? 160 : 80
+                let isModalDialog = role == "AXSheet"
+                    || subrole == "AXApplicationDialog"
+                    || subrole == "AXDialog"
+                if isModalDialog {
+                    // Prioritize modal/dialog children ahead of background page elements so React portals
+                    // (e.g., Settings dialogs appended to document.body) are captured before the time budget expires.
+                    let prioritized = children.prefix(cap).map { ($0, current.depth + 1, isTabGroup) }
+                    queue.insert(contentsOf: prioritized, at: head)
+                } else {
+                    for child in children.prefix(cap) {
+                        queue.append((child, current.depth + 1, isTabGroup))
+                    }
                 }
             }
         }
     }
 
-    private static func mapInteractiveKind(role: String, subrole: String, inTabGroup: Bool) -> UIElementKind? {
+    private static func mapInteractiveKind(
+        element: AXUIElement,
+        role: String,
+        subrole: String,
+        inTabGroup: Bool
+    ) -> UIElementKind? {
         if subrole == (kAXSecureTextFieldSubrole as String) || role == "AXSecureTextField" {
             return nil
         }
         switch role {
         case kAXButtonRole:
             if subrole == "AXTabButton" { return .tab }
+            if subrole == "AXPopUpButton" { return .popup }
             return .button
         case "AXLink":
             return .link
@@ -1188,7 +1368,17 @@ public enum UIInspectorEngine {
             return .checkbox
         case kAXPopUpButtonRole, kAXMenuButtonRole:
             return .popup
-        case kAXTextFieldRole, "AXSearchField", kAXTextAreaRole, kAXComboBoxRole:
+        case kAXComboBoxRole:
+            // React/Radix/Base UI <Select> triggers use role="combobox" (non-editable dropdowns!)
+            // Classify non-editable AXComboBox as .popup so child span text ("11 of 16 on") is extracted cleanly.
+            var editableRef: CFTypeRef?
+            let isWebEditable = (AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editableRef) == .success)
+                && ((editableRef as? Bool) == true)
+            var valueSettable = DarwinBoolean(false)
+            let canSetValue = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &valueSettable) == .success
+                && valueSettable.boolValue
+            return (isWebEditable || canSetValue) ? .textField : .popup
+        case kAXTextFieldRole, "AXSearchField", kAXTextAreaRole:
             return .textField
         case kAXRowRole, "AXCell", "AXOutlineRow":
             return .row
@@ -1196,6 +1386,27 @@ public enum UIInspectorEngine {
             return nil
         }
     }
+
+    /// Boilerplate macOS system/debug menu submenus & items that waste LLM prompt tokens
+    /// and cause accidental partial matches (e.g. Services → Activity Monitor, Window → Move & Resize → Right).
+    private static let noisyMenuItemTitles: Set<String> = [
+        "services",
+        "hide others",
+        "show all",
+        "start dictation",
+        "start dictation…",
+        "emoji & symbols",
+        "move & resize",
+        "speech",
+        "substitutions",
+        "transformations",
+        "spelling and grammar",
+        "autofill",
+        "activity monitor",
+        "allocations & leaks",
+        "file activity",
+        "system trace"
+    ]
 
     private static func collectMenuBarItems(
         appElement: AXUIElement,
@@ -1231,6 +1442,10 @@ public enum UIInspectorEngine {
                     guard isEnabled(item) else { continue }
                     let itemTitle = (copyString(item, attribute: kAXTitleAttribute) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !itemTitle.isEmpty, itemTitle != "—" else { continue }
+                    let lowerItemTitle = itemTitle.lowercased()
+                    if Self.noisyMenuItemTitles.contains(lowerItemTitle) || lowerItemTitle.hasPrefix("about ") || lowerItemTitle.hasPrefix("hide ") {
+                        continue
+                    }
 
                     // If this item opens a submenu, inspect 1 level deep (e.g. Playback → Repeat → Track)
                     if let subContainers = copyChildren(of: item), !subContainers.isEmpty {
@@ -1297,6 +1512,8 @@ public enum UIInspectorEngine {
         maxVisitedNodes: Int,
         deadline: CFAbsoluteTime,
         foundFocused: inout Bool,
+        rawControls: inout [(InspectableUIElement, AXUIElement)],
+        staticLabels: inout [StaticTextAnchor],
         onCandidate: (UIElementKind, String, [String], CGRect?, Bool, Bool, AXUIElement) -> Void
     ) {
         var queue: [(element: AXUIElement, depth: Int, inTabGroup: Bool)] = [(root, 0, false)]
@@ -1338,7 +1555,7 @@ public enum UIInspectorEngine {
 
             let isFocused = isSameAXElement(current.element, focusedElement)
 
-            if let kind = mapInteractiveKind(role: role, subrole: subrole, inTabGroup: isTabGroup) {
+            if let kind = mapInteractiveKind(element: current.element, role: role, subrole: subrole, inTabGroup: isTabGroup) {
                 if kind == .row {
                     if frame == nil || (frame?.height ?? 0) <= 260 {
                         let isVisibleSize = (frame == nil) || ((frame?.width ?? 0) >= 2 && (frame?.height ?? 0) >= 2)
@@ -1364,15 +1581,50 @@ public enum UIInspectorEngine {
                             if isFocused { foundFocused = true }
                             let sensitive = kind == .textField ? false : isSensitiveLabel(label)
                             onCandidate(kind, label, [], frame, sensitive, isFocused, current.element)
+                            if rawControls.count < 180 {
+                                rawControls.append((
+                                    InspectableUIElement(
+                                        id: 0,
+                                        kind: kind,
+                                        label: label,
+                                        frame: frame,
+                                        isSensitive: sensitive,
+                                        isFocused: isFocused
+                                    ),
+                                    current.element
+                                ))
+                            }
                         }
                     }
 
                     // Don't descend into leaf controls
-                    if kind == .button || kind == .link || kind == .checkbox || kind == .tab || kind == .textField {
+                    if kind == .button || kind == .link || kind == .checkbox || kind == .tab || kind == .textField || kind == .popup {
                         continue
                     }
                 }
-            } else if role == "AXGroup" || role == (kAXStaticTextRole as String) || role == "AXImage" {
+            } else if role == (kAXStaticTextRole as String) || role == "AXHeading" {
+                if let elFrame = frame,
+                   elFrame.width >= 8, elFrame.height >= 6, elFrame.height <= 52,
+                   staticLabels.count < 220,
+                   let text = extractDirectCompactLabel(of: current.element),
+                   text.count >= 2 && text.count <= 70 {
+                    staticLabels.append(StaticTextAnchor(text: text, frame: elFrame))
+                }
+                let isCompactVisible: Bool
+                if let elFrame = frame {
+                    isCompactVisible = elFrame.width >= 8 && elFrame.width <= 560
+                        && elFrame.height >= 8 && elFrame.height <= 120
+                } else {
+                    isCompactVisible = false
+                }
+                if isCompactVisible,
+                   isEnabled(current.element),
+                   supportsPressAction(current.element),
+                   let label = extractClickableContainerLabel(of: current.element, role: role) {
+                    if isFocused { foundFocused = true }
+                    onCandidate(.button, label, [], frame, isSensitiveLabel(label), isFocused, current.element)
+                }
+            } else if role == "AXGroup" || role == "AXImage" {
                 let isCompactVisible: Bool
                 if let elFrame = frame {
                     isCompactVisible = elFrame.width >= 8 && elFrame.width <= 560

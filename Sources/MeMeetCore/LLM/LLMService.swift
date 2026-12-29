@@ -588,7 +588,7 @@ public final class LLMService: @unchecked Sendable {
         let canFetchMore = fetchMeetingById != nil && !meetingCatalog.isEmpty
         let enableActions = config.voiceCommandEnableActions || isLiveActionMode
 
-        let firstSystem = buildVoiceCommandSystemPrompt(
+        let firstBlocks = buildVoiceCommandSystemBlocks(
             outcomeMode: outcomeMode,
             dictionaryTerms: dictionaryTerms,
             meetingContexts: loadedContexts,
@@ -603,17 +603,24 @@ public final class LLMService: @unchecked Sendable {
             isLiveActionMode: isLiveActionMode
         )
         let userPrompt = buildVoiceCommandUserPrompt(command: cleanCommand, context: context)
+        let cacheOpts = PromptCacheOptions(
+            cacheKey: isLiveActionMode ? "memeet-live-voice-cmd" : "memeet-voice-cmd",
+            cacheConversationTail: false
+        )
 
-        var reply = try await complete(
+        let firstResp = try await completeTurnsWithUsage(
             mode: mode,
             config: config,
             apiKey: apiKey,
-            systemPrompt: firstSystem,
-            userPrompt: userPrompt,
+            systemBlocks: firstBlocks,
+            turns: [(role: "user", content: userPrompt)],
             temperature: 0.25,
             maxTokens: 1024,
+            cacheOptions: cacheOpts,
             disableThinking: true
         )
+        var reply = firstResp.text
+        var totalUsage = firstResp.usage
 
         // Optional 2nd pass if the model realized it needs full details of a listed recent meeting
         if canFetchMore,
@@ -623,7 +630,7 @@ public final class LLMService: @unchecked Sendable {
             onStatusUpdate?(L10n.tr("Reading meeting…", ru: "Читаю созвон…"))
             loadedContexts.insert(fetched, at: 0)
 
-            let secondSystem = buildVoiceCommandSystemPrompt(
+            let secondBlocks = buildVoiceCommandSystemBlocks(
                 outcomeMode: outcomeMode,
                 dictionaryTerms: dictionaryTerms,
                 meetingContexts: loadedContexts,
@@ -637,16 +644,28 @@ public final class LLMService: @unchecked Sendable {
                 liveSessionHistory: liveSessionHistory,
                 isLiveActionMode: isLiveActionMode
             )
-            reply = try await complete(
+            let secondResp = try await completeTurnsWithUsage(
                 mode: mode,
                 config: config,
                 apiKey: apiKey,
-                systemPrompt: secondSystem,
-                userPrompt: userPrompt,
+                systemBlocks: secondBlocks,
+                turns: [(role: "user", content: userPrompt)],
                 temperature: 0.25,
                 maxTokens: 1024,
+                cacheOptions: cacheOpts,
                 disableThinking: true
             )
+            reply = secondResp.text
+            if let u1 = totalUsage, let u2 = secondResp.usage {
+                totalUsage = LLMUsageStats(
+                    inputTokens: u1.inputTokens + u2.inputTokens,
+                    outputTokens: u1.outputTokens + u2.outputTokens,
+                    cachedInputTokens: u1.cachedInputTokens + u2.cachedInputTokens,
+                    cacheWriteTokens: u1.cacheWriteTokens + u2.cacheWriteTokens
+                )
+            } else {
+                totalUsage = secondResp.usage ?? totalUsage
+            }
         }
 
         let cleanedOutput = reply.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -667,7 +686,8 @@ public final class LLMService: @unchecked Sendable {
                 mode: .action,
                 referencedMeetings: loadedContexts.map(\.title),
                 usedMeetingsContext: !loadedContexts.isEmpty,
-                actionPlan: plan
+                actionPlan: plan,
+                llmUsage: totalUsage
             )
         }
 
@@ -676,11 +696,16 @@ public final class LLMService: @unchecked Sendable {
             outputText: cleanedOutput,
             mode: isLiveActionMode ? .answerCard : outcomeMode,
             referencedMeetings: loadedContexts.map(\.title),
-            usedMeetingsContext: !loadedContexts.isEmpty
+            usedMeetingsContext: !loadedContexts.isEmpty,
+            llmUsage: totalUsage
         )
     }
 
-    private func buildVoiceCommandSystemPrompt(
+    /// Builds prefix-stable system prompt blocks for Voice Command & Live Action Mode:
+    /// - Block 1 (`cacheable: true`): static instructions, personal dictionary, built-in/Shortcuts/MCP tool schemas
+    ///   (no changing timestamps or per-window UI lists so prompt caches stay hot across turns).
+    /// - Block 2 (`cacheable: false`): dynamic timestamp, active window UI elements, session history, and meetings.
+    private func buildVoiceCommandSystemBlocks(
         outcomeMode: VoiceCommandOutcomeMode,
         dictionaryTerms: [String],
         meetingContexts: [RetrievedMeetingContext],
@@ -693,7 +718,7 @@ public final class LLMService: @unchecked Sendable {
         referenceDate: Date,
         liveSessionHistory: [LiveActionHistoryEntry] = [],
         isLiveActionMode: Bool = false
-    ) -> String {
+    ) -> [SystemPromptBlock] {
         let modeInstruction: String
         if isLiveActionMode {
             modeInstruction = """
@@ -702,7 +727,7 @@ public final class LLMService: @unchecked Sendable {
             Rules:
             1. Every spoken utterance is an actionable macOS command or a follow-up to the LIVE ACTION SESSION HISTORY below — NEVER treat the utterance as raw dictation replacement/paste.
             2. Prefer returning a single [[ACTION]] block that executes the requested command directly.
-            3. Only type or insert text via `type_text` when the user explicitly asks to write, type, enter, or add text (e.g. "напиши ...", "введи ...", "добавь ...", "type ...", "write ...").
+            3. Only type or insert text via `type_text` (always with a non-empty "text" string) when the user explicitly asks to write, type, enter, or add text (e.g. "напиши ...", "введи ...", "добавь ...", "type ...", "write ..."). NEVER use `type_text` when the user asks to click/select/choose an item ("выбери ...", "нажми ...", "select ...").
             4. Only return plain answer text (floating answer card, without [[ACTION]]) if the user explicitly asks an informational question (e.g. about a recorded meeting) that has no macOS action.
             """
         } else {
@@ -735,7 +760,7 @@ public final class LLMService: @unchecked Sendable {
         }
 
         let factRuleIndex = isLiveActionMode ? "5." : "4."
-        var system = """
+        var staticBlock = """
         You are MeMeet Voice Command — an ultra-fast inline AI assistant on macOS invoked by voice.
         \(modeInstruction)
         \(factRuleIndex) Rely strictly on facts from the provided selection, session history, and recorded meetings. Never fabricate decisions, dates, or quotes.
@@ -743,22 +768,32 @@ public final class LLMService: @unchecked Sendable {
 
         let dictList = dictionaryTerms.prefix(35).joined(separator: ", ")
         if !dictList.isEmpty {
-            system += "\nUser personal dictionary (prefer exact spelling): \(dictList)"
+            staticBlock += "\nUser personal dictionary (prefer exact spelling): \(dictList)"
         }
 
         if enableActions {
-            let toolsBlock = VoiceActionEngine.buildToolsPromptSection(
+            let staticTools = VoiceActionEngine.buildStaticToolsPromptSection(
                 shortcuts: availableShortcuts,
                 mcpTools: availableMCPTools,
+                includeUITools: true
+            )
+            staticBlock += "\n\n\(staticTools)"
+        }
+
+        var dynamicParts: [String] = []
+        if enableActions {
+            let dynamicTools = VoiceActionEngine.buildDynamicToolsContextSection(
                 uiSnapshot: uiSnapshot,
                 referenceDate: referenceDate
             )
-            system += "\n\n\(toolsBlock)"
+            if !dynamicTools.isEmpty {
+                dynamicParts.append(dynamicTools)
+            }
         }
 
         let liveHistoryBlock = Self.formatLiveSessionHistory(liveSessionHistory)
         if !liveHistoryBlock.isEmpty {
-            system += "\n\n\(liveHistoryBlock)"
+            dynamicParts.append(liveHistoryBlock)
         }
 
         let meetingBlock = MeetingContextRetriever.formatForPrompt(
@@ -767,13 +802,20 @@ public final class LLMService: @unchecked Sendable {
             referenceDate: referenceDate
         )
         if !meetingBlock.isEmpty {
-            system += "\n\n\(meetingBlock)"
+            var block = meetingBlock
             if allowFetchDirective {
-                system += "\nIf and ONLY if you need details from one of the unlisted meetings in OTHER RECENT MEETINGS above to answer accurately (or before executing an action that needs meeting details), respond with ONLY `[[FETCH_MEETING: id]]` and nothing else."
+                block += "\nIf and ONLY if you need details from one of the unlisted meetings in OTHER RECENT MEETINGS above to answer accurately (or before executing an action that needs meeting details), respond with ONLY `[[FETCH_MEETING: id]]` and nothing else."
             }
+            dynamicParts.append(block)
         }
 
-        return system
+        var blocks: [SystemPromptBlock] = [
+            SystemPromptBlock(text: staticBlock, cacheable: true)
+        ]
+        if !dynamicParts.isEmpty {
+            blocks.append(SystemPromptBlock(text: dynamicParts.joined(separator: "\n\n"), cacheable: false))
+        }
+        return blocks
     }
 
     private func buildVoiceCommandUserPrompt(command: String, context: SmartContextSnapshot) -> String {

@@ -262,6 +262,157 @@ struct HoldUIElementTests {
         #expect(plan?.risk == .low)
         #expect(plan?.iconName == "hand.tap.fill")
     }
+
+    @Test("Conversational lead-in stripping, 'таб', 'статистика', current-app scope, and 'пока' exit work offline")
+    func testOfflineRoutingSavingsFromRealLog() {
+        // 1. Conversational lead-ins + "в текущем приложении" scope flag
+        let s1 = PartialMatchResolver.stripConversationalLeadIns("Ага, нажми кнопку «Обновить».")
+        #expect(s1.cleaned == "нажми кнопку обновить")
+        #expect(s1.preferCurrentAppUI == false)
+
+        let s2 = PartialMatchResolver.stripConversationalLeadIns("В текущем приложении открой настройки.")
+        #expect(s2.cleaned == "открой настройки")
+        #expect(s2.preferCurrentAppUI == true)
+
+        let s3 = PartialMatchResolver.stripConversationalLeadIns("Я понял, спасибо, закрой настройки.")
+        #expect(s3.cleaned == "закрой настройки")
+
+        // Safety: negations and conditional location phrases must NEVER be stripped before local routing
+        let neg1 = PartialMatchResolver.stripConversationalLeadIns("Нет, не удаляй")
+        #expect(neg1.cleaned == "Нет, не удаляй")
+        let neg2 = PartialMatchResolver.stripConversationalLeadIns("Не закрывай")
+        #expect(neg2.cleaned == "Не закрывай")
+        let neg3 = PartialMatchResolver.stripConversationalLeadIns("No, don't delete")
+        #expect(neg3.cleaned == "No, don't delete")
+        let loc1 = PartialMatchResolver.stripConversationalLeadIns("В настройках включи тёмную тему")
+        #expect(loc1.cleaned == "В настройках включи тёмную тему")
+        #expect(loc1.preferCurrentAppUI == false)
+
+        // 2. Real T3 Code UI snapshot -> commands that previously hit LLM now resolve locally
+        let t3Snap = UIInspectionSnapshot(
+            appName: "T3 Code (Nightly)",
+            appBundleId: "com.t3tools.t3code",
+            elements: [
+                InspectableUIElement(id: 1, kind: .button, label: "Settings"),
+                InspectableUIElement(id: 2, kind: .button, label: "Usage"),
+                InspectableUIElement(id: 3, kind: .button, label: "Refresh limits"),
+                InspectableUIElement(id: 4, kind: .tab, label: "Usage: Cost")
+            ]
+        )
+        let installedApps = [InstalledAppInfo(name: "System Settings", bundlePath: "/System/Applications/System Settings.app")]
+
+        // "В текущем приложении открой настройки." -> clicks in-app Settings instead of launching System Settings
+        let settingsPlan = PartialMatchResolver.matchOrSuggestAction(
+            command: "В текущем приложении открой настройки.",
+            installedApps: installedApps,
+            uiSnapshot: t3Snap
+        )
+        #expect(settingsPlan?.tool == "click_ui_element")
+        #expect(settingsPlan?.summary.contains("Settings") == true)
+
+        // Negated destructive command must NEVER accidentally match a "Delete" / "Close" button locally
+        let dangerSnap = UIInspectionSnapshot(
+            appName: "Demo",
+            elements: [
+                InspectableUIElement(id: 1, kind: .button, label: "Delete"),
+                InspectableUIElement(id: 2, kind: .button, label: "Close")
+            ]
+        )
+        #expect(PartialMatchResolver.matchOrSuggestAction(command: "Нет, не удаляй", installedApps: [], uiSnapshot: dangerSnap) == nil)
+        #expect(PartialMatchResolver.matchOrSuggestAction(command: "Не закрывай", installedApps: [], uiSnapshot: dangerSnap) == nil)
+
+        // "Ага, нажми кнопку «Обновить»." -> matches Refresh limits offline
+        let refreshPlan = PartialMatchResolver.matchOrSuggestAction(
+            command: "Ага, нажми кнопку «Обновить».",
+            installedApps: installedApps,
+            uiSnapshot: t3Snap
+        )
+        #expect(refreshPlan?.tool == "click_ui_element")
+        #expect(refreshPlan?.partialMatch?.matchedTarget == "Refresh limits" || refreshPlan?.summary.contains("Refresh limits") == true)
+
+        // "Перейди на таб-кост." -> matches Usage: Cost offline
+        let costPlan = PartialMatchResolver.matchOrSuggestAction(
+            command: "Перейди на таб-кост.",
+            installedApps: installedApps,
+            uiSnapshot: t3Snap
+        )
+        #expect(costPlan?.tool == "click_ui_element")
+        #expect(costPlan?.partialMatch?.matchedTarget == "Usage: Cost" || costPlan?.summary.contains("Usage: Cost") == true)
+
+        // "Нажми на иконку со статистикой." -> matches Usage offline via synonym
+        let usagePlan = PartialMatchResolver.matchOrSuggestAction(
+            command: "Нажми на иконку статистику",
+            installedApps: installedApps,
+            uiSnapshot: t3Snap
+        )
+        #expect(usagePlan?.tool == "click_ui_element")
+        #expect(usagePlan?.summary.contains("Usage") == true)
+
+        // 3. Russian "пока" / "до свидания" exit Live Mode cleanly without LLM call
+        #expect(LiveVoiceClassifier.isListeningExit("Пока...") == true)
+        #expect(LiveVoiceClassifier.isListeningExit("пока пока") == true)
+        #expect(LiveVoiceClassifier.isListeningExit("до свидания") == true)
+
+        // 4. Static tools prompt section contains no volatile clock timestamp (cache-friendly!)
+        let staticBlock = VoiceActionEngine.buildStaticToolsPromptSection(shortcuts: [], mcpTools: [])
+        #expect(!staticBlock.contains("Current local date & time:"))
+
+        // 5. Bare "Открой настройки." prefers in-app Settings (NOT macOS System Settings),
+        //    while explicit "Открой системные настройки." opens macOS System Settings.
+        #expect(PartialMatchResolver.matchExplicitAppCommand(command: "Открой настройки.", installedApps: installedApps) == nil)
+        let sysSettingsPlan = PartialMatchResolver.matchExplicitAppCommand(
+            command: "Открой системные настройки.",
+            installedApps: installedApps
+        )
+        #expect(sysSettingsPlan?.tool == "open_app")
+        #expect(sysSettingsPlan?.summary.contains("System Settings") == true)
+
+        let inAppSettings = PartialMatchResolver.matchOrSuggestAction(
+            command: "Открой настройки открытого приложения.",
+            installedApps: installedApps,
+            uiSnapshot: t3Snap
+        )
+        #expect(inAppSettings?.tool == "click_ui_element")
+        #expect(inAppSettings?.summary.contains("Settings") == true)
+
+        // 6. In-app search prefixes catch clean RU/EN commands offline (0 LLM)
+        let searchSnap = UIInspectionSnapshot(
+            appName: "T3 Code (Nightly)",
+            appBundleId: "com.t3tools.t3code",
+            elements: [InspectableUIElement(id: 1, kind: .textField, label: "Search")]
+        )
+        let sPlan1 = MediaAndWindowEngine.matchFastInAppSearchCommand(
+            "Введи в поиск environments.",
+            appBundleId: "com.t3tools.t3code",
+            uiSnapshot: searchSnap
+        )
+        #expect(sPlan1?.tool == "in_app_search")
+        let sPlan2 = MediaAndWindowEngine.matchFastInAppSearchCommand(
+            "Type in search environments",
+            appBundleId: "com.t3tools.t3code",
+            uiSnapshot: searchSnap
+        )
+        #expect(sPlan2?.tool == "in_app_search")
+
+        // 7. Verb-at-end and English labels containing "and" extract cleanly for deep_ax
+        #expect(PartialMatchResolver.extractUIQuery(from: "Thread details выбери вкладку.", allowBare: true)?.query == "thread details")
+        #expect(PartialMatchResolver.extractUIQuery(from: "Выбери project defaults and overrides", allowBare: true)?.query == "project defaults and overrides")
+
+        // 9. Exact match on both button "Settings" and menu "App → Settings…" resolves immediately to the button
+        let dupSettingsSnap = UIInspectionSnapshot(
+            appName: "T3 Code (Nightly)",
+            elements: [
+                InspectableUIElement(id: 1, kind: .button, label: "Settings"),
+                InspectableUIElement(id: 2, kind: .menuItem, label: "T3 Code (Nightly) → Settings…", menuPath: ["T3 Code (Nightly)", "Settings…"])
+            ]
+        )
+        if case .exact(let chosen) = PartialMatchResolver.resolveUIElements(query: "настройки", in: dupSettingsSnap) {
+            #expect(chosen.id == 1)
+            #expect(chosen.kind == .button)
+        } else {
+            Issue.record("Expected direct exact match to window Settings button instead of confirmation prompt")
+        }
+    }
 }
 
 @Suite("Smart Dictation Text Insertion & Overlap Deduplication")
